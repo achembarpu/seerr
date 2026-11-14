@@ -37,20 +37,24 @@ RUN pnpm build
 
 # Build the local embedding runtime; model weights are downloaded on opt-in.
 FROM alpine:3.23 AS smart-search-runtime
-RUN apk add --no-cache git cmake make g++ linux-headers
+ARG TARGETPLATFORM
+RUN apk add --no-cache git cmake make g++ linux-headers vulkan-loader-dev vulkan-headers shaderc spirv-headers
 RUN git clone --filter=blob:none --no-checkout https://github.com/ggml-org/llama.cpp.git /llama && \
   cd /llama && git checkout 32bdc3a89e6528d3e419024c833c5dabf32c7541 && \
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-    -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF && \
+    -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_VULKAN=ON -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF && \
   cmake --build build --target llama-server -j 2 && strip build/bin/llama-server
 
 FROM dhi.io/node:22-alpine3.24-dev@sha256:31a9f092cdf2d7e2eddebf5d80494341daa7efe344f6f5aebce01a5b19ad9944
 ARG SOURCE_DATE_EPOCH
 ARG COMMIT_TAG
+ARG TARGETPLATFORM
 ENV NODE_ENV=production
 ENV COMMIT_TAG=${COMMIT_TAG}
 
-RUN apk add --no-cache tzdata libstdc++ && chown node:node /app
+RUN apk add --no-cache tzdata libstdc++ vulkan-loader mesa-vulkan-ati && \
+  case "${TARGETPLATFORM}" in linux/amd64) apk add --no-cache mesa-vulkan-intel ;; linux/arm64) apk add --no-cache mesa-vulkan-asahi ;; esac && \
+  chown node:node /app
 
 USER node:node
 
