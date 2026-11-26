@@ -8,6 +8,7 @@ import TmdbLogo from '@app/assets/tmdb_logo.svg';
 import BlocklistModal from '@app/components/BlocklistModal';
 import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
+import DeferredSlider from '@app/components/Common/DeferredSlider';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import type { PlayButtonLink } from '@app/components/Common/PlayButton';
@@ -144,9 +145,14 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
     mutate: revalidate,
   } = useSWR<MovieDetailsType>(`/api/v1/movie/${router.query.movieId}`, {
     fallbackData: movie,
+    revalidateOnMount: !movie,
     refreshInterval: (latest) =>
       mediaRefreshInterval(latest?.mediaInfo, sawDownload, 15000),
   });
+
+  useEffect(() => {
+    if (movie) revalidate(movie, false);
+  }, [movie, revalidate]);
 
   const { data: ratingData } = useSWR<RatingResponse>(
     `/api/v1/movie/${router.query.movieId}/ratingscombined`
@@ -1156,17 +1162,19 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
           />
         </>
       )}
-      <MediaSlider
-        sliderKey="more-like-this"
-        maxItems={12}
-        linkUrl={`/movie/${data.id}/similar`}
-        title={intl.formatMessage(messages.moreLikeThis)}
-        url="/api/v1/search/smart/similar"
-        extraParams={`mediaType=movie&id=${router.query.movieId}`}
-        loadingMessage={intl.formatMessage(globalMessages.loading)}
-        emptyMessage={() => intl.formatMessage(globalMessages.noresults)}
-        errorMessage={intl.formatMessage(globalMessages.error)}
-      />
+      <DeferredSlider>
+        <MediaSlider
+          sliderKey="more-like-this"
+          maxItems={12}
+          linkUrl={`/movie/${data.id}/similar`}
+          title={intl.formatMessage(messages.moreLikeThis)}
+          url="/api/v1/search/smart/similar"
+          extraParams={`mediaType=movie&id=${router.query.movieId}`}
+          loadingMessage={intl.formatMessage(globalMessages.loading)}
+          emptyMessage={() => intl.formatMessage(globalMessages.noresults)}
+          errorMessage={intl.formatMessage(globalMessages.error)}
+        />
+      </DeferredSlider>
       <div className="extra-bottom-space relative" />
     </div>
   );
