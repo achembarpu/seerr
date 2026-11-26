@@ -21,18 +21,29 @@ const ImageFader: ForwardRefRenderFunction<HTMLDivElement, ImageFaderProps> = (
   },
   ref
 ) => {
-  const [activeIndex, setIndex] = useState(0);
+  const [{ activeIndex, previousIndex }, setIndex] = useState<{
+    activeIndex: number;
+    previousIndex?: number;
+  }>({ activeIndex: 0 });
+  const imageCount = backgroundImages.length;
+  const currentIndex = imageCount ? activeIndex % imageCount : 0;
 
   useEffect(() => {
-    const interval = setInterval(
-      () => setIndex((ai) => (ai + 1) % backgroundImages.length),
-      rotationSpeed
-    );
+    if (imageCount < 2) {
+      return;
+    }
+
+    const interval = setInterval(() => {
+      setIndex(({ activeIndex }) => ({
+        activeIndex: (activeIndex + 1) % imageCount,
+        previousIndex: activeIndex % imageCount,
+      }));
+    }, rotationSpeed);
 
     return () => {
       clearInterval(interval);
     };
-  }, [backgroundImages, rotationSpeed]);
+  }, [imageCount, rotationSpeed]);
 
   let gradient =
     'linear-gradient(180deg, rgba(45, 55, 72, 0.47) 0%, #1A202E 100%)';
@@ -52,29 +63,33 @@ const ImageFader: ForwardRefRenderFunction<HTMLDivElement, ImageFaderProps> = (
 
   return (
     <div ref={ref}>
-      {backgroundImages.map((imageUrl, i) => (
-        <div
-          key={`banner-image-${i}`}
-          className={`absolute-top-shift absolute inset-0 bg-cover bg-center transition-opacity duration-300 ease-in ${
-            i === activeIndex ? 'opacity-100' : 'opacity-0'
-          }`}
-          {...props}
-        >
-          <CachedImage
-            type="tmdb"
-            className="absolute inset-0 h-full w-full"
-            alt=""
-            src={imageUrl}
-            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-            fill
-            {...overrides}
-          />
+      {backgroundImages.map((imageUrl, i) =>
+        i === currentIndex ||
+        i === (currentIndex + 1) % imageCount ||
+        i === previousIndex ? (
           <div
-            className="absolute inset-0"
-            style={{ backgroundImage: gradient }}
-          />
-        </div>
-      ))}
+            key={`banner-image-${i}`}
+            className={`absolute-top-shift absolute inset-0 bg-cover bg-center transition-opacity duration-300 ease-in ${
+              i === currentIndex ? 'opacity-100' : 'opacity-0'
+            }`}
+            {...props}
+          >
+            <CachedImage
+              type="tmdb"
+              className="absolute inset-0 h-full w-full"
+              alt=""
+              src={imageUrl}
+              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+              fill
+              {...overrides}
+            />
+            <div
+              className="absolute inset-0"
+              style={{ backgroundImage: gradient }}
+            />
+          </div>
+        ) : null
+      )}
     </div>
   );
 };
