@@ -29,7 +29,7 @@ import type { MovieDetails } from '@server/models/Movie';
 import type { TvDetails } from '@server/models/Tv';
 import axios from 'axios';
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useInView } from 'react-intersection-observer';
 import { FormattedRelativeTime, useIntl } from 'react-intl';
 import useSWR, { mutate } from 'swr';
@@ -311,20 +311,6 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
   const { data: title, error } = useSWR<MovieDetails | TvDetails>(
     inView ? url : null
   );
-  const { downloadStatus, downloadStatus4k } = request.media;
-  const requestRefreshInterval = useCallback(
-    (latest: NonFunctionProperties<MediaRequest> | undefined) =>
-      refreshIntervalHelper(
-        {
-          downloadStatus: latest ? latest.media.downloadStatus : downloadStatus,
-          downloadStatus4k: latest
-            ? latest.media.downloadStatus4k
-            : downloadStatus4k,
-        },
-        15000
-      ),
-    [downloadStatus, downloadStatus4k]
-  );
   const { data: requestData, mutate: revalidate } = useSWR<
     NonFunctionProperties<MediaRequest>
   >(`/api/v1/request/${request.id}`, {
@@ -332,7 +318,14 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     revalidateOnMount: false,
     revalidateOnFocus: false,
     revalidateOnReconnect: false,
-    refreshInterval: requestRefreshInterval,
+    refreshInterval: (latest) =>
+      refreshIntervalHelper(
+        {
+          downloadStatus: (latest ?? request).media.downloadStatus,
+          downloadStatus4k: (latest ?? request).media.downloadStatus4k,
+        },
+        15000
+      ),
   });
 
   useEffect(() => {

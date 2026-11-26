@@ -1,5 +1,6 @@
 import Button from '@app/components/Common/Button';
 import ConfirmButton from '@app/components/Common/ConfirmButton';
+import DeferredSlider from '@app/components/Common/DeferredSlider';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import Tooltip from '@app/components/Common/Tooltip';
@@ -494,7 +495,12 @@ const Discover = () => {
         }
 
         return (
-          <div key={`discover-slider-${slider.id}`}>{sliderComponent}</div>
+          <DeferredSlider
+            key={`discover-slider-${slider.id}`}
+            sliderId={slider.id}
+          >
+            {sliderComponent}
+          </DeferredSlider>
         );
       })}
     </>

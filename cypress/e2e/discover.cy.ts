@@ -1,6 +1,7 @@
 const clickFirstTitleCardInSlider = (sliderTitle: string): void => {
   cy.contains('.slider-header', sliderTitle)
-    .next('[data-testid=media-slider]')
+    .next()
+    .find('[data-testid=media-slider]')
     .find('[data-testid=title-card]')
     .first()
     .trigger('mouseover')
@@ -8,12 +9,30 @@ const clickFirstTitleCardInSlider = (sliderTitle: string): void => {
     .invoke('text')
     .then((text) => {
       cy.contains('.slider-header', sliderTitle)
-        .next('[data-testid=media-slider]')
+        .next()
+        .find('[data-testid=media-slider]')
         .find('[data-testid=title-card]')
         .first()
         .click();
       cy.get('[data-testid=media-title]').should('contain', text);
     });
+};
+
+const visitSlider = (type: number) => {
+  cy.intercept('GET', '/api/v1/settings/discover', (req) => {
+    delete req.headers['if-none-match'];
+    delete req.headers['if-modified-since'];
+    req.continue();
+  }).as('sliderSettings');
+  cy.visit('/');
+  cy.wait('@sliderSettings').then(({ response }) => {
+    const slider = response?.body.find(
+      (item: { type: number; enabled: boolean }) =>
+        item.type === type && item.enabled
+    );
+    expect(slider, `enabled slider type ${type}`).to.exist;
+    cy.get(`[data-slider-id="${slider.id}"]`).scrollIntoView();
+  });
 };
 
 describe('Discover', () => {
@@ -23,14 +42,14 @@ describe('Discover', () => {
 
   it('loads a trending item', () => {
     cy.intercept('/api/v1/discover/trending*').as('getTrending');
-    cy.visit('/');
+    visitSlider(4);
     cy.wait('@getTrending');
     clickFirstTitleCardInSlider('Trending');
   });
 
   it('loads popular movies', () => {
     cy.intercept('/api/v1/discover/movies*').as('getPopularMovies');
-    cy.visit('/');
+    visitSlider(5);
     cy.wait('@getPopularMovies');
     clickFirstTitleCardInSlider('Popular Movies');
   });
@@ -39,14 +58,14 @@ describe('Discover', () => {
     cy.intercept('/api/v1/discover/movies?page=1&primaryReleaseDateGte*').as(
       'getUpcomingMovies'
     );
-    cy.visit('/');
+    visitSlider(7);
     cy.wait('@getUpcomingMovies');
     clickFirstTitleCardInSlider('Upcoming Movies');
   });
 
   it('loads popular series', () => {
     cy.intercept('/api/v1/discover/tv*').as('getPopularTv');
-    cy.visit('/');
+    visitSlider(9);
     cy.wait('@getPopularTv');
     clickFirstTitleCardInSlider('Popular Series');
   });
@@ -55,7 +74,7 @@ describe('Discover', () => {
     cy.intercept('/api/v1/discover/tv?page=1&firstAirDateGte=*').as(
       'getUpcomingSeries'
     );
-    cy.visit('/');
+    visitSlider(11);
     cy.wait('@getUpcomingSeries');
     clickFirstTitleCardInSlider('Upcoming Series');
   });
