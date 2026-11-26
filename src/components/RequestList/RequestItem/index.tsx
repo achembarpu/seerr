@@ -29,7 +29,7 @@ import type { MovieDetails } from '@server/models/Movie';
 import type { TvDetails } from '@server/models/Tv';
 import axios from 'axios';
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useInView } from 'react-intersection-observer';
 import { FormattedRelativeTime, useIntl } from 'react-intl';
 import useSWR, { mutate } from 'swr';
@@ -311,6 +311,20 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
   const { data: title, error } = useSWR<MovieDetails | TvDetails>(
     inView ? url : null
   );
+  const { downloadStatus, downloadStatus4k } = request.media;
+  const requestRefreshInterval = useCallback(
+    (latest: NonFunctionProperties<MediaRequest> | undefined) =>
+      refreshIntervalHelper(
+        {
+          downloadStatus: latest ? latest.media.downloadStatus : downloadStatus,
+          downloadStatus4k: latest
+            ? latest.media.downloadStatus4k
+            : downloadStatus4k,
+        },
+        15000
+      ),
+    [downloadStatus, downloadStatus4k]
+  );
   const { data: requestData, mutate: revalidate } = useSWR<
     NonFunctionProperties<MediaRequest>
   >(`/api/v1/request/${request.id}`, {
@@ -318,13 +332,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     revalidateOnMount: false,
     revalidateOnFocus: false,
     revalidateOnReconnect: false,
-    refreshInterval: refreshIntervalHelper(
-      {
-        downloadStatus: request.media.downloadStatus,
-        downloadStatus4k: request.media.downloadStatus4k,
-      },
-      15000
-    ),
+    refreshInterval: requestRefreshInterval,
   });
 
   useEffect(() => {
@@ -448,7 +456,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
           <div className="absolute inset-0 z-0 w-full bg-cover bg-center xl:w-2/3">
             <CachedImage
               type="tmdb"
-              src={`https://image.tmdb.org/t/p/w1920_and_h800_multi_faces/${title.backdropPath}`}
+              src={`https://image.tmdb.org/t/p/w1280${title.backdropPath}`}
               alt=""
               style={{ width: '100%', height: '100%', objectFit: 'cover' }}
               fill

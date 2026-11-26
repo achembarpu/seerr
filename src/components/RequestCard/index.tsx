@@ -29,7 +29,7 @@ import type { MovieDetails } from '@server/models/Movie';
 import type { TvDetails } from '@server/models/Tv';
 import axios from 'axios';
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useInView } from 'react-intersection-observer';
 import { useIntl } from 'react-intl';
 import useSWR, { mutate } from 'swr';
@@ -237,6 +237,20 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
   const { data: title, error } = useSWR<MovieDetails | TvDetails>(
     inView ? `${url}` : null
   );
+  const { downloadStatus, downloadStatus4k } = request.media;
+  const requestRefreshInterval = useCallback(
+    (latest: NonFunctionProperties<MediaRequest> | undefined) =>
+      refreshIntervalHelper(
+        {
+          downloadStatus: latest ? latest.media.downloadStatus : downloadStatus,
+          downloadStatus4k: latest
+            ? latest.media.downloadStatus4k
+            : downloadStatus4k,
+        },
+        15000
+      ),
+    [downloadStatus, downloadStatus4k]
+  );
   const {
     data: requestData,
     error: requestError,
@@ -245,15 +259,16 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
     `/api/v1/request/${request.id}`,
     {
       fallbackData: request,
-      refreshInterval: refreshIntervalHelper(
-        {
-          downloadStatus: request.media.downloadStatus,
-          downloadStatus4k: request.media.downloadStatus4k,
-        },
-        15000
-      ),
+      revalidateOnMount: false,
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+      refreshInterval: requestRefreshInterval,
     }
   );
+
+  useEffect(() => {
+    revalidate(request, false);
+  }, [request, revalidate]);
 
   const { mediaUrl: plexUrl, mediaUrl4k: plexUrl4k } = useDeepLinks({
     mediaUrl: requestData?.media?.mediaUrl,
@@ -355,7 +370,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
             <CachedImage
               type="tmdb"
               alt=""
-              src={`https://image.tmdb.org/t/p/w1920_and_h800_multi_faces/${title.backdropPath}`}
+              src={`https://image.tmdb.org/t/p/w780${title.backdropPath}`}
               style={{ width: '100%', height: '100%', objectFit: 'cover' }}
               fill
             />
