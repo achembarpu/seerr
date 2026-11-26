@@ -77,7 +77,8 @@ describe('Request List', () => {
 
       stubRequests(pending);
       cy.visit('/');
-      cy.wait('@getRequest');
+      cy.wait('@getRequests');
+      cy.contains('Minions: The Rise of Gru');
 
       stubRequests(approved);
       // A full reload would empty the SWR cache the home page just filled
@@ -96,7 +97,7 @@ describe('Request List', () => {
     cy.contains('button', 'Decline').should('not.exist');
   });
 
-  it('polls a request with an active download', () => {
+  it('polls an active download and stops when it leaves the queue', () => {
     cy.clock(Date.now(), ['setTimeout', 'clearTimeout']);
     cy.fixture('requests.json').then((fixture) => {
       const requests = Cypress._.cloneDeep(fixture);
@@ -117,11 +118,18 @@ describe('Request List', () => {
     });
     visitRequests();
 
+    cy.fixture('requests.json').then((requests) => {
+      cy.intercept('GET', requestDetailUrl, requests.results[0]).as(
+        'finishedRequest'
+      );
+    });
+
     cy.tick(15000);
 
-    cy.wait('@getRequest')
+    cy.wait('@finishedRequest')
       .its('request.url')
       .should('match', /\/api\/v1\/request\/101$/);
-    cy.get('@getRequest.all').should('have.length', 1);
+    cy.tick(45000);
+    cy.get('@finishedRequest.all').should('have.length', 1);
   });
 });

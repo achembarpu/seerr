@@ -122,7 +122,7 @@ const IssueItem = ({ issue }: IssueItemProps) => {
         <div className="absolute inset-0 z-0 w-full bg-cover bg-center xl:w-2/3">
           <CachedImage
             type="tmdb"
-            src={`https://image.tmdb.org/t/p/w1920_and_h800_multi_faces/${title.backdropPath}`}
+            src={`https://image.tmdb.org/t/p/w1280${title.backdropPath}`}
             alt=""
             style={{ width: '100%', height: '100%', objectFit: 'cover' }}
             fill
