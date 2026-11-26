@@ -11,6 +11,7 @@ import {
   explainMatch,
   explanationTerms,
 } from '@server/lib/smartSearch/explanation';
+import { recommendationSeedLookback } from '@server/lib/smartSearch/recommendations';
 import smartSearch from '@server/lib/smartSearch/service';
 import type { SmartMatch } from '@server/lib/smartSearch/store';
 import type {
@@ -29,6 +30,7 @@ import {
 } from '@server/models/Search';
 import { Router } from 'express';
 import { LRUCache } from 'lru-cache';
+import { In } from 'typeorm';
 
 const searchRoutes = Router();
 
@@ -152,8 +154,8 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       return res.status(401).json({ message: 'User missing from request.' });
     const requests = await getRepository(MediaRequest).find({
       where: { requestedBy: { id: req.user.id } },
-      order: { createdAt: 'DESC' },
-      take: 10,
+      order: { createdAt: 'DESC', id: 'DESC' },
+      take: recommendationSeedLookback,
     });
     const seeds = requests
       .filter(
@@ -177,13 +179,15 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
         )
       : [];
     if (!matches.length) {
+      const available = In([
+        MediaStatus.AVAILABLE,
+        MediaStatus.PARTIALLY_AVAILABLE,
+      ]);
       const library = await getRepository(Media).find({
-        where: [
-          { status: MediaStatus.AVAILABLE },
-          { status: MediaStatus.PARTIALLY_AVAILABLE },
-        ],
-        order: { mediaAddedAt: 'DESC' },
-        take: 10,
+        select: { mediaType: true, tmdbId: true },
+        where: [{ status: available }, { status4k: available }],
+        order: { mediaAddedAt: 'DESC', id: 'DESC' },
+        take: recommendationSeedLookback,
       });
       const librarySeeds = library
         .filter(

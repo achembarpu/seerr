@@ -6,12 +6,11 @@ import { describe, it, mock } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import os from 'os';
 import path from 'path';
+import { ratingEvidence } from './recommendations';
 import {
   SmartSearchService,
-  balanceRecommendationPools,
   hasStrongLocalResults,
   localSearchEvidence,
-  ratingEvidence,
   relatedPrior,
   searchRerankShortlist,
   storyMatchPenalty,
@@ -165,34 +164,6 @@ it('keeps independently strong plot matches and spends the full budget on short 
     candidates,
     limit: 24,
   });
-});
-
-it('gives different seeds visible recommendations without repeating shared matches', () => {
-  const shared = {
-    document: { ...document, sourceId: 'shared' },
-    score: 0.029,
-  };
-  const pools = [
-    [
-      shared,
-      ...Array.from({ length: 12 }, (_, i) => ({
-        document: { ...document, sourceId: `movie-${i}` },
-        score: 0.025 - i / 1000,
-      })),
-    ],
-    [
-      shared,
-      {
-        document: { ...document, sourceId: 'series', mediaType: 'tv' as const },
-        score: 0.02,
-      },
-    ],
-  ];
-  const ranked = balanceRecommendationPools(pools).map(
-    (item) => item.document.sourceId
-  );
-  assert.deepEqual(ranked.slice(0, 3), ['shared', 'series', 'movie-0']);
-  assert.equal(ranked.length, new Set(ranked).size);
 });
 
 it('discounts a shared setting when known genres or plot evidence do not support the match', () => {
@@ -2054,9 +2025,13 @@ it('uses ratings only to resolve close library-recommendation matches', async ()
     store: {
       find: () => Promise<{ document: SmartDocument; vector: Buffer }>;
       searchNeighbors: SmartStore['searchNeighbors'];
+      existing: SmartStore['existing'];
     };
   };
   internal.store = {
+    async existing() {
+      return new Map();
+    },
     async find() {
       return {
         document: { ...document, sourceId: 'seed' },
