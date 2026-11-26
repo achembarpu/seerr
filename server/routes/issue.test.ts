@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { before, beforeEach, describe, it, mock } from 'node:test';
 
-import { IssueType } from '@server/constants/issue';
+import { IssueStatus, IssueType } from '@server/constants/issue';
 import { MediaStatus, MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Issue from '@server/entity/Issue';
@@ -108,6 +108,56 @@ async function seedMedia() {
     })
   );
 }
+
+describe('GET /issue/count', () => {
+  it('returns zeros when there are no issues', async () => {
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await agent.get('/issue/count');
+
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(res.body, {
+      total: 0,
+      video: 0,
+      audio: 0,
+      subtitles: 0,
+      others: 0,
+      open: 0,
+      closed: 0,
+    });
+  });
+
+  it('counts issue types and open and resolved issues independently', async () => {
+    const media = await seedMedia();
+    const createdBy = await getRepository(User).findOneOrFail({
+      where: { email: 'demo@seerr.dev' },
+    });
+    const scenarios = [
+      { issueType: IssueType.VIDEO, status: IssueStatus.OPEN },
+      { issueType: IssueType.AUDIO, status: IssueStatus.OPEN },
+      { issueType: IssueType.SUBTITLES, status: IssueStatus.OPEN },
+      { issueType: IssueType.OTHER, status: IssueStatus.RESOLVED },
+      { issueType: IssueType.VIDEO, status: IssueStatus.RESOLVED },
+    ];
+
+    await getRepository(Issue).save(
+      scenarios.map((scenario) => new Issue({ ...scenario, media, createdBy })),
+      { listeners: false }
+    );
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await agent.get('/issue/count');
+
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(res.body, {
+      total: 5,
+      video: 2,
+      audio: 1,
+      subtitles: 1,
+      others: 1,
+      open: 3,
+      closed: 2,
+    });
+  });
+});
 
 describe('POST /issue', () => {
   it('creates an issue on behalf of the supplied userId', async () => {
