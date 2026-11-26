@@ -184,7 +184,7 @@ requestRoutes.get<Record<string, unknown>, RequestResultsResponse>(
           break;
       }
 
-      const [requests, requestCount] = await query
+      const requestsPromise = query
         .orderBy(sortFilter, sortDirection)
         .addOrderBy('request.id', sortDirection)
         .take(pageSize)
@@ -194,7 +194,7 @@ requestRoutes.get<Record<string, unknown>, RequestResultsResponse>(
       const settings = getSettings();
 
       // get all quality profiles for every configured sonarr server
-      const sonarrServers = await Promise.all(
+      const sonarrServersPromise = Promise.all(
         settings.sonarr.map(async (sonarrSetting) => {
           const sonarr = new SonarrAPI({
             apiKey: sonarrSetting.apiKey,
@@ -209,7 +209,7 @@ requestRoutes.get<Record<string, unknown>, RequestResultsResponse>(
       );
 
       // get all quality profiles for every configured radarr server
-      const radarrServers = await Promise.all(
+      const radarrServersPromise = Promise.all(
         settings.radarr.map(async (radarrSetting) => {
           const radarr = new RadarrAPI({
             apiKey: radarrSetting.apiKey,
@@ -222,6 +222,13 @@ requestRoutes.get<Record<string, unknown>, RequestResultsResponse>(
           };
         })
       );
+
+      const [[requests, requestCount], sonarrServers, radarrServers] =
+        await Promise.all([
+          requestsPromise,
+          sonarrServersPromise,
+          radarrServersPromise,
+        ]);
 
       // add profile names to the media requests, with undefined if not found
       let mappedRequests = requests.map((r) => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, before, beforeEach, describe, it, mock } from 'node:test';
 
+import ExternalAPI from '@server/api/externalapi';
 import TheMovieDb from '@server/api/themoviedb';
 import type {
   TmdbMovieDetails,
@@ -284,6 +285,86 @@ async function seedPendingTvRequest(
     },
   });
 }
+
+describe('GET /request', () => {
+  it('loads Radarr and Sonarr profiles concurrently', async (t) => {
+    await seedRequest(MediaRequestStatus.PENDING, {
+      serverId: 0,
+      profileId: 1,
+    });
+    const settings = getSettings();
+    const originalRadarr = settings.radarr;
+    const originalSonarr = settings.sonarr;
+    configureRadarr([{}]);
+    configureSonarr([{}]);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    t.mock.method(
+      ExternalAPI.prototype as unknown as {
+        getRolling: () => Promise<unknown>;
+      },
+      'getRolling',
+      async () => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        inFlight--;
+        return [{ id: 1, name: 'Profile' }];
+      }
+    );
+
+    try {
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      const res = await agent.get('/request?filter=all');
+
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(maxInFlight, 2);
+      assert.strictEqual(res.body.results[0].profileName, 'Profile');
+      assert.deepStrictEqual(res.body.serviceErrors, {
+        radarr: [],
+        sonarr: [],
+      });
+    } finally {
+      settings.radarr = originalRadarr;
+      settings.sonarr = originalSonarr;
+    }
+  });
+
+  it('reports an unavailable service without losing the other profiles', async (t) => {
+    const settings = getSettings();
+    const originalRadarr = settings.radarr;
+    const originalSonarr = settings.sonarr;
+    configureRadarr([{}]);
+    configureSonarr([{}]);
+    let calls = 0;
+    t.mock.method(
+      ExternalAPI.prototype as unknown as {
+        getRolling: () => Promise<unknown>;
+      },
+      'getRolling',
+      async () => {
+        if (++calls === 1) throw new Error('Sonarr unavailable');
+        return [{ id: 1, name: 'Profile' }];
+      }
+    );
+
+    try {
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      const res = await agent.get('/request?filter=all');
+
+      assert.strictEqual(res.status, 200);
+      assert.deepStrictEqual(res.body.serviceErrors, {
+        radarr: [],
+        sonarr: [{ id: 0, name: 'Sonarr 0' }],
+      });
+      assert.strictEqual(calls, 2);
+    } finally {
+      settings.radarr = originalRadarr;
+      settings.sonarr = originalSonarr;
+    }
+  });
+});
 
 describe('GET /request/count', () => {
   it('returns zeros when there are no requests', async () => {
