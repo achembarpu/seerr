@@ -763,6 +763,43 @@ it('finds plot neighbors with several distinctive terms and preserves media filt
   }
 });
 
+it('verifies whole shared themes and applies language, votes and source filters', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const seed = doc('1', { keywords: ['family business', 'political satire'] });
+  await store.upsertBatch(
+    [
+      seed,
+      doc('2', {
+        keywords: ['Family Business', 'political satire'],
+        originalLanguage: 'ko',
+      }),
+      doc('3', {
+        keywords: ['family secret', 'business school'],
+        originalLanguage: 'ko',
+      }),
+      doc('4', { keywords: ['family business'], originalLanguage: 'fr' }),
+      doc('5', {
+        keywords: ['political satire'],
+        originalLanguage: 'ko',
+        voteCount: 4,
+      }),
+      doc('6', {
+        keywords: ['family business'],
+        originalLanguage: 'ko',
+        source: 'other',
+      }),
+    ].map((document) => ({ document, vector: quantize([1, 0]) }))
+  );
+  const matches = await store.searchRelatedKeywords(seed, { language: 'ko' });
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['2']
+  );
+  assert.deepEqual(matches[0].topics, ['family business', 'political satire']);
+});
+
 it('retrieves compound keywords, prioritizes multiple matching terms and honors filters', async () => {
   const { directory, store } = await versionTestStore();
   const vector = quantize([1, 0]);

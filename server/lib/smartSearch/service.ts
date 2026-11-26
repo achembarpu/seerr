@@ -16,6 +16,7 @@ import {
   recommendationKey,
   recommendationSeedLookback,
   selectRecommendationSeeds,
+  type RecommendationPool,
   type RecommendationSeed,
 } from './recommendations';
 import {
@@ -34,7 +35,7 @@ import type {
   SmartFilters,
   SmartMediaType,
 } from './types';
-import { cosine, quantize } from './vectors';
+import { quantize } from './vectors';
 
 type Cursor = {
   year: number;
@@ -239,59 +240,6 @@ export function searchRerankShortlist(
 const relevanceStrength = (score: number) =>
   Math.min(1, Math.max(0, (score - 0.3) / 0.7));
 
-/** Favor compatible genres and formats. Audience size only breaks close ties. */
-export function relatedPrior(
-  seed: SmartDocument,
-  candidate: SmartDocument,
-  similarity = 1
-) {
-  const sourceGenres = new Set(seed.genreIds);
-  const targetGenres = new Set(candidate.genreIds);
-  const bothKnown = sourceGenres.size > 0 && targetGenres.size > 0;
-  const overlap = [...sourceGenres].filter((genre) =>
-    targetGenres.has(genre)
-  ).length;
-  const genreSimilarity = bothKnown
-    ? (2 * overlap) / (sourceGenres.size + targetGenres.size)
-    : 0;
-  const audience = Math.min(
-    1,
-    Math.log1p(Math.max(0, candidate.voteCount)) / Math.log(10001)
-  );
-  const documentaryMismatch =
-    bothKnown && sourceGenres.has(99) !== targetGenres.has(99);
-  const animationMismatch =
-    bothKnown && sourceGenres.has(16) !== targetGenres.has(16);
-  return (
-    0.06 * genreSimilarity +
-    0.012 * audience * relevanceStrength(similarity) -
-    (documentaryMismatch ? 0.15 : 0) -
-    (animationMismatch ? 0.04 : 0)
-  );
-}
-
-// Drama alone says little about a story's tone. When both titles have more
-// specific genres, a shared setting alone is weaker evidence of similarity.
-export function storyMatchPenalty(
-  seed: SmartDocument,
-  candidate: SmartDocument
-): number {
-  const broadGenres = [18, 36, 10770];
-  const genres = seed.genreIds.filter((id) => !broadGenres.includes(id));
-  const otherGenres = candidate.genreIds.filter(
-    (id) => !broadGenres.includes(id)
-  );
-  const incompatible =
-    genres.length > 0 &&
-    candidate.genreIds.length > 0 &&
-    !otherGenres.some((id) => genres.includes(id));
-  let words = 0;
-  for (const part of wordSegmenter.segment(candidate.overview)) {
-    if (part.isWordLike && ++words === 16) break;
-  }
-  return (incompatible ? 0.012 : 0) + 0.008 * (1 - words / 16);
-}
-
 export class SmartSearchService {
   constructor(
     private readonly enabled: () => boolean = () =>
@@ -362,7 +310,10 @@ export class SmartSearchService {
     max: 256,
     ttl: 30 * 60 * 1000,
   });
-  private readonly relatedPlots = new LRUCache<string, SmartMatch[]>({
+  private readonly relatedContent = new LRUCache<
+    string,
+    { lexical: SmartMatch[]; keywords: SmartMatch[] }
+  >({
     max: 64,
     ttl: 15 * 60 * 1000,
   });
@@ -1808,11 +1759,20 @@ export class SmartSearchService {
     language?: string
   ) {
     const applied = { ...filters, mediaType: filters.mediaType ?? type };
-    const remotePromise = this.source.fetchRelated
-      ? withDeadline(this.source.fetchRelated(type, id, language)).catch(
-          () => []
-        )
-      : Promise.resolve([]);
+    const eligible = (doc: SmartDocument) =>
+      matchesFilters(doc, applied) &&
+      (doc.mediaType !== type || doc.sourceId !== id);
+    const relatedFromSource = async () =>
+      this.source.fetchRelated
+        ? (
+            await withDeadline(
+              this.source.fetchRelated(type, id, language),
+              1300
+            ).catch(() => [])
+          )
+            .filter(eligible)
+            .slice(0, 24)
+        : [];
     const seed =
       this.enabled() && !this.closing
         ? await withDeadline(
@@ -1821,84 +1781,94 @@ export class SmartSearchService {
           ).catch(() => undefined)
         : undefined;
     const store = this.store;
-    const localPromise =
-      seed && store
-        ? this.runDenseScan(() =>
-            store.searchNeighbors([seed.vector], applied, 250)
-          ).then(
-            ([matches]) => matches,
-            () => []
-          )
-        : Promise.resolve([]);
-    const remote = (await remotePromise)
-      .filter((doc) => matchesFilters(doc, applied))
-      .slice(0, 24);
-    const relatedScore = (doc: SmartDocument, similarity: number) =>
-      similarity +
-      (seed ? relatedPrior(seed.document, doc, similarity) : 0) +
-      0.008 * ratingEvidence(doc) * relevanceStrength(similarity);
-    // Fetch and embed the remote candidates in parallel with the catalog scan.
-    // If any vectors are unavailable, keep the source's own ranking.
-    const vectors =
-      seed && store && remote.length
-        ? await this.embedRelated(store, type, remote).catch(() => undefined)
-        : undefined;
-    const related =
-      seed && vectors
-        ? remote
-            .map((doc, index) => ({
-              doc,
-              score: relatedScore(doc, cosine(seed.vector, vectors[index])),
-            }))
-            .sort((a, b) => b.score - a.score)
-            .map(({ doc }) => doc)
-        : remote;
-    const local = await localPromise;
-    const localMatches = local
-      .map((item) => ({ item, rank: relatedScore(item.document, item.score) }))
-      .sort((a, b) => b.rank - a.rank)
-      .map(({ item }) => ({
-        ...item,
-        methods: ['semantic'] as SmartMatch['methods'],
-      }));
-    const remoteMatches = related.map((document) => ({
-      document,
-      score: 0,
-      methods: ['tmdb-similar'] as SmartMatch['methods'],
-    }));
-    const candidates = fuseSmartCandidates(
-      [localMatches, remoteMatches],
-      80
-    ).filter(
-      (item) =>
-        item.document.mediaType !== type || item.document.sourceId !== id
+    if (!seed || !store)
+      return (await relatedFromSource()).map(
+        (document): SmartMatch => ({
+          document,
+          score: 0,
+          methods: ['tmdb-similar'],
+        })
+      );
+
+    const [local, catalog, content] = await Promise.all([
+      this.runDenseScan(() =>
+        store.searchNeighbors([seed.vector], applied, 120)
+      ).then(
+        ([matches]) =>
+          (matches ?? []).filter(({ document }) => eligible(document)),
+        () => []
+      ),
+      readCatalogRecommendations(store, this.source.id, type, id).then(
+        (matches) => matches.filter(({ document }) => eligible(document)),
+        () => []
+      ),
+      this.findRelatedContent(store, seed.document, applied),
+    ]);
+    // Indexed public links and local corroboration can fill the shelf. Consult
+    // the provider for an explicitly opened title only when coverage is sparse.
+    const corroborated =
+      catalog.filter(({ direct }) => direct).length >= 6 ||
+      (local[19]?.score >= 0.46 &&
+        (content.keywords.length >= 5 || content.lexical.length >= 5));
+    const remote = corroborated ? [] : await relatedFromSource();
+    const pool = {
+      seed,
+      recency: 0,
+      local,
+      remote,
+      catalog,
+      lexical: content.lexical.filter(({ document }) => eligible(document)),
+      keywords: content.keywords.filter(({ document }) => eligible(document)),
+    };
+    const vectors = await this.candidateVectors(store, [
+      { ...pool, remote: [] },
+    ]).catch(() => new Map<string, Buffer>());
+    if (remote.length) {
+      // Reuse a stored vector only for the exact provider synopsis. An online
+      // refresh may have returned newer or differently localized text.
+      const remoteVectors = await this.embedRelated(store, type, remote).catch(
+        () => undefined
+      );
+      remote.forEach((doc, index) => {
+        const key = recommendationKey(doc.mediaType, doc.sourceId);
+        if (remoteVectors) vectors.set(key, remoteVectors[index]);
+        else if (
+          !local.some(({ document }) => document.sourceId === doc.sourceId)
+        )
+          vectors.delete(key);
+      });
+    }
+    const candidates = rankRecommendationPools(
+      [pool],
+      vectors,
+      30,
+      [],
+      'similar'
     );
-    const query = seed
-      ? `Find similar stories with a comparable plot, central conflict, themes and tone. ${documentText(seed.document)}`
-      : '';
-    if (!seed || !query) return candidates.slice(0, 30);
-    const ranked = await this.rerank(query, candidates, 16, 2500, 'similar');
-    return ranked
+    if (!seed.document.overview) return candidates;
+    const budget = 16;
+    const query = `Find a similar story with a comparable premise, central conflict and tone. ${documentText(seed.document)}`;
+    const inferred = (
+      await this.rerank(query, candidates, budget, 1800, 'similar')
+    ).filter(({ reranked }) => reranked);
+    if (!inferred.length) return candidates;
+    const modelOrder = new Map(
+      inferred.map((item, index) => [matchKey(item), index])
+    );
+    return candidates
+      .slice(0, inferred.length)
       .map((item, index) => ({
         item,
-        // Reranked scores are fusions with more votes than the remaining
-        // candidates. Use the final order to apply the same small priors.
-        rank:
-          4 / (40 + index + 1) -
-          storyMatchPenalty(seed.document, item.document),
+        score:
+          item.score +
+          (0.07 * (index - (modelOrder.get(matchKey(item)) ?? index))) / budget,
       }))
-      .sort((a, b) => b.rank - a.rank)
-      .slice(0, 30)
-      .map(({ item }) => ({
-        ...item,
-        seedTitle: seed.document.title,
-        sharedGenreIds: item.document.genreIds.filter((id) =>
-          seed.document.genreIds.includes(id)
-        ),
-      }));
+      .sort((a, b) => b.score - a.score)
+      .map(({ item }): SmartMatch => ({ ...item, reranked: true }))
+      .concat(candidates.slice(inferred.length));
   }
 
-  private async relatedPlotMatches(
+  private async findRelatedContent(
     store: SmartStore,
     doc: SmartDocument,
     filters: SmartFilters
@@ -1909,19 +1879,61 @@ export class SmartSearchService {
       doc.overview,
       filters,
     ]);
-    const cached = this.relatedPlots.get(key);
+    const cached = this.relatedContent.get(key);
     if (cached) return cached;
-    try {
-      const matches = await store.searchRelatedPlots(
-        doc,
-        filters,
-        AbortSignal.timeout(2000)
-      );
-      this.relatedPlots.set(key, matches);
-      return matches;
-    } catch {
-      return [];
+    const deadline = AbortSignal.timeout(1600);
+    const [plots, tags] = await Promise.allSettled([
+      Promise.resolve().then(() =>
+        store.searchRelatedPlots(doc, filters, deadline)
+      ),
+      Promise.resolve().then(() =>
+        store.searchRelatedKeywords(doc, filters, deadline)
+      ),
+    ]);
+    const result = {
+      lexical: plots.status === 'fulfilled' ? plots.value : [],
+      keywords: tags.status === 'fulfilled' ? tags.value : [],
+    };
+    const complete =
+      plots.status === 'fulfilled' && tags.status === 'fulfilled';
+    // A busy or newly opened index can miss one channel's deadline. Reuse
+    // what completed briefly rather than repeating the same work per request.
+    this.relatedContent.set(
+      key,
+      result,
+      complete ? undefined : { ttl: 30_000 }
+    );
+    return result;
+  }
+
+  private async candidateVectors(
+    store: SmartStore,
+    pools: RecommendationPool[],
+    additional: readonly RecommendationSeed[] = []
+  ) {
+    const ids = { movie: new Set<string>(), tv: new Set<string>() };
+    for (const { type, id } of additional) ids[type].add(id);
+    const add = ({ mediaType, sourceId }: SmartDocument) =>
+      ids[mediaType].add(sourceId);
+    for (const { local, remote, catalog, lexical, keywords } of pools) {
+      for (const { document } of local) add(document);
+      for (const document of remote) add(document);
+      for (const { document } of catalog ?? []) add(document);
+      for (const { document } of lexical ?? []) add(document);
+      for (const { document } of keywords ?? []) add(document);
     }
+    const vectors = new Map<string, Buffer>();
+    await Promise.all(
+      (['movie', 'tv'] as const).map(async (type) => {
+        if (!ids[type].size) return;
+        const entries = await store.existing(this.source.id, type, [
+          ...ids[type],
+        ]);
+        for (const [id, { vector }] of entries)
+          vectors.set(recommendationKey(type, id), vector);
+      })
+    );
+    return vectors;
   }
 
   async recommendations(
@@ -1965,19 +1977,18 @@ export class SmartSearchService {
           indexed: await store.find(this.source.id, item.type, item.id),
         }))
     );
-    const sources = selectRecommendationSeeds(recent, 5);
+    const sources = selectRecommendationSeeds(recent, 7);
     const supplements = Promise.all(
       sources.map(async ({ type, id, indexed }) => {
-        if (!localOnly) return { catalog: [], lexical: [] };
-        const [catalog, lexical] = await Promise.all([
+        const [catalog, content] = await Promise.all([
           readCatalogRecommendations(store, this.source.id, type, id).catch(
             () => []
           ),
           indexed
-            ? this.relatedPlotMatches(store, indexed.document, filters)
-            : [],
+            ? this.findRelatedContent(store, indexed.document, filters)
+            : { lexical: [], keywords: [] },
         ]);
-        return { catalog, lexical };
+        return { catalog, ...content };
       })
     );
     const remote = Promise.all(
@@ -2003,7 +2014,7 @@ export class SmartSearchService {
     );
     const localPools = vectors.length
       ? await this.runDenseScan(() =>
-          store.searchNeighbors(vectors, filters, 80)
+          store.searchNeighbors(vectors, filters, 72)
         ).catch(() => [])
       : [];
     const remotePools = await remote;
@@ -2012,40 +2023,30 @@ export class SmartSearchService {
       !excluded.has(recommendationKey(doc.mediaType, doc.sourceId)) &&
       matchesFilters(doc, filters);
     let localIndex = 0;
-    const ids = { movie: new Set<string>(), tv: new Set<string>() };
     const pools = sources.map(({ recency, basis }, index) => {
       const seed = seedsBySource[index];
       const local = (seed ? (localPools[localIndex++] ?? []) : []).filter(
         ({ document }) => eligible(document)
       );
       const remote = remotePools[index].filter(eligible).slice(0, 24);
-      const catalog = localSupplements[index].catalog.filter(eligible);
-      const lexical = localSupplements[index].lexical.filter(({ document }) =>
-        eligible(document)
-      );
-      for (const { document } of local)
-        ids[document.mediaType].add(document.sourceId);
-      for (const document of remote)
-        ids[document.mediaType].add(document.sourceId);
-      for (const document of catalog)
-        ids[document.mediaType].add(document.sourceId);
-      for (const { document } of lexical)
-        ids[document.mediaType].add(document.sourceId);
-      return { seed, basis, recency, local, remote, catalog, lexical };
+      const { catalog, lexical, keywords } = localSupplements[index];
+      return {
+        seed,
+        basis,
+        recency,
+        local,
+        remote,
+        catalog: catalog.filter(({ document }) => eligible(document)),
+        lexical: lexical.filter(({ document }) => eligible(document)),
+        keywords: keywords.filter(({ document }) => eligible(document)),
+      };
     });
 
-    const candidateVectors = new Map<string, Buffer>();
     const negative = dismissed.slice(0, 4);
-    for (const { type, id } of negative) ids[type].add(id);
-    await Promise.all(
-      (['movie', 'tv'] as const).map(async (type) => {
-        if (!ids[type].size) return;
-        const entries = await store.existing(this.source.id, type, [
-          ...ids[type],
-        ]);
-        for (const [id, { vector }] of entries)
-          candidateVectors.set(recommendationKey(type, id), vector);
-      })
+    const candidateVectors = await this.candidateVectors(
+      store,
+      pools,
+      negative
     );
     const negativeVectors = negative.flatMap(({ type, id }) => {
       const vector = candidateVectors.get(recommendationKey(type, id));
@@ -2063,7 +2064,7 @@ export class SmartSearchService {
     this.clearRerankScores();
     this.clearDenseCache();
     this.relatedEmbeddings.clear();
-    this.relatedPlots.clear();
+    this.relatedContent.clear();
     this.closing = true;
     if (this.timer) clearTimeout(this.timer);
     this.stopKeywordEnrichment();

@@ -8,17 +8,19 @@ import { useIntl } from 'react-intl';
 
 const messages = defineMessages('components.TitleCard.MatchReason', {
   label: 'Why did {title} match?',
-  requested: 'Like {title}, a title you requested',
-  watched: 'Like {title}, a title you watched',
-  preferred: 'You asked for more like {title}',
-  library: 'Like {title} in your library',
-  similar: 'Like {title}',
-  description: 'Similar plot',
-  lexical: 'Matching words in title or synopsis',
-  keywords: 'Matching TMDB keywords',
-  related: 'Suggested by TMDB',
-  mentions: 'Synopsis mentions {terms}',
-  genres: 'Shared genres: {genres}',
+  recommendationLabel: 'Why was {title} recommended?',
+  requested: 'Based on your request for {title}',
+  watched: 'Because you watched {title}',
+  preferred: 'Because you asked for more like {title}',
+  library: 'Similar to {title} in your library',
+  similar: 'Similar to {title}',
+  description: 'The story matches your search',
+  lexical: 'The title or synopsis contains your search terms',
+  keywords: 'Its topics match your search',
+  related: 'Recommended by TMDB',
+  mentions: 'The synopsis mentions {terms}',
+  topics: 'Shared topics include {topics}',
+  genres: 'Both share {genres}',
 });
 
 const genreNames = new Map<number, string>(genres);
@@ -39,32 +41,44 @@ const MatchReason = ({
   isTouch: boolean;
 }) => {
   const intl = useIntl();
-  const commonGenres = (explanation.sharedGenreIds ?? [])
-    .flatMap((id) => genreNames.get(id) ?? [])
-    .slice(0, 2);
-  const primary = explanation.seedTitle
-    ? intl.formatMessage(
-        explanation.basis ? seedReasons[explanation.basis] : messages.similar,
-        { title: explanation.seedTitle }
-      )
-    : explanation.terms?.length
+  const { seedTitle, basis, terms, topics, description, lexical, tmdb } =
+    explanation;
+  const isRecommendation = !!(seedTitle || basis || tmdb === 'related');
+  const reason = seedTitle
+    ? intl.formatMessage(basis ? seedReasons[basis] : messages.similar, {
+        title: seedTitle,
+      })
+    : terms?.length
       ? intl.formatMessage(messages.mentions, {
-          terms: intl.formatList(
-            explanation.terms.slice(0, 2).map((term) => `“${term}”`)
-          ),
+          terms: intl.formatList(terms.slice(0, 2).map((term) => `“${term}”`)),
         })
-      : explanation.description
+      : description
         ? intl.formatMessage(messages.description)
-        : explanation.lexical
+        : lexical
           ? intl.formatMessage(messages.lexical)
-          : explanation.tmdb
+          : tmdb
             ? intl.formatMessage(
-                explanation.tmdb === 'related'
-                  ? messages.related
-                  : messages.keywords
+                tmdb === 'related' ? messages.related : messages.keywords
               )
             : undefined;
-  if (!primary) return null;
+  if (!reason) return null;
+
+  let clue: string | undefined;
+  if (seedTitle && topics?.length) {
+    clue = intl.formatMessage(messages.topics, {
+      topics: intl.formatList(topics.slice(0, 2)),
+    });
+  } else if (seedTitle) {
+    const commonGenres = (explanation.sharedGenreIds ?? [])
+      // Drama alone offers little insight into why two titles match.
+      .filter((id) => id !== 18)
+      .flatMap((id) => genreNames.get(id)?.replace(/ \(TV\)$/u, '') ?? [])
+      .slice(0, 2);
+    if (commonGenres.length)
+      clue = intl.formatMessage(messages.genres, {
+        genres: intl.formatList(commonGenres),
+      });
+  }
 
   return (
     <Tooltip
@@ -75,32 +89,19 @@ const MatchReason = ({
         trigger: isTouch ? 'click' : ['hover', 'focus'],
       }}
       content={
-        <div className="max-w-56 whitespace-normal leading-snug">
-          <p className="font-medium">{primary}</p>
-          {explanation.seedTitle &&
-            (explanation.tmdb === 'related' || explanation.lexical) && (
-              <p className="mt-1 text-xs text-gray-400">
-                {intl.formatMessage(
-                  explanation.tmdb === 'related'
-                    ? messages.related
-                    : messages.lexical
-                )}
-              </p>
-            )}
-          {!!commonGenres.length && (
-            <p className="mt-1 text-xs text-gray-400">
-              {intl.formatMessage(messages.genres, {
-                genres: intl.formatList(commonGenres),
-              })}
-            </p>
-          )}
+        <div className="max-w-56 whitespace-normal break-words leading-snug">
+          <p className="font-medium">{reason}</p>
+          {clue && <p className="mt-1 text-xs text-gray-400">{clue}</p>}
         </div>
       }
     >
       <Button
         type="button"
         buttonSize="sm"
-        aria-label={intl.formatMessage(messages.label, { title })}
+        aria-label={intl.formatMessage(
+          isRecommendation ? messages.recommendationLabel : messages.label,
+          { title }
+        )}
         className="relative z-40 size-7 rounded-full p-0"
         onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {

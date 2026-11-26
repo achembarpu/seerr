@@ -71,7 +71,7 @@ test('refreshes only public catalog seeds and resolves cached links in provider 
   assert.deepEqual(fetched, ['movie:1', 'tv:1']);
   assert.deepEqual(
     (await readCatalogRecommendations(store, 'tmdb', 'movie', '1')).map(
-      ({ sourceId }) => sourceId
+      ({ document: { sourceId } }) => sourceId
     ),
     ['3', '2']
   );
@@ -159,4 +159,75 @@ test('chooses due work within the catalog cohort even when a lower-ranked title 
   assert.equal(due[0], '2');
   assert.equal(due.at(-1), '1000');
   assert.ok(!due.includes('1001'));
+});
+
+test('recovers reverse links and independent paths without admitting single-hop noise', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await add(
+    store,
+    Array.from({ length: 9 }, (_, index) => document(String(index + 1)))
+  );
+  const refreshedAt = Date.now();
+  const outgoing = {
+    '1': ['2', '3'],
+    '2': ['1', '4', '5'],
+    '3': ['4'],
+    '6': ['1'],
+    '7': ['1'],
+  };
+  await store.setStates(
+    Object.fromEntries(
+      Object.entries(outgoing).map(([id, ids]) => [
+        `catalogRecommendations:tmdb:movie:${id}`,
+        JSON.stringify({ refreshedAt, ids }),
+      ])
+    )
+  );
+  await store.setStates({
+    'catalogRecommendations:tmdb:movie:7': JSON.stringify({
+      refreshedAt: refreshedAt - 90 * 86400000,
+      ids: ['1'],
+    }),
+    'catalogRecommendations:tmdb:tv:8': JSON.stringify({
+      refreshedAt,
+      ids: ['1'],
+    }),
+    'catalogRecommendations:other:movie:9': JSON.stringify({
+      refreshedAt,
+      ids: ['1'],
+    }),
+  });
+
+  const links = await readCatalogRecommendations(store, 'tmdb', 'movie', '1');
+  const entries = new Map(
+    links.map((entry) => [entry.document.sourceId, entry])
+  );
+  assert.deepEqual([...entries.keys()].sort(), ['2', '3', '4', '6']);
+  assert.ok(entries.get('2')!.strength > entries.get('3')!.strength);
+  assert.equal(entries.get('4')!.direct, false);
+  assert.equal(entries.get('6')!.direct, false);
+});
+
+test('keeps underrepresented catalog languages eligible even when they miss the global cutoff', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await add(store, [
+    ...Array.from({ length: 1000 }, (_, index) =>
+      document(String(index + 1), { voteCount: 3000 - index })
+    ),
+    document('2001', { originalLanguage: 'eu', voteCount: 150 }),
+    document('2002', { originalLanguage: 'eu', voteCount: 30 }),
+  ]);
+  const due = await store.catalogRecommendationSeeds(
+    'tmdb',
+    'movie',
+    'catalogRecommendations:tmdb:movie:',
+    Date.now(),
+    2000
+  );
+  assert.equal(due.length, 1001);
+  assert.equal(due.at(-1), '2001');
 });

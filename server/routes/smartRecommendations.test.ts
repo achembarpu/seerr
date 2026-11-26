@@ -134,7 +134,7 @@ it('uses opted-in Plex history first and keeps its recommendation query local', 
     assert.equal(response.body.results[0].matchExplanation.basis, 'history');
     assert.equal(response.headers['cache-control'], 'private, no-store');
     assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[0], [
-      { type: 'tv', id: '31', basis: 'history' },
+      { type: 'tv', id: '31', basis: 'history', viewedAt: 100 },
     ]);
     assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[3], {
       localOnly: true,
