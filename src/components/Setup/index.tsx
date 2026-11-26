@@ -121,7 +121,8 @@ const Setup = () => {
       <ImageFader
         backgroundImages={
           backdrops?.map(
-            (backdrop) => `https://image.tmdb.org/t/p/original${backdrop}`
+            (backdrop) =>
+              `https://image.tmdb.org/t/p/w1920_and_h800_multi_faces${backdrop}`
           ) ?? []
         }
       />
