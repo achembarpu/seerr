@@ -7,12 +7,19 @@ import path from 'path';
 import { setTimeout as delay } from 'timers/promises';
 import { EmbeddingEngine } from './engine';
 import {
+  rankRecommendationPools,
+  ratingEvidence,
+  recommendationKey,
+  recommendationSeedLookback,
+  selectRecommendationSeeds,
+} from './recommendations';
+import {
+  SmartStore,
   documentHash,
   documentText,
   embeddingTextHash,
   foldText,
   plotSearchWords,
-  SmartStore,
   type SmartMatch,
 } from './store';
 import { TmdbMetadataSource } from './tmdb';
@@ -224,40 +231,6 @@ export function searchRerankShortlist(
   };
 }
 
-/** Give each seed a chance in the visible part of the Discover row. */
-export function balanceRecommendationPools(
-  pools: SmartMatch[][]
-): SmartMatch[] {
-  const key = ({ document }: SmartMatch) =>
-    `${document.mediaType}:${document.sourceId}`;
-  const rank = (pool: SmartMatch[]) => {
-    const bestScore = pool[0]?.score || 1;
-    const score = (item: SmartMatch) =>
-      item.score +
-      0.002 *
-        ratingEvidence(item.document) *
-        relevanceStrength(item.score / bestScore);
-    return [...pool].sort((a, b) => score(b) - score(a));
-  };
-  const ranked = rank(fuseSmartCandidates(pools, 60));
-  const active = pools.filter((pool) => pool.length > 0);
-  if (active.length <= 1) return ranked.slice(0, 30);
-
-  const selected = new Map<string, SmartMatch>();
-  const perSeed = active.map(rank);
-  for (let round = 0; round < 2; round++) {
-    for (const pool of perSeed) {
-      const match = pool.find((candidate) => !selected.has(key(candidate)));
-      if (match) selected.set(key(match), match);
-    }
-  }
-  for (const match of ranked) {
-    if (selected.size >= 30) break;
-    if (!selected.has(key(match))) selected.set(key(match), match);
-  }
-  return [...selected.values()];
-}
-
 const relevanceStrength = (score: number) =>
   Math.min(1, Math.max(0, (score - 0.3) / 0.7));
 
@@ -312,20 +285,6 @@ export function storyMatchPenalty(
     if (part.isWordLike && ++words === 16) break;
   }
   return (incompatible ? 0.012 : 0) + 0.008 * (1 - words / 16);
-}
-
-/** Shrink noisy ratings toward the catalog average; missing ratings are neutral. */
-export function ratingEvidence(candidate: SmartDocument): number {
-  const { voteAverage, voteCount } = candidate;
-  if (
-    !Number.isFinite(voteAverage) ||
-    !Number.isFinite(voteCount) ||
-    voteAverage <= 0 ||
-    voteCount <= 0
-  )
-    return 0;
-  const confidence = voteCount / (voteCount + 250);
-  return Math.max(-1, Math.min(1, (voteAverage - 6.7) / 3.3)) * confidence;
 }
 
 export class SmartSearchService {
@@ -1876,30 +1835,40 @@ export class SmartSearchService {
     filters: SmartFilters,
     language?: string
   ) {
-    if (!this.enabled()) return [];
+    if (!seeds.length || !this.enabled() || this.closing) return [];
     // The HTTP server can accept Discover requests before the startup
     // task opens the index. Join its in-progress open instead of reporting
     // that there are no recommendations.
     const store = await this.open().catch(() => undefined);
     if (!store) return [];
-    const unique = [
-      ...new Map(
-        seeds.map((seed) => [`${seed.type}:${seed.id}`, seed])
-      ).values(),
-    ];
-    const exclude = new Set(unique.map((item) => `${item.type}:${item.id}`));
-    const sources = unique.slice(0, 3).map((item) => ({
-      item,
-      remote: this.source.fetchRelated
-        ? withDeadline(
-            this.source.fetchRelated(item.type, item.id, language)
-          ).catch(() => [])
-        : Promise.resolve([]),
-    }));
-    const pools: SmartMatch[][] = [];
+    const unique = new Map(
+      seeds.map((seed) => [recommendationKey(seed.type, seed.id), seed])
+    );
+    const recent = await Promise.all(
+      [...unique.values()]
+        .slice(0, recommendationSeedLookback)
+        .map(async (item) => ({
+          ...item,
+          indexed: await store.find(this.source.id, item.type, item.id),
+        }))
+    );
+    const sources = selectRecommendationSeeds(recent, 5);
+    const remote = Promise.all(
+      sources.map(({ type, id }, index) =>
+        index < 3 && this.source.fetchRelated
+          ? withDeadline(this.source.fetchRelated(type, id, language)).catch(
+              () => []
+            )
+          : []
+      )
+    );
     const seedsBySource = await Promise.all(
-      sources.map(({ item }) =>
-        this.seed(item.type, item.id).catch(() => undefined)
+      sources.map(
+        ({ type, id, indexed }, index) =>
+          indexed ??
+          (index < 3
+            ? withDeadline(this.seed(type, id), 2000).catch(() => undefined)
+            : undefined)
       )
     );
     const vectors = seedsBySource.flatMap((seed) =>
@@ -1907,50 +1876,40 @@ export class SmartSearchService {
     );
     const localPools = vectors.length
       ? await this.runDenseScan(() =>
-          store.searchNeighbors(vectors, filters, 50)
+          store.searchNeighbors(vectors, filters, 80)
         ).catch(() => [])
       : [];
+    const remotePools = await remote;
+    const eligible = (doc: SmartDocument) =>
+      !unique.has(recommendationKey(doc.mediaType, doc.sourceId)) &&
+      matchesFilters(doc, filters);
     let localIndex = 0;
-    for (const [index, { remote }] of sources.entries()) {
+    const ids = { movie: new Set<string>(), tv: new Set<string>() };
+    const pools = sources.map(({ recency }, index) => {
       const seed = seedsBySource[index];
-      const local = seed ? (localPools[localIndex++] ?? []) : [];
-      const related = await remote;
-      const matches = fuseSmartCandidates(
-        [
-          local.map((match) => ({
-            ...match,
-            methods: ['semantic'],
-          })),
-          related
-            .filter((doc) => matchesFilters(doc, filters))
-            .map((document) => ({
-              document,
-              score: 0,
-              methods: ['tmdb-recommendation'],
-            })),
-        ],
-        50
+      const local = (seed ? (localPools[localIndex++] ?? []) : []).filter(
+        ({ document }) => eligible(document)
       );
-      pools.push(
-        matches
-          .filter(
-            (match) =>
-              !exclude.has(
-                `${match.document.mediaType}:${match.document.sourceId}`
-              )
-          )
-          .map((match) => ({
-            ...match,
-            seedTitle: seed?.document.title,
-            sharedGenreIds: seed
-              ? match.document.genreIds.filter((id) =>
-                  seed.document.genreIds.includes(id)
-                )
-              : undefined,
-          }))
-      );
-    }
-    return balanceRecommendationPools(pools);
+      const remote = remotePools[index].filter(eligible).slice(0, 24);
+      for (const { document } of local)
+        ids[document.mediaType].add(document.sourceId);
+      for (const document of remote)
+        ids[document.mediaType].add(document.sourceId);
+      return { seed, recency, local, remote };
+    });
+
+    const candidateVectors = new Map<string, Buffer>();
+    await Promise.all(
+      (['movie', 'tv'] as const).map(async (type) => {
+        if (!ids[type].size) return;
+        const entries = await store.existing(this.source.id, type, [
+          ...ids[type],
+        ]);
+        for (const [id, { vector }] of entries)
+          candidateVectors.set(recommendationKey(type, id), vector);
+      })
+    );
+    return rankRecommendationPools(pools, candidateVectors);
   }
 
   async close(): Promise<void> {
