@@ -5,12 +5,24 @@ import { userAgentRequestInterceptor } from '@server/utils/userAgent';
 import type { AxiosInstance, AxiosRequestConfig } from 'axios';
 import axios from 'axios';
 import rateLimit from 'axios-rate-limit';
+import { createHash } from 'node:crypto';
 
 // 5 minute default TTL (in seconds)
 const DEFAULT_TTL = 300;
 
 // 10 seconds default rolling buffer (in ms)
 const DEFAULT_ROLLING_BUFFER = 10000;
+
+interface PendingGet {
+  promise: Promise<unknown>;
+  transform?: (data: never) => unknown;
+  ttl?: number;
+}
+
+// Cache stores are shared across API clients, while pending requests must not
+// outlive the store or be shared across different credentials.
+const pendingGets = new WeakMap<CacheStore, Map<string, PendingGet>>();
+const rollingRefreshes = new WeakMap<CacheStore, Set<string>>();
 
 export interface ExternalAPIOptions {
   nodeCache?: CacheStore;
@@ -69,20 +81,58 @@ class ExternalAPI {
       headers: config?.headers,
     });
     const cachedItem = cache?.get<T>(cacheKey);
-    if (cachedItem) {
+    if (cachedItem !== undefined) {
       return cachedItem;
     }
 
-    const response = await this.axios.get<T>(endpoint, config);
-    const data = options?.transform
-      ? options.transform(response.data)
-      : response.data;
+    const fetchAndCache = async () => {
+      const response = await this.axios.get<T>(endpoint, config);
+      const data = options?.transform
+        ? options.transform(response.data)
+        : response.data;
 
-    if (cache && ttl !== 0) {
-      cache.set(cacheKey, data, ttl ?? DEFAULT_TTL);
+      if (cache && ttl !== 0) {
+        cache.set(cacheKey, data, ttl ?? DEFAULT_TTL);
+      }
+
+      return data;
+    };
+
+    // Requests with per-caller cancellation or other transport settings must
+    // retain their own lifetime and timeout behavior.
+    if (
+      !cache ||
+      ttl === 0 ||
+      Object.keys(config ?? {}).some(
+        (key) => key !== 'params' && key !== 'headers'
+      )
+    ) {
+      return fetchAndCache();
     }
 
-    return data;
+    let pending = pendingGets.get(cache);
+    if (!pending) {
+      pending = new Map();
+      pendingGets.set(cache, pending);
+    }
+    const pendingKey = `${cacheKey}:${this.axios.defaults.timeout ?? 0}`;
+    const existing = pending.get(pendingKey);
+    if (existing) {
+      if (existing.transform === options?.transform && existing.ttl === ttl) {
+        // Cache reads return independent copies; concurrent callers need the
+        // same protection from each other's mutations.
+        return structuredClone(await existing.promise) as T;
+      }
+      return fetchAndCache();
+    }
+
+    const promise = fetchAndCache();
+    pending.set(pendingKey, { promise, transform: options?.transform, ttl });
+    try {
+      return await promise;
+    } finally {
+      pending.delete(pendingKey);
+    }
   }
 
   protected async post<T>(
@@ -97,7 +147,7 @@ class ExternalAPI {
     });
 
     const cachedItem = this.cache?.get<T>(cacheKey);
-    if (cachedItem) {
+    if (cachedItem !== undefined) {
       return cachedItem;
     }
 
@@ -121,7 +171,7 @@ class ExternalAPI {
     });
     const cachedItem = this.cache?.get<T>(cacheKey);
 
-    if (cachedItem) {
+    if (cachedItem !== undefined) {
       const keyTtl = this.cache?.getTtl(cacheKey) ?? 0;
 
       // If the item has passed our rolling check, fetch again in background
@@ -129,6 +179,25 @@ class ExternalAPI {
         keyTtl - (ttl ?? DEFAULT_TTL) * 1000 <
         Date.now() - DEFAULT_ROLLING_BUFFER
       ) {
+        const canShare =
+          this.cache &&
+          !Object.keys(config ?? {}).some(
+            (key) => key !== 'params' && key !== 'headers'
+          );
+        let refreshing: Set<string> | undefined;
+        const refreshKey = `${cacheKey}:${this.axios.defaults.timeout ?? 0}:${ttl ?? DEFAULT_TTL}`;
+        if (canShare && this.cache) {
+          refreshing = rollingRefreshes.get(this.cache);
+          if (!refreshing) {
+            refreshing = new Set();
+            rollingRefreshes.set(this.cache, refreshing);
+          }
+          if (refreshing.has(refreshKey)) {
+            return cachedItem;
+          }
+          refreshing.add(refreshKey);
+        }
+
         this.axios
           .get<T>(endpoint, config)
           .then((response) => {
@@ -141,7 +210,8 @@ class ExternalAPI {
               endpoint,
               errorMessage: e.message,
             });
-          });
+          })
+          .finally(() => refreshing?.delete(refreshKey));
       }
       return cachedItem;
     }
@@ -166,11 +236,16 @@ class ExternalAPI {
     endpoint: string,
     options?: Record<string, unknown>
   ) {
-    if (!options) {
-      return `${this.baseUrl}${endpoint}`;
-    }
-
-    return `${this.baseUrl}${endpoint}${JSON.stringify(options)}`;
+    const scope = createHash('sha256')
+      .update(
+        JSON.stringify([
+          this.axios.defaults.params,
+          this.axios.defaults.headers,
+          options,
+        ])
+      )
+      .digest('hex');
+    return `${this.baseUrl}${endpoint}:${scope}`;
   }
 }
 
