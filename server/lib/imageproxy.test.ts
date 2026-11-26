@@ -35,7 +35,14 @@ before(async () => {
       return;
     }
 
-    res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+    const cacheControl =
+      req.url === '/stale.jpg'
+        ? 'public, max-age=0, must-revalidate'
+        : 'public, max-age=120, immutable';
+    res.writeHead(200, {
+      'Content-Type': 'image/jpeg',
+      'Cache-Control': cacheControl,
+    });
     res.end(Buffer.alloc(IMAGE_SIZE));
   });
   server.listen(0, '127.0.0.1');
@@ -107,5 +114,29 @@ describe('ImageProxy cache size limit', () => {
     failingPaths.delete('/flaky.jpg');
     const image = await proxy.getImage('/flaky.jpg');
     assert.strictEqual(image.meta.cacheMiss, true);
+  });
+});
+
+describe('ImageProxy freshness', () => {
+  it('reads max-age among other directives and retains the original expiry', async () => {
+    const proxy = new ImageProxy('freshness', baseUrl);
+    const first = await proxy.getImage('/fresh.jpg');
+    const cached = await proxy.getImage('/fresh.jpg');
+
+    assert.strictEqual(first.meta.curRevalidate, 120);
+    assert.strictEqual(cached.meta.revalidateAfter, first.meta.revalidateAfter);
+    assert.ok(cached.meta.curRevalidate <= 120);
+    assert.ok(cached.meta.curRevalidate > 0);
+  });
+
+  it('does not give stale images a new browser cache lifetime', async () => {
+    const proxy = new ImageProxy('stale', baseUrl);
+    const first = await proxy.getImage('/stale.jpg');
+    assert.strictEqual(first.meta.curRevalidate, 0);
+
+    const cached = await proxy.getImage('/stale.jpg');
+    assert.strictEqual(cached.meta.curRevalidate, 0);
+    // Let the background refresh finish before the test server is closed.
+    await Promise.all(proxy['pendingWrites'].values());
   });
 });

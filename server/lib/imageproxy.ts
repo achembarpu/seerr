@@ -278,15 +278,14 @@ class ImageProxy {
       const now = Date.now();
 
       for (const file of files) {
-        const [maxAgeSt, expireAtSt, etag, extension] = file.split('.');
+        const [, expireAtSt, etag, extension] = file.split('.');
         const buffer = await promises.readFile(join(directory, file));
         const expireAt = Number(expireAtSt);
-        const maxAge = Number(maxAgeSt);
 
         return {
           meta: {
-            curRevalidate: maxAge,
-            revalidateAfter: maxAge * 1000 + now,
+            curRevalidate: Math.max(0, Math.floor((expireAt - now) / 1000)),
+            revalidateAfter: expireAt,
             isStale: now > expireAt,
             etag,
             extension,
@@ -335,11 +334,10 @@ class ImageProxy {
         ''
       );
 
-      let maxAge = Number(
-        String(response.headers['cache-control'] ?? '0').split('=')[1]
-      );
-
-      if (!maxAge) maxAge = 86400;
+      const cacheControl = String(response.headers['cache-control'] ?? '');
+      const maxAgeDirective =
+        /(?:^|,)\s*max-age\s*=\s*"?(\d+)"?\s*(?:,|$)/i.exec(cacheControl);
+      const maxAge = maxAgeDirective ? Number(maxAgeDirective[1]) : 86400;
       const expireAt = Date.now() + maxAge * 1000;
       const etag = (response.headers.etag ?? '').replace(/[^\w-]/g, '');
 

@@ -67,7 +67,7 @@ const MediaSlider = ({
       }`;
     },
     {
-      initialSize: 2,
+      initialSize: 1,
       revalidateFirstPage: false,
     }
   );
@@ -104,22 +104,6 @@ const MediaSlider = ({
     });
   }
 
-  useEffect(() => {
-    if (
-      titles.length < 24 &&
-      size < 5 &&
-      (data?.[0]?.totalResults ?? 0) > size * 20
-    ) {
-      setSize(size + 1);
-    }
-
-    if (onNewTitles) {
-      // We aren't reporting all titles. We just want to know if there are any titles
-      // at all for our purposes.
-      onNewTitles(titles.length);
-    }
-  }, [titles, setSize, size, data, onNewTitles]);
-
   const blocklistVisibility = hasPermission(
     [Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST],
     { type: 'or' }
@@ -131,6 +115,33 @@ const MediaSlider = ({
       (title as TvResult | MovieResult).mediaInfo?.status !==
         MediaStatus.BLOCKLISTED
   );
+
+  useEffect(() => {
+    if (
+      data &&
+      data.length === size &&
+      visibleTitles.length < maxItems + (linkUrl ? 4 : 0) &&
+      size < 5 &&
+      size < (data[data.length - 1]?.totalPages ?? 0)
+    ) {
+      setSize(size + 1);
+    }
+
+    if (onNewTitles) {
+      // We aren't reporting all titles. We just want to know if there are any titles
+      // at all for our purposes.
+      onNewTitles(titles.length);
+    }
+  }, [
+    titles.length,
+    visibleTitles.length,
+    maxItems,
+    linkUrl,
+    setSize,
+    size,
+    data,
+    onNewTitles,
+  ]);
   if (hideWhenEmpty && !visibleTitles.length) return null;
   const isLoading = !data && !error;
 
