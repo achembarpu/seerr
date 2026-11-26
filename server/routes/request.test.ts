@@ -285,6 +285,87 @@ async function seedPendingTvRequest(
   });
 }
 
+describe('GET /request/count', () => {
+  it('returns zeros when there are no requests', async () => {
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await agent.get('/request/count');
+
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(res.body, {
+      total: 0,
+      movie: 0,
+      tv: 0,
+      pending: 0,
+      approved: 0,
+      declined: 0,
+      processing: 0,
+      available: 0,
+      completed: 0,
+    });
+  });
+
+  it('counts each request using the matching standard or 4K media status', async () => {
+    const requestedBy = await getRepository(User).findOneOrFail({
+      where: { email: 'demo@seerr.dev' },
+    });
+    const scenarios = [
+      { status: MediaRequestStatus.APPROVED, is4k: false, available: false },
+      { status: MediaRequestStatus.APPROVED, is4k: false, available: true },
+      { status: MediaRequestStatus.APPROVED, is4k: true, available: false },
+      { status: MediaRequestStatus.APPROVED, is4k: true, available: true },
+      { status: MediaRequestStatus.PENDING, is4k: false, available: false },
+      { status: MediaRequestStatus.DECLINED, is4k: false, available: false },
+      { status: MediaRequestStatus.COMPLETED, is4k: false, available: false },
+      { status: MediaRequestStatus.FAILED, is4k: false, available: false },
+    ];
+
+    for (const [index, scenario] of scenarios.entries()) {
+      const type = index >= 6 ? MediaType.TV : MediaType.MOVIE;
+      const selectedStatus = scenario.available
+        ? MediaStatus.AVAILABLE
+        : MediaStatus.PROCESSING;
+      const otherStatus = scenario.available
+        ? MediaStatus.PROCESSING
+        : MediaStatus.AVAILABLE;
+      const media = await getRepository(Media).save(
+        new Media({
+          mediaType: type,
+          tmdbId: 20000 + index,
+          status: scenario.is4k ? otherStatus : selectedStatus,
+          status4k: scenario.is4k ? selectedStatus : otherStatus,
+        }),
+        { listeners: false }
+      );
+      await getRepository(MediaRequest).save(
+        new MediaRequest({
+          type,
+          status: scenario.status,
+          is4k: scenario.is4k,
+          media,
+          requestedBy,
+        }),
+        { listeners: false }
+      );
+    }
+
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await agent.get('/request/count');
+
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(res.body, {
+      total: 8,
+      movie: 6,
+      tv: 2,
+      pending: 1,
+      approved: 4,
+      declined: 1,
+      processing: 2,
+      available: 2,
+      completed: 1,
+    });
+  });
+});
+
 describe('DELETE /request/:requestId', () => {
   it('allows the owner to delete their own pending request', async () => {
     const mediaRequest = await seedRequest();
