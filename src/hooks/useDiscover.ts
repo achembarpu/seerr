@@ -1,7 +1,7 @@
 import useToasts from '@app/hooks/useToasts';
 import globalMessages from '@app/i18n/globalMessages';
 import { MediaStatus } from '@server/constants/media';
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useIntl } from 'react-intl';
 import useSWRInfinite from 'swr/infinite';
 import useSettings from './useSettings';
@@ -63,14 +63,14 @@ const useDiscover = <
     hideAvailable = true,
     hideBlocklisted = true,
     hideRequested = true,
-    initialSize = 3,
+    initialSize = 1,
   } = {}
 ): DiscoverResult<T, S> => {
   const settings = useSettings();
   const { hasPermission } = useUser();
   const { addToast } = useToasts();
   const intl = useIntl();
-  const { data, error, size, setSize, isValidating, mutate } = useSWRInfinite<
+  const { data, error, size, setSize, mutate } = useSWRInfinite<
     BaseSearchResult<T> & S
   >(
     (pageIndex: number, previousPageData) => {
@@ -101,18 +101,15 @@ const useDiscover = <
   );
 
   const resultIds = new Set<string>();
+  const fetchingMore = useRef(false);
 
-  const isLoadingInitialData = !data && !error;
+  const isLoadingFirstPage = !data && !error;
   const isLoadingMore =
-    isLoadingInitialData ||
-    (size > 0 &&
+    isLoadingFirstPage ||
+    (!error &&
       !!data &&
-      typeof data[size - 1] === 'undefined' &&
-      isValidating);
-
-  const fetchMore = () => {
-    setSize(size + 1);
-  };
+      size > data.length &&
+      (data[data.length - 1]?.totalPages ?? 0) > data.length);
 
   let titles = (data ?? []).reduce((a, v) => {
     const results: T[] = [];
@@ -159,11 +156,25 @@ const useDiscover = <
     });
   }
 
-  const isEmpty = !isLoadingInitialData && titles?.length === 0;
   const isReachingEnd =
-    isEmpty ||
     (!!data && (data[data?.length - 1]?.results.length ?? 0) < 20) ||
     (!!data && (data[data.length - 1]?.totalPages ?? 0) <= data.length);
+  const isLoadingInitialData =
+    isLoadingFirstPage || (titles.length === 0 && isLoadingMore);
+  const isEmpty = !isLoadingInitialData && titles.length === 0 && isReachingEnd;
+
+  const fetchMore = () => {
+    if (fetchingMore.current || isLoadingMore || isReachingEnd || error) return;
+    fetchingMore.current = true;
+    void setSize(size + 1).then(
+      () => {
+        fetchingMore.current = false;
+      },
+      () => {
+        fetchingMore.current = false;
+      }
+    );
+  };
 
   useEffect(() => {
     if (error && titles.length) {

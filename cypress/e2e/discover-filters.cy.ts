@@ -21,7 +21,7 @@ describe('Discover filters', () => {
     cy.visit('/discover/tv');
     cy.contains('button', '0 Active Filters').click();
     cy.contains('h2', 'Filters').should('be.visible');
-    cy.contains('First Air Date').should('be.visible');
-    cy.contains('Status').should('be.visible');
+    cy.contains('div', /^First Air Date$/).should('be.visible');
+    cy.contains('span', /^Status$/).should('be.visible');
   });
 });
