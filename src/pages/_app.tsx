@@ -20,13 +20,14 @@ import axios from 'axios';
 import type { AppInitialProps, AppProps } from 'next/app';
 import App from 'next/app';
 import Head from 'next/head';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Toaster } from 'react-hot-toast';
 import { IntlProvider } from 'react-intl';
 import { SWRConfig } from 'swr';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const loadLocaleData = (locale: AvailableLocale): Promise<any> => {
+const loadLocaleModule = (
+  locale: AvailableLocale
+): Promise<{ default: MessagesType }> => {
   switch (locale) {
     case 'ar':
       return import('../i18n/locale/ar.json');
@@ -105,6 +106,9 @@ const loadLocaleData = (locale: AvailableLocale): Promise<any> => {
   }
 };
 
+const loadLocaleData = (locale: AvailableLocale): Promise<MessagesType> =>
+  loadLocaleModule(locale).then((module) => module.default);
+
 // Custom types so we can correctly type our GetInitialProps function
 // with our combined user prop
 // This is specific to _app.tsx. Other pages will not need to do this!
@@ -130,9 +134,22 @@ const CoreApp: Omit<NextAppComponentType, 'origGetInitialProps'> = ({
   let component: React.ReactNode;
   const [loadedMessages, setMessages] = useState<MessagesType>(messages);
   const [currentLocale, setLocale] = useState<AvailableLocale>(locale);
+  const initialMessages = useRef({ locale, messages });
 
   useEffect(() => {
-    loadLocaleData(currentLocale).then(setMessages);
+    if (currentLocale === initialMessages.current.locale) {
+      setMessages(initialMessages.current.messages);
+      return;
+    }
+
+    let active = true;
+    loadLocaleData(currentLocale).then((newMessages) => {
+      if (active) setMessages(newMessages);
+    });
+
+    return () => {
+      active = false;
+    };
   }, [currentLocale]);
 
   const { hasPermission } = useUser();
