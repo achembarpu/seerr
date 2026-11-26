@@ -1,12 +1,15 @@
-import AddEmailModal from '@app/components/Login/AddEmailModal';
+import Modal from '@app/components/Common/Modal';
 import { useUser } from '@app/hooks/useUser';
 import defineMessages from '@app/utils/defineMessages';
+import { Transition } from '@headlessui/react';
 import {
   ChevronRightIcon,
   ExclamationTriangleIcon,
 } from '@heroicons/react/24/outline';
-import { useState } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import { useIntl } from 'react-intl';
+
+const AddEmailModal = lazy(() => import('@app/components/Login/AddEmailModal'));
 
 const messages = defineMessages('components.Layout.UserWarnings', {
   emailRequired: 'An email address is required.',
@@ -43,13 +46,21 @@ const UserWarnings: React.FC = () => {
   return (
     <>
       {showEmailModal && (
-        <AddEmailModal
-          onClose={() => setShowEmailModal(false)}
-          onSave={() => {
-            setShowEmailModal(false);
-            revalidate();
-          }}
-        />
+        <Suspense
+          fallback={
+            <Transition show appear>
+              <Modal loading onCancel={() => setShowEmailModal(false)} />
+            </Transition>
+          }
+        >
+          <AddEmailModal
+            onClose={() => setShowEmailModal(false)}
+            onSave={() => {
+              setShowEmailModal(false);
+              revalidate();
+            }}
+          />
+        </Suspense>
       )}
       <button
         onClick={showSetEmail ? () => setShowEmailModal(true) : undefined}

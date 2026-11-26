@@ -11,7 +11,6 @@ import type { User } from '@app/hooks/useUser';
 import { Permission, useUser } from '@app/hooks/useUser';
 import '@app/styles/globals.css';
 import { polyfillIntl } from '@app/utils/polyfillIntl';
-import { getHostAndPort } from '@app/utils/urlHelper';
 import '@fontsource-variable/inter';
 import { MediaServerType } from '@server/constants/server';
 import type { PublicSettingsResponse } from '@server/interfaces/api/settingsInterfaces';
@@ -285,6 +284,7 @@ CoreApp.getInitialProps = async (initialProps) => {
   };
 
   if (ctx.res) {
+    const { getHostAndPort } = await import('@app/utils/urlHelper');
     // Check if app is initialized and redirect if necessary
     const response = await axios.get<PublicSettingsResponse>(
       `http://${getHostAndPort()}/api/v1/settings/public`
