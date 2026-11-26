@@ -65,6 +65,7 @@ export function explainMatch(
     terms: terms.size ? [...terms] : undefined,
     seedTitle: match.seedTitle || undefined,
     basis,
+    topics: match.topics?.length ? match.topics : undefined,
     sharedGenreIds: match.sharedGenreIds?.length
       ? match.sharedGenreIds
       : undefined,

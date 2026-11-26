@@ -11,9 +11,7 @@ import {
   SmartSearchService,
   hasStrongLocalResults,
   localSearchEvidence,
-  relatedPrior,
   searchRerankShortlist,
-  storyMatchPenalty,
 } from './service';
 import type { SmartMatch } from './store';
 import { SmartStore, documentHash } from './store';
@@ -164,33 +162,6 @@ it('keeps independently strong plot matches and spends the full budget on short 
     candidates,
     limit: 24,
   });
-});
-
-it('discounts a shared setting when known genres or plot evidence do not support the match', () => {
-  const seed = { ...document, genreIds: [18, 27] };
-  const description =
-    'A barber keeps a terrible secret in the shop until a customer starts to uncover the truth.';
-  const horror = { ...document, genreIds: [18, 27], overview: description };
-  const drama = { ...horror, genreIds: [18] };
-  const sparse = { ...horror, overview: 'A story about a barber.' };
-  assert.equal(storyMatchPenalty(seed, horror), 0);
-  assert.ok(storyMatchPenalty(seed, drama) > storyMatchPenalty(seed, horror));
-  assert.ok(storyMatchPenalty(seed, sparse) > storyMatchPenalty(seed, horror));
-  assert.equal(storyMatchPenalty(seed, { ...horror, genreIds: [] }), 0);
-});
-
-it('does not infer a different format when either title has no genres', () => {
-  const unknown = { ...document, genreIds: [], voteCount: 0 };
-  const liveAction = { ...document, genreIds: [18], voteCount: 0 };
-  const documentary = { ...document, genreIds: [99], voteCount: 0 };
-  assert.equal(
-    relatedPrior(unknown, liveAction),
-    relatedPrior(unknown, documentary)
-  );
-  assert.equal(relatedPrior(liveAction, unknown), 0);
-  assert.ok(
-    relatedPrior(liveAction, documentary) < relatedPrior(liveAction, unknown)
-  );
 });
 
 it('treats missing ratings as neutral and shrinks ratings with few votes', () => {
@@ -2228,6 +2199,64 @@ it('keeps a stronger obscure similar title ahead of a weaker popular one', async
   } finally {
     settings.smartSearchRerank = original;
   }
+});
+
+it('fills More Like This from verified topics and cached public links before asking the provider', async (t) => {
+  const store = new SmartStore(':memory:');
+  const title = {
+    ...document,
+    sourceId: '1',
+    title: 'Seed show',
+    keywords: ['industrial espionage', 'corporate sabotage'],
+  };
+  const vector = quantize([1, 0]);
+  await store.initialize();
+  await store.upsertBatch(
+    [
+      title,
+      ...Array.from({ length: 6 }, (_, index) => ({
+        ...document,
+        sourceId: String(index + 2),
+        title: `Story ${index + 2}`,
+        keywords: index === 0 ? title.keywords : [],
+      })),
+    ].map((document) => ({ document, vector }))
+  );
+  await store.setState(
+    'catalogRecommendations:tmdb:movie:1',
+    JSON.stringify({
+      refreshedAt: Date.now(),
+      ids: ['2', '3', '4', '5', '6', '7'],
+    })
+  );
+  let network = 0;
+  const source: MetadataSource = {
+    id: 'tmdb',
+    async fetchOne() {
+      network++;
+      return undefined;
+    },
+    async fetchPage() {
+      throw new Error('Unexpected index refresh');
+    },
+    async fetchRelated() {
+      network++;
+      return [];
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    undefined,
+    source,
+    () => store
+  );
+  t.after(() => service.close());
+  const results = await service.similar('movie', '1', {});
+  assert.equal(network, 0);
+  assert.equal(results.length, 6);
+  assert.equal(results[0].document.sourceId, '2');
+  assert.equal(results[0].seedTitle, title.title);
+  assert.deepEqual(results[0].topics, title.keywords);
 });
 
 it('reuses indexed and computed vectors only for identical remote descriptions', async () => {

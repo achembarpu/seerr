@@ -18,6 +18,7 @@ export interface SmartMatch {
   seedTitle?: string;
   seedBasis?: 'feedback' | 'history';
   sharedGenreIds?: number[];
+  topics?: string[];
   methods?: (
     | 'semantic'
     | 'lexical'
@@ -441,6 +442,9 @@ export class SmartStore {
       .run(`CREATE VIRTUAL TABLE IF NOT EXISTS smart_keywords USING fts5(
       keywords, detail=none, tokenize='porter unicode61 remove_diacritics 2'
     )`);
+    await this.run(
+      'CREATE VIRTUAL TABLE IF NOT EXISTS smart_keyword_terms USING fts5vocab(smart_keywords, row)'
+    );
     await this.run(`CREATE INDEX IF NOT EXISTS smart_keyword_enrichment
       ON smart_documents(source, voteCount DESC, id)
       WHERE voteCount >= ${minKeywordEnrichmentVotes}`);
@@ -712,6 +716,123 @@ export class SmartStore {
       .slice(0, 16);
   }
 
+  /** Retrieve whole shared themes. Posting terms narrow the read, then exact tags verify it. */
+  async searchRelatedKeywords(
+    seed: SmartDocument,
+    filters: SmartFilters,
+    signal?: AbortSignal
+  ): Promise<SmartMatch[]> {
+    const row = (
+      await this.readSearchRows<{ keywords: string }>(
+        `SELECT k.keywords FROM smart_documents d JOIN smart_keywords k ON k.rowid = d.id
+       WHERE d.source = ? AND d.mediaType = ? AND d.sourceId = ?`,
+        [seed.source, seed.mediaType, seed.sourceId],
+        signal
+      )
+    )[0];
+    const tagKey = (value: string) => wordsIn(foldText(value)).join(' ');
+    const labels = (row?.keywords.split('\n') ?? seed.keywords ?? []).slice(
+      0,
+      maxKeywords
+    );
+    const phrases = new Map(
+      labels.flatMap((label) => {
+        const key = tagKey(label);
+        return key.length >= 4 ? [[key, label] as const] : [];
+      })
+    );
+    if (!phrases.size) return [];
+    const terms = [
+      ...new Set([...phrases.keys()].flatMap((key) => key.split(' '))),
+    ].slice(0, 256);
+    const frequencies = new Map(
+      (
+        await this.readSearchRows<{ term: string; doc: number }>(
+          `SELECT term, doc FROM smart_keyword_terms WHERE term IN (${terms.map(() => '?').join(',')})`,
+          terms,
+          signal
+        )
+      ).map(({ term, doc }) => [term, doc])
+    );
+    const themes = [...phrases]
+      .map(([key, label]) => {
+        const words = [...new Set(key.split(' '))];
+        const frequency = Math.min(
+          ...words.map((word) => frequencies.get(word) ?? 1200)
+        );
+        // Use frequency as a prior, with a lower ceiling for single words.
+        const weight =
+          Math.min(
+            words.length > 1 ? 0.78 : 0.56,
+            Math.max(0, Math.log(6000 / (frequency + 80)) / 6.5)
+          ) * (label.includes(',') ? 0.64 : 1);
+        return { key, label, words, weight };
+      })
+      .filter(({ weight }) => weight >= 0.22)
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 12);
+    if (!themes.length) return [];
+    const query = themes
+      .map(({ words }) => `(${words.map((word) => `"${word}"`).join(' AND ')})`)
+      .join(' OR ');
+    const { clauses, values } = metadataConditions({
+      ...filters,
+      minVotes: Math.max(5, filters.minVotes ?? 0),
+    });
+    const rows = await this.readSearchRows<{
+      document: string;
+      keywords: string;
+    }>(
+      `WITH ranked AS MATERIALIZED (
+          SELECT smart_keywords.rowid AS id, smart_keywords.rank AS rank
+          FROM smart_keywords CROSS JOIN smart_documents d ON d.id = smart_keywords.rowid
+          WHERE smart_keywords MATCH ? AND d.source = ? AND ${clauses.join(' AND ')}
+          ORDER BY rank, smart_keywords.rowid LIMIT 256
+        )
+        SELECT d.document, k.keywords FROM ranked r
+        CROSS JOIN smart_documents d ON d.id = r.id
+        CROSS JOIN smart_keywords k ON k.rowid = d.id`,
+      [query, seed.source, ...values],
+      signal
+    );
+    return rows
+      .flatMap(({ document, keywords }): SmartMatch[] => {
+        const candidate = JSON.parse(document) as SmartDocument;
+        if (
+          candidate.mediaType === seed.mediaType &&
+          candidate.sourceId === seed.sourceId
+        )
+          return [];
+        const tags = new Set(keywords.split('\n').map(tagKey));
+        const shared = themes.filter(({ key }) => tags.has(key));
+        if (!shared.length) return [];
+        const [first, second, third] = shared;
+        const score = Math.min(
+          1,
+          first.weight * 0.72 +
+            (second?.weight ?? 0) * 0.43 +
+            (third?.weight ?? 0) * 0.18
+        );
+        return [
+          {
+            document: candidate,
+            score,
+            topics: shared
+              .filter(
+                ({ words, label }) => words.length > 1 && !label.includes(',')
+              )
+              .slice(0, 2)
+              .map(({ label }) => label),
+          },
+        ];
+      })
+      .sort(
+        (a, b) =>
+          b.score - a.score || b.document.voteCount - a.document.voteCount
+      )
+      .slice(0, 28);
+  }
+
   async searchKeywords(
     query: string,
     filters: SmartFilters = {},
@@ -836,6 +957,19 @@ export class SmartStore {
     );
   }
 
+  async catalogRecommendationLists(prefix: string, refreshedAfter: number) {
+    return this.read((connection) =>
+      this.all<{ key: string; value: string }>(
+        `SELECT key, value FROM smart_state WHERE key >= ? AND key < ?
+         AND CASE WHEN json_valid(value)
+           THEN json_extract(value, '$.refreshedAt') > ?
+           ELSE 0 END`,
+        [prefix, `${prefix}\uffff`, refreshedAfter],
+        connection
+      )
+    );
+  }
+
   async catalogRecommendationSeeds(
     source: string,
     mediaType: SmartMediaType,
@@ -853,15 +987,38 @@ export class SmartStore {
           WHERE d.source = ? AND d.mediaType = ?
             AND d.voteCount >= ${minKeywordEnrichmentVotes}
           ORDER BY d.voteCount DESC, d.id LIMIT 1000
+        ), language_rank AS MATERIALIZED (
+          SELECT d.id, d.sourceId, d.voteCount, row_number() OVER (
+            PARTITION BY d.language ORDER BY d.voteCount DESC, d.id
+          ) AS position
+          FROM smart_documents d INDEXED BY smart_keyword_enrichment
+          WHERE d.source = ? AND d.mediaType = ?
+            AND d.voteCount >= ${minKeywordEnrichmentVotes} AND d.language <> ''
+        ), alternate AS MATERIALIZED (
+          SELECT id, sourceId, voteCount FROM language_rank
+          WHERE position <= 32 AND id NOT IN (SELECT id FROM cohort)
+          ORDER BY position, voteCount DESC, id LIMIT 480
         ), due AS (
           SELECT c.*, CASE WHEN json_valid(s.value)
             THEN COALESCE(CAST(json_extract(s.value, '$.refreshedAt') AS INTEGER), 0)
             ELSE 0 END AS refreshedAt
-          FROM cohort c LEFT JOIN smart_state s ON s.key = ? || c.sourceId
+          FROM (
+            SELECT *, 0 AS alternate FROM cohort
+            UNION ALL
+            SELECT *, 1 AS alternate FROM alternate
+          ) c LEFT JOIN smart_state s ON s.key = ? || c.sourceId
         )
         SELECT sourceId FROM due WHERE refreshedAt <= ?
-        ORDER BY refreshedAt, voteCount DESC, id LIMIT ?`,
-        [source, mediaType, keyPrefix, refreshedBefore, limit],
+        ORDER BY refreshedAt, alternate, voteCount DESC, id LIMIT ?`,
+        [
+          source,
+          mediaType,
+          source,
+          mediaType,
+          keyPrefix,
+          refreshedBefore,
+          limit,
+        ],
         connection
       )
     );

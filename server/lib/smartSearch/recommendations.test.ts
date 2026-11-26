@@ -154,7 +154,7 @@ it('recovers a related but midrange plot and prefers evidence from compatible ge
           { document: good, score: 0.9 },
           { document: weak, score: 0.95 },
         ],
-        catalog: [good],
+        catalog: [{ document: good, strength: 0.68, direct: true }],
       },
     ],
     new Map([
@@ -220,4 +220,90 @@ it('prioritizes an explicit positive and blends it with other evidence across th
   );
   assert.equal(ranked[0].seedBasis, 'feedback');
   assert.ok(ranked.some((match) => match.seedBasis === 'history'));
+});
+
+it('does not let repeated seeds or derivative specials crowd out either interest', () => {
+  const first = quantize([1, 0, 0]);
+  const second = quantize([0, 1, 0]);
+  const shared = [
+    {
+      document: document('special', { title: 'The Office Story Reunion' }),
+      score: 0.81,
+    },
+    { document: document('strong'), score: 0.78 },
+    { document: document('related'), score: 0.77 },
+  ];
+  const ranked = rankRecommendationPools(
+    [
+      {
+        seed: {
+          document: document('seed1', { title: 'The Office Story' }),
+          vector: first,
+        },
+        recency: 1,
+        local: shared,
+        remote: [],
+      },
+      {
+        seed: {
+          document: document('seed2', { title: 'The Office Story' }),
+          vector: first,
+        },
+        recency: 1,
+        local: shared,
+        remote: [],
+      },
+      {
+        seed: { document: document('seed3'), vector: second },
+        recency: 1,
+        local: [{ document: document('distinct'), score: 0.74 }],
+        remote: [],
+      },
+    ],
+    new Map(),
+    3
+  );
+  assert.deepEqual(
+    ranked.map(({ document }) => document.sourceId),
+    ['strong', 'distinct', 'related']
+  );
+});
+
+it('credits specific shared themes but does not let a graph edge override an unrelated plot', () => {
+  const seed = document('source', { genreIds: [18, 27] });
+  const strong = document('specific', { genreIds: [18, 27] });
+  const mismatch = document('mismatch', { genreIds: [99], voteCount: 2000 });
+  const vector = quantize([1, 0]);
+  const [match] = rankRecommendationPools(
+    [
+      {
+        seed: { document: seed, vector },
+        recency: 0,
+        local: [
+          {
+            document: document('baseline', { genreIds: [18, 27] }),
+            score: 0.6,
+          },
+        ],
+        remote: [],
+        keywords: [
+          {
+            document: strong,
+            score: 0.82,
+            topics: ['haunted house', 'family secrets'],
+          },
+        ],
+        catalog: [{ document: mismatch, strength: 1, direct: false }],
+      },
+    ],
+    new Map([
+      ['movie:specific', quantize([0.54, 0.84])],
+      ['movie:mismatch', quantize([0.4, 0.92])],
+    ]),
+    1,
+    [],
+    'similar'
+  );
+  assert.equal(match.document.sourceId, 'specific');
+  assert.deepEqual(match.topics, ['haunted house', 'family secrets']);
 });

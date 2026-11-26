@@ -20,6 +20,7 @@ export interface MatchExplanation {
   seedTitle?: string;
   basis?: 'feedback' | 'history' | 'requests' | 'library';
   sharedGenreIds?: number[];
+  topics?: string[];
 }
 
 interface SearchResult {

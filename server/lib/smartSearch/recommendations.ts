@@ -1,3 +1,4 @@
+import type { CatalogRecommendation } from './catalogRecommendations';
 import type { SmartMatch } from './store';
 import type { SmartDocument, SmartMediaType } from './types';
 import { prepareCosine } from './vectors';
@@ -8,6 +9,7 @@ export interface RecommendationSeed {
   type: SmartMediaType;
   id: string;
   basis?: SmartMatch['seedBasis'];
+  viewedAt?: number;
 }
 
 export const recommendationKey = (type: SmartMediaType, id: string) =>
@@ -19,6 +21,8 @@ const documentKey = (doc: SmartDocument) =>
 const normalizeTitle = (title: string) => title.normalize('NFKC').toLowerCase();
 const titleKey = (title: string) => title.replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
 const titleFamily = (title: string) => titleKey(title.split(':', 1)[0]);
+const titleWords = (title: string) =>
+  ` ${title.replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim()} `;
 
 /** Shrink noisy ratings toward the catalog average. */
 export function ratingEvidence(doc: SmartDocument): number {
@@ -41,9 +45,15 @@ export function selectRecommendationSeeds(
   recent: (RecommendationSeed & { indexed?: Seed })[],
   limit: number
 ) {
+  const latestWatch = Math.max(
+    0,
+    ...recent.map(({ viewedAt }) => viewedAt ?? 0)
+  );
   const remaining = recent.map((entry, index) => ({
     ...entry,
-    recency: 1 / (1 + 0.035 * index),
+    recency: entry.viewedAt
+      ? 0.65 + 0.35 * Math.exp(-(latestWatch - entry.viewedAt) / (28 * 86400))
+      : 1 / (1 + 0.035 * index),
     family: titleFamily(normalizeTitle(entry.indexed?.document.title ?? '')),
     similarity: 0,
   }));
@@ -85,7 +95,8 @@ export interface RecommendationPool {
   recency: number;
   local: SmartMatch[];
   remote: SmartDocument[];
-  catalog?: SmartDocument[];
+  catalog?: CatalogRecommendation[];
+  keywords?: SmartMatch[];
   lexical?: SmartMatch[];
 }
 
@@ -95,32 +106,62 @@ const formatGenres = new Map([
   [10768, [10752]], // War & Politics
 ]);
 
+const genreProfile = (doc: SmartDocument) =>
+  new Set(doc.genreIds.flatMap((id) => formatGenres.get(id) ?? id));
+
 function storyPrior(seed: SmartDocument, doc: SmartDocument): number {
-  const genres = seed.genreIds.flatMap((id) => formatGenres.get(id) ?? id);
-  const other = doc.genreIds.flatMap((id) => formatGenres.get(id) ?? id);
-  const shared = genres.filter((id) => other.includes(id) && id !== 18).length;
-  const genreFit = shared ? (2 * shared) / (genres.length + other.length) : 0;
+  const genres = genreProfile(seed);
+  const other = genreProfile(doc);
+  const distinctive = [...genres].filter((id) => id !== 18 && id !== 36);
+  const shared = distinctive.filter((id) => other.has(id)).length;
+  const genreFit = shared ? (2 * shared) / (genres.size + other.size) : 0;
   const mismatched = (genre: number) =>
-    genres.length &&
-    other.length &&
-    genres.includes(genre) !== other.includes(genre);
+    genres.size && other.size && genres.has(genre) !== other.has(genre);
+  const genreMismatch =
+    distinctive.length &&
+    [...other].some((id) => id !== 18 && id !== 36) &&
+    !shared;
   return (
-    0.05 * genreFit +
+    0.07 * genreFit +
     (seed.originalLanguage === doc.originalLanguage ? 0.014 : 0) -
-    (seed.mediaType === doc.mediaType ? 0 : 0.012) -
-    (mismatched(99) ? 0.12 : 0) -
-    (mismatched(16) ? 0.045 : 0)
+    (seed.mediaType === doc.mediaType ? 0 : 0.009) -
+    (mismatched(99) ? 0.15 : 0) -
+    (mismatched(16) ? 0.055 : 0) -
+    (mismatched(10764) || mismatched(10767) ? 0.1 : 0) -
+    (genreMismatch ? 0.038 : 0)
   );
 }
 
-function qualityPrior(doc: SmartDocument): number {
-  return (
-    0.045 * ratingEvidence(doc) +
-    0.065 *
-      Math.min(1, Math.log1p(Math.max(0, doc.voteCount)) / Math.log(101)) -
-    (doc.card.posterPath ? 0 : 0.035) -
-    (doc.overview ? 0 : 0.035)
+function qualityPrior(doc: SmartDocument, similar: boolean): number {
+  const audience = Math.min(
+    1,
+    Math.log1p(Math.max(0, doc.voteCount)) / Math.log(2001)
   );
+  return (
+    (similar ? 0.024 : 0.055) * ratingEvidence(doc) +
+    (similar ? 0.036 : 0.09) * audience -
+    (doc.card.posterPath ? 0 : 0.04) -
+    (doc.overview ? 0 : 0.055)
+  );
+}
+
+function interestGroups(pools: RecommendationPool[]): number[] {
+  const leaders: number[] = [];
+  return pools.map(({ seed, basis }, index) => {
+    const group =
+      seed &&
+      leaders.find((other) => {
+        const leader = pools[other];
+        return (
+          leader.seed &&
+          leader.basis === basis &&
+          prepareCosine(seed.vector)(leader.seed.vector) >= 0.69
+        );
+      });
+    if (group !== undefined) return group;
+    leaders.push(index);
+    return index;
+  });
 }
 
 function plotSupport(
@@ -150,13 +191,16 @@ export function rankRecommendationPools(
   pools: RecommendationPool[],
   vectors: ReadonlyMap<string, Buffer>,
   limit = 30,
-  dismissed: readonly Buffer[] = []
+  dismissed: readonly Buffer[] = [],
+  mode: 'discover' | 'similar' = 'discover'
 ): SmartMatch[] {
+  const similar = mode === 'similar';
   type Evidence = {
     match: SmartMatch;
     pool: number;
     score: number;
     supplemental: boolean;
+    affinity: number;
   };
   const candidates = new Map<
     string,
@@ -166,12 +210,23 @@ export function rankRecommendationPools(
       vector?: Buffer;
       redundancy: number;
       feedbackPenalty: number;
+      corroboration: number;
     }
   >();
   const dissimilarity = dismissed.map(prepareCosine);
+  const groups = interestGroups(pools);
   pools.forEach(
     (
-      { seed, basis, recency, local, remote, catalog = [], lexical = [] },
+      {
+        seed,
+        basis,
+        recency,
+        local,
+        remote,
+        catalog = [],
+        lexical = [],
+        keywords = [],
+      },
       pool
     ) => {
       const nearest = new Map(
@@ -181,13 +236,17 @@ export function rankRecommendationPools(
         remote.map((doc, rank) => [documentKey(doc), { doc, rank }])
       );
       const links = new Map(
-        catalog.map((doc, rank) => [documentKey(doc), { doc, rank }])
+        catalog.map((entry) => [documentKey(entry.document), entry])
       );
       const topics = new Map(
         lexical.map((match) => [documentKey(match.document), match])
       );
+      const themes = new Map(
+        keywords.map((match) => [documentKey(match.document), match])
+      );
       const similarity = seed && prepareCosine(seed.vector);
-      const seedTitle = titleKey(normalizeTitle(seed?.document.title ?? ''));
+      const seedTitle = titleWords(normalizeTitle(seed?.document.title ?? ''));
+      const seedTitleLength = seedTitle.trim().length;
       // Cosines from different seeds have different baselines. Keep some of
       // the absolute confidence while comparing each match to its neighborhood.
       const neighborhood = local[19]?.score;
@@ -200,13 +259,19 @@ export function rankRecommendationPools(
         ...related.keys(),
         ...links.keys(),
         ...topics.keys(),
+        ...themes.keys(),
       ])) {
         const match = nearest.get(id);
         const upstream = related.get(id);
         const link = links.get(id);
         const topic = topics.get(id);
+        const theme = themes.get(id);
         const document =
-          match?.document ?? link?.doc ?? upstream?.doc ?? topic!.document;
+          match?.document ??
+          link?.document ??
+          upstream?.doc ??
+          topic?.document ??
+          theme!.document;
         const title = normalizeTitle(document.title);
         const vector = vectors.get(id);
         // Votes and provider rank are bounded priors. Indexed provider results
@@ -221,34 +286,69 @@ export function rankRecommendationPools(
           semantic >= Math.max(0.25, (neighborhood ?? 0.45) - 0.2)
             ? topic.score * plotSupport(seed.document, document, topic.score)
             : 0;
-        if (!match && !link && !upstream && !plot) continue;
-        // One provider list is a useful retrieval path. Keep its influence
-        // below independently corroborated, specific plot evidence.
-        const catalogBonus = link ? 0.12 / Math.sqrt(1 + link.rank / 4) : 0;
-        const plotBonus = (plot >= 0.8 ? 0.26 : 0.14) * plot;
+        const fit = seed ? storyPrior(seed.document, document) : 0;
+        const threshold = Math.max(0.24, (neighborhood ?? 0.45) - 0.21);
+        const tagSupport =
+          theme && semantic !== undefined && semantic >= threshold
+            ? theme.score * (fit < -0.045 ? 0.4 : 1)
+            : 0;
+        // Indirect links need content verification. A direct public link is
+        // useful for sparse metadata, but has less influence when plots clash.
+        const agrees =
+          semantic !== undefined &&
+          semantic >= Math.max(0.35, (neighborhood ?? 0.45) - 0.14) &&
+          fit >= -0.045;
+        const trustedLink = link && (link.direct || agrees) ? link : undefined;
+        if (!match && !trustedLink && !upstream && !plot && !tagSupport)
+          continue;
+        const corroborated = !!match || plot >= 0.33 || tagSupport >= 0.4;
+        const graphBonus =
+          (trustedLink?.strength ?? 0) *
+          (agrees
+            ? corroborated || similar
+              ? 0.135
+              : 0.08
+            : semantic === undefined
+              ? 0.12
+              : 0.035);
+        const plotBonus = (plot >= 0.8 ? 0.3 : 0.15) * plot;
+        const topicBonus = (tagSupport >= 0.63 ? 0.23 : 0.17) * tagSupport;
+        // Plot terms and tagged themes partly overlap. Give the stronger
+        // signal full weight and the other credit only for corroborating it.
+        const detail =
+          Math.max(plotBonus, topicBonus) +
+          0.35 * Math.min(plotBonus, topicBonus);
+        const affinity =
+          (semantic === undefined ? 0.42 : semantic - offset) +
+          fit +
+          detail +
+          graphBonus +
+          (upstream ? (agrees ? 0.072 : 0.036) / (1 + upstream.rank / 6) : 0);
+        const titleOverlap =
+          seedTitleLength >= 9 &&
+          (semantic ?? 0) >= 0.6 &&
+          titleWords(title).includes(seedTitle);
         const score =
-          (semantic === undefined ? 0.44 : semantic - offset) +
-          (seed ? storyPrior(seed.document, document) : 0) +
-          qualityPrior(document) +
-          (upstream ? 0.09 / (1 + upstream.rank / 6) : 0) +
-          catalogBonus +
-          plotBonus +
-          (seedTitle && titleKey(title) === seedTitle ? -0.07 : 0) +
-          0.04 * recency;
+          affinity +
+          qualityPrior(document, similar) +
+          (similar ? 0 : 0.035 * recency - (titleOverlap ? 0.13 : 0));
         const methods: SmartMatch['methods'] = [];
         if (match) methods.push('semantic');
         if (plot) methods.push('lexical');
-        if (upstream || link) methods.push('tmdb-recommendation');
+        if (tagSupport) methods.push('tmdb-keyword');
+        if (upstream || trustedLink) methods.push('tmdb-recommendation');
         const evidence: Evidence = {
           pool,
           score,
-          supplemental: !match && !upstream,
+          affinity,
+          supplemental: !match && !upstream && !trustedLink?.direct,
           match: {
             document,
             methods,
             score,
             seedTitle: seed?.document.title,
             seedBasis: basis,
+            topics: tagSupport && fit >= -0.045 ? theme?.topics : undefined,
             sharedGenreIds: seed
               ? document.genreIds.filter((id) =>
                   seed.document.genreIds.includes(id)
@@ -264,6 +364,7 @@ export function rankRecommendationPools(
             family: titleFamily(title),
             vector,
             redundancy: 0,
+            corroboration: 0,
             // A negative vote hides the title itself before retrieval is ranked.
             // Only close neighbors should get a penalty for the same vote.
             feedbackPenalty: vector
@@ -278,6 +379,20 @@ export function rankRecommendationPools(
     }
   );
 
+  // A title can fit multiple distinct interests. Near-duplicate seeds
+  // count once, and weak matches cannot collect a bonus by sheer frequency.
+  for (const candidate of candidates.values()) {
+    const independent = new Map<number, number>();
+    for (const { pool, affinity } of candidate.evidence) {
+      const group = groups[pool];
+      independent.set(group, Math.max(affinity, independent.get(group) ?? 0));
+    }
+    const [, second = 0] = [...independent.values()].sort((a, b) => b - a);
+    candidate.corroboration = Math.min(
+      0.045,
+      0.35 * Math.max(0, second - 0.58)
+    );
+  }
   const selected: SmartMatch[] = [];
   const coverage = pools.map(() => 0);
   const supplementalPicks = pools.map(() => 0);
@@ -291,12 +406,14 @@ export function rankRecommendationPools(
           evidence.score +
           (0.105 * pools[evidence.pool].recency +
             (evidence.match.seedBasis === 'feedback' ? 0.08 : 0)) /
-            (1 + coverage[evidence.pool]) -
+            (1 + coverage[groups[evidence.pool]]) +
+          candidate.corroboration -
+          (similar ? 0 : 0.023 * Math.min(4, coverage[groups[evidence.pool]])) -
           (evidence.supplemental
             ? 0.035 * supplementalPicks[evidence.pool]
             : 0) -
           candidate.feedbackPenalty -
-          0.4 * Math.max(0, candidate.redundancy - 0.7);
+          (similar ? 0.25 : 0.4) * Math.max(0, candidate.redundancy - 0.7);
         if (score <= bestScore) continue;
         bestId = id;
         bestScore = score;
@@ -306,11 +423,15 @@ export function rankRecommendationPools(
     if (!bestEvidence) break;
     const best = candidates.get(bestId)!;
     candidates.delete(bestId);
-    selected.push(bestEvidence.match);
+    selected.push(
+      similar ? { ...bestEvidence.match, score: bestScore } : bestEvidence.match
+    );
     if (bestEvidence.supplemental) supplementalPicks[bestEvidence.pool]++;
+    const covered = new Set([groups[bestEvidence.pool]]);
     for (const evidence of best.evidence)
       if (evidence.score >= bestEvidence.score - 0.07)
-        coverage[evidence.pool]++;
+        covered.add(groups[evidence.pool]);
+    for (const group of covered) coverage[group]++;
     const similarity = best.vector && prepareCosine(best.vector);
     for (const candidate of candidates.values()) {
       if (best.family && best.family === candidate.family)

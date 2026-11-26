@@ -186,9 +186,10 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       ...liked
         .slice(0, 3)
         .map((title) => ({ ...title, basis: 'feedback' as const })),
-      ...watched.map(({ type, id }) => ({
+      ...watched.map(({ type, id, viewedAt }) => ({
         type,
         id,
+        viewedAt,
         basis: 'history' as const,
       })),
     ];

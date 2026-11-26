@@ -14,41 +14,129 @@ const catalogPrefix = (source: string) => `catalogRecommendations:${source}:`;
 const typePrefix = (source: string, mediaType: SmartMediaType) =>
   `${catalogPrefix(source)}${mediaType}:`;
 
-/** A miss stays local. Only the scheduled public-catalog worker fills the cache. */
+type Link = { id: string; rank: number };
+type Graph = {
+  outgoing: Map<string, Link[]>;
+  incoming: Map<string, Link[]>;
+};
+
+export interface CatalogRecommendation {
+  document: SmartDocument;
+  strength: number;
+  direct: boolean;
+}
+
+const graphs = new WeakMap<
+  SmartStore,
+  Map<string, { expires: number; value: Promise<Graph> }>
+>();
+const graphLifetime = 5 * 60 * 1000;
+const linkWeight = (rank: number) => 1 / Math.sqrt(1 + rank / 4);
+
+function readGraph(store: SmartStore, prefix: string): Promise<Graph> {
+  let entries = graphs.get(store);
+  if (!entries) graphs.set(store, (entries = new Map()));
+  const now = Date.now();
+  const cached = entries.get(prefix);
+  if (cached && cached.expires > now) return cached.value;
+
+  const value = store
+    .catalogRecommendationLists(prefix, now - maxAge)
+    .then((rows) => {
+      const outgoing = new Map<string, Link[]>();
+      const incoming = new Map<string, Link[]>();
+      for (const { key, value } of rows) {
+        const id = key.slice(prefix.length);
+        const ids: unknown = JSON.parse(value).ids;
+        if (!Array.isArray(ids)) continue;
+        const links = [...new Set(ids)]
+          .filter(
+            (target): target is string =>
+              typeof target === 'string' && target !== id
+          )
+          .slice(0, maxLinks)
+          .map((target, rank) => ({ id: target, rank }));
+        outgoing.set(id, links);
+        for (const link of links) {
+          const reverse = incoming.get(link.id);
+          if (reverse) reverse.push({ id, rank: link.rank });
+          else incoming.set(link.id, [{ id, rank: link.rank }]);
+        }
+      }
+      return { outgoing, incoming };
+    })
+    .catch((error) => {
+      if (entries.get(prefix)?.value === value) entries.delete(prefix);
+      throw error;
+    });
+  entries.set(prefix, { expires: now + graphLifetime, value });
+  return value;
+}
+
+/** Private activity never populates the graph. Expand only locally cached public links. */
 export async function readCatalogRecommendations(
   store: SmartStore,
   source: string,
   mediaType: SmartMediaType,
   id: string
-): Promise<SmartDocument[]> {
-  const raw = await store.getState(`${typePrefix(source, mediaType)}${id}`);
-  if (!raw) return [];
-  let cached: unknown;
-  try {
-    cached = JSON.parse(raw);
-  } catch {
-    return [];
+): Promise<CatalogRecommendation[]> {
+  const graph = await readGraph(store, typePrefix(source, mediaType));
+  const paths = new Map<
+    string,
+    { direct: number; reverse: number; paths: number[] }
+  >();
+  const path = (target: string) => {
+    const existing = paths.get(target);
+    if (existing) return existing;
+    const added = { direct: 0, reverse: 0, paths: [] as number[] };
+    paths.set(target, added);
+    return added;
+  };
+
+  for (const { id: target, rank } of graph.outgoing.get(id) ?? [])
+    path(target).direct = linkWeight(rank);
+  for (const { id: target, rank } of graph.incoming.get(id) ?? [])
+    path(target).reverse = linkWeight(rank);
+
+  // A common intermediate (such as a blockbuster in many lists) is a weak
+  // witness. Two different intermediates can recover a missing direct edge.
+  const bridges = [...paths]
+    .map(([id, { direct, reverse }]) => ({
+      id,
+      weight:
+        Math.max(direct, 0.75 * reverse) /
+        Math.sqrt(1 + (graph.incoming.get(id)?.length ?? 0) / 12),
+    }))
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 12);
+  for (const bridge of bridges) {
+    for (const { id: target, rank } of graph.outgoing.get(bridge.id) ?? []) {
+      if (target !== id)
+        path(target).paths.push(bridge.weight * linkWeight(rank));
+    }
   }
-  if (
-    !cached ||
-    typeof cached !== 'object' ||
-    !('refreshedAt' in cached) ||
-    typeof cached.refreshedAt !== 'number' ||
-    cached.refreshedAt <= Date.now() - maxAge ||
-    !('ids' in cached) ||
-    !Array.isArray(cached.ids)
-  )
-    return [];
-  const ids = cached.ids
-    .filter((related): related is string => typeof related === 'string')
-    .slice(0, maxLinks);
-  const documents = await store.findDocuments(source, mediaType, ids);
-  const byId = new Map(
-    documents.map((document) => [document.sourceId, document])
+  const ranked = [...paths]
+    .flatMap(([target, { direct, reverse, paths }]) => {
+      if (!direct && !reverse && paths.length < 2) return [];
+      paths.sort((a, b) => b - a);
+      const indirect = paths.length > 1 ? 0.27 * (paths[0] + paths[1]) : 0;
+      const strength =
+        direct * 0.68 + reverse * (direct ? 0.24 : 0.48) + indirect;
+      return [{ target, strength: Math.min(1, strength), direct: !!direct }];
+    })
+    .sort(
+      (a, b) => b.strength - a.strength || Number(b.direct) - Number(a.direct)
+    )
+    .slice(0, 36);
+  const docs = await store.findDocuments(
+    source,
+    mediaType,
+    ranked.map(({ target }) => target)
   );
-  return ids.flatMap((related) => {
-    const document = byId.get(related);
-    return document ? [document] : [];
+  const byId = new Map(docs.map((doc) => [doc.sourceId, doc]));
+  return ranked.flatMap(({ target, strength, direct }) => {
+    const document = byId.get(target);
+    return document ? [{ document, strength, direct }] : [];
   });
 }
 
@@ -99,4 +187,5 @@ export async function refreshCatalogRecommendations(
     catalogPrefix(source.id),
     now - maxAge
   );
+  graphs.delete(store);
 }

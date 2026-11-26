@@ -43,3 +43,13 @@ it('does not invent a word match for a cross-language result', () => {
   assert.equal(result.terms, undefined);
   assert.equal(result.description, true);
 });
+
+it('reports verified shared topics separately from literal search terms', () => {
+  const result = explainMatch(
+    { ...match, topics: ['political satire'] },
+    [],
+    'history'
+  );
+  assert.deepEqual(result.topics, ['political satire']);
+  assert.equal(result.terms, undefined);
+});
