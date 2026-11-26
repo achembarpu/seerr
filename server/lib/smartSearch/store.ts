@@ -16,6 +16,7 @@ export interface SmartMatch {
   reranked?: boolean;
   relevanceScore?: number;
   seedTitle?: string;
+  seedBasis?: 'feedback' | 'history';
   sharedGenreIds?: number[];
   methods?: (
     | 'semantic'
@@ -131,6 +132,28 @@ const plotStopwords = new Set([
 ]);
 const wordsIn = (text: string): string[] =>
   text.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+
+function relatedPlotTerms(doc: SmartDocument): string[] {
+  const title = new Set(wordsIn(foldText(doc.title)));
+  // Keep long story terms and skip names echoed from the title. Capitalized
+  // words elsewhere get a chance when a synopsis has too few lowercase terms.
+  const overview = doc.overview.slice(0, 1000).match(/[\p{L}\p{M}]+/gu) ?? [];
+  const terms = overview.filter(
+    (word) => word === word.toLowerCase() || !/^[A-Z][a-z]+$/u.test(word)
+  );
+  return [
+    ...new Set(
+      (terms.length >= 6 ? terms : overview)
+        .map(foldText)
+        .filter(
+          (word) =>
+            word.length >= (/^[a-z]+$/u.test(word) ? 4 : 2) &&
+            !plotStopwords.has(word) &&
+            !title.has(word)
+        )
+    ),
+  ].slice(0, 64);
+}
 export const plotSearchWords = (query: string): string[] =>
   [
     ...new Set(
@@ -403,6 +426,9 @@ export class SmartStore {
     await this.run(
       `CREATE VIRTUAL TABLE IF NOT EXISTS smart_fts USING fts5(title, overview, tokenize='unicode61 remove_diacritics 2')`
     );
+    await this.run(
+      'CREATE VIRTUAL TABLE IF NOT EXISTS smart_plot_terms USING fts5vocab(smart_fts, col)'
+    );
     await this
       .run(`CREATE TRIGGER IF NOT EXISTS smart_fts_insert AFTER INSERT ON smart_documents BEGIN
       INSERT OR REPLACE INTO smart_fts(rowid, title, overview) VALUES (new.id, json_extract(new.document, '$.title'), json_extract(new.document, '$.overview'));
@@ -627,6 +653,65 @@ export class SmartStore {
       });
   }
 
+  /** Complement dense neighbors with locally indexed, specific plot terms. */
+  async searchRelatedPlots(
+    seed: SmartDocument,
+    filters: SmartFilters,
+    signal?: AbortSignal
+  ): Promise<SmartMatch[]> {
+    const words = relatedPlotTerms(seed);
+    if (words.length < 2) return [];
+    const frequencies = await this.readSearchRows<{ term: string }>(
+      `SELECT term FROM smart_plot_terms
+       WHERE col = 'overview' AND term IN (${words.map(() => '?').join(',')})
+         AND doc BETWEEN ? AND ?
+       ORDER BY doc, term LIMIT 9`,
+      [
+        ...words,
+        Math.min(12, Math.max(2, Math.floor(this.lexicalCount / 20000))),
+        Math.max(100, Math.floor(this.lexicalCount * 0.035)),
+      ],
+      signal
+    );
+    if (frequencies.length < 2) return [];
+    const terms = frequencies.map(({ term }) => term);
+    const { clauses, values } = metadataConditions({
+      ...filters,
+      mediaType: filters.mediaType ?? seed.mediaType,
+      minVotes: Math.max(10, filters.minVotes ?? 0),
+    });
+    const rows = await this.readSearchRows<{ document: string }>(
+      `WITH ranked AS MATERIALIZED (
+         SELECT rowid AS id, bm25(smart_fts, 0.0, 1.0) AS rank
+         FROM smart_fts WHERE smart_fts MATCH ? ORDER BY rank, id LIMIT 320
+       )
+       SELECT d.document FROM ranked r JOIN smart_documents d ON d.id = r.id
+       WHERE ${clauses.join(' AND ')} ORDER BY r.rank, r.id LIMIT 72`,
+      [`overview : (${ftsTerms(terms)})`, ...values],
+      signal
+    );
+    return rows
+      .flatMap(({ document }, rank): SmartMatch[] => {
+        const item = JSON.parse(document) as SmartDocument;
+        if (
+          item.sourceId === seed.sourceId &&
+          item.mediaType === seed.mediaType
+        )
+          return [];
+        const synopsis = new Set(wordsIn(foldText(item.overview)));
+        const shared = terms.filter((term) => synopsis.has(term)).length;
+        return shared >= 2
+          ? [
+              {
+                document: item,
+                score: Math.min(1, shared / 3) / (1 + rank / 30),
+              },
+            ]
+          : [];
+      })
+      .slice(0, 16);
+  }
+
   async searchKeywords(
     query: string,
     filters: SmartFilters = {},
@@ -748,6 +833,51 @@ export class SmartStore {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
       WHERE smart_state.value != excluded.value`,
       entries.flat()
+    );
+  }
+
+  async catalogRecommendationSeeds(
+    source: string,
+    mediaType: SmartMediaType,
+    keyPrefix: string,
+    refreshedBefore: number,
+    limit: number
+  ): Promise<string[]> {
+    // Filter the fixed catalog cohort before applying freshness. Otherwise
+    // every successful fetch would let another low-ranked title into scope.
+    const rows = await this.read((connection) =>
+      this.all<{ sourceId: string }>(
+        `WITH cohort AS MATERIALIZED (
+          SELECT d.id, d.sourceId, d.voteCount
+          FROM smart_documents d INDEXED BY smart_keyword_enrichment
+          WHERE d.source = ? AND d.mediaType = ?
+            AND d.voteCount >= ${minKeywordEnrichmentVotes}
+          ORDER BY d.voteCount DESC, d.id LIMIT 1000
+        ), due AS (
+          SELECT c.*, CASE WHEN json_valid(s.value)
+            THEN COALESCE(CAST(json_extract(s.value, '$.refreshedAt') AS INTEGER), 0)
+            ELSE 0 END AS refreshedAt
+          FROM cohort c LEFT JOIN smart_state s ON s.key = ? || c.sourceId
+        )
+        SELECT sourceId FROM due WHERE refreshedAt <= ?
+        ORDER BY refreshedAt, voteCount DESC, id LIMIT ?`,
+        [source, mediaType, keyPrefix, refreshedBefore, limit],
+        connection
+      )
+    );
+    return rows.map(({ sourceId }) => sourceId);
+  }
+
+  async pruneCatalogRecommendations(
+    keyPrefix: string,
+    refreshedBefore: number
+  ): Promise<void> {
+    await this.run(
+      `DELETE FROM smart_state WHERE substr(key, 1, ?) = ?
+        AND CASE WHEN json_valid(value)
+          THEN COALESCE(CAST(json_extract(value, '$.refreshedAt') AS INTEGER), 0)
+          ELSE 0 END <= ?`,
+      [keyPrefix.length, keyPrefix, refreshedBefore]
     );
   }
 

@@ -190,6 +190,37 @@ export class TmdbMetadataSource implements MetadataSource {
     return [...documents.values()];
   }
 
+  async fetchRecommendations(
+    mediaType: SmartMediaType,
+    id: string,
+    signal?: AbortSignal
+  ): Promise<string[]> {
+    const numericId = Number(id);
+    try {
+      const { results } =
+        mediaType === 'movie'
+          ? await this.tmdb.getMovieRecommendations({
+              movieId: numericId,
+              signal,
+            })
+          : await this.tmdb.getTvRecommendations({ tvId: numericId, signal });
+      return results
+        .filter(
+          (item) =>
+            Number.isSafeInteger(item.id) &&
+            item.id > 0 &&
+            !('adult' in item && item.adult)
+        )
+        .map((item) => String(item.id));
+    } catch (error) {
+      const cause = error instanceof Error ? error.cause : undefined;
+      const providerError = isAxiosError(error) ? error : cause;
+      if (isAxiosError(providerError) && providerError.response?.status === 404)
+        return [];
+      throw error;
+    }
+  }
+
   private async searchKeywordPages(
     query: string,
     root: string,

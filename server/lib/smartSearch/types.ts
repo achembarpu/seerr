@@ -55,6 +55,12 @@ export interface MetadataSource {
     id: string,
     language?: string
   ): Promise<SmartDocument[]>;
+  /** Ordered IDs from the provider's public title recommendations. */
+  fetchRecommendations?(
+    mediaType: SmartMediaType,
+    id: string,
+    signal?: AbortSignal
+  ): Promise<string[]>;
   fetchPopular?(
     mediaType: SmartMediaType,
     page: number,

@@ -138,6 +138,40 @@ it('distinguishes unavailable, empty, and retryable keyword-only lookups', async
   assert.deepEqual(request.mock.calls[0].arguments, ['movie', 1, signal]);
 });
 
+it('uses empty catalog edges for proven 404s and propagates transient failures', async (context) => {
+  const tmdb = new TheMovieDb();
+  const gone = { isAxiosError: true, response: { status: 404 } };
+  const wrappedGone = new Error('Missing title', { cause: gone });
+  const retryable = new Error('Temporarily unavailable', {
+    cause: { isAxiosError: true, response: { status: 503 } },
+  });
+  const movie = context.mock.method(
+    tmdb,
+    'getMovieRecommendations',
+    async () => {
+      throw wrappedGone;
+    }
+  );
+  const tv = context.mock.method(
+    tmdb,
+    'getTvRecommendations',
+    async ({ tvId }: { tvId: number }) => {
+      throw tvId === 2 ? gone : retryable;
+    }
+  );
+  const source = new TmdbMetadataSource(tmdb);
+  const { signal } = new AbortController();
+
+  assert.deepEqual(await source.fetchRecommendations('movie', '1', signal), []);
+  assert.deepEqual(await source.fetchRecommendations('tv', '2', signal), []);
+  await assert.rejects(
+    source.fetchRecommendations('tv', '3', signal),
+    (error) => error === retryable
+  );
+  assert.deepEqual(movie.mock.calls[0].arguments, [{ movieId: 1, signal }]);
+  assert.deepEqual(tv.mock.calls[0].arguments, [{ tvId: 2, signal }]);
+});
+
 const keywordPage = (
   page: number,
   total_pages: number,

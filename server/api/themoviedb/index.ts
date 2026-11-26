@@ -584,15 +584,18 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     movieId,
     page = 1,
     language = this.locale,
+    signal,
   }: {
     movieId: number;
     page?: number;
     language?: string;
+    signal?: AbortSignal;
   }): Promise<TmdbSearchMovieResponse> {
     try {
       const data = await this.get<TmdbSearchMovieResponse>(
         `/movie/${movieId}/recommendations`,
         {
+          signal,
           params: {
             page,
             language,
@@ -669,15 +672,18 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     tvId,
     page = 1,
     language = this.locale,
+    signal,
   }: {
     tvId: number;
     page?: number;
     language?: string;
+    signal?: AbortSignal;
   }): Promise<TmdbSearchTvResponse> {
     try {
       const data = await this.get<TmdbSearchTvResponse>(
         `/tv/${tvId}/recommendations`,
         {
+          signal,
           params: {
             page,
             language,
