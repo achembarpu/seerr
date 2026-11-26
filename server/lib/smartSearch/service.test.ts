@@ -1996,10 +1996,12 @@ it('uses ratings only to resolve close library-recommendation matches', async ()
     store: {
       find: () => Promise<{ document: SmartDocument; vector: Buffer }>;
       searchNeighbors: SmartStore['searchNeighbors'];
+      vectorForNeighbor: SmartStore['vectorForNeighbor'];
       existing: SmartStore['existing'];
     };
   };
   internal.store = {
+    vectorForNeighbor: () => undefined,
     async existing() {
       return new Map();
     },
@@ -2089,9 +2091,11 @@ it('uses an established rating to break close similar-title ties', async () => {
     store: {
       find: () => Promise<{ document: SmartDocument; vector: Buffer }>;
       searchNeighbors: SmartStore['searchNeighbors'];
+      vectorForNeighbor: SmartStore['vectorForNeighbor'];
     };
   };
   internal.store = {
+    vectorForNeighbor: () => undefined,
     async find() {
       return {
         document: { ...document, sourceId: 'seed' },
@@ -2159,9 +2163,11 @@ it('keeps a stronger obscure similar title ahead of a weaker popular one', async
     store: {
       find: () => Promise<{ document: SmartDocument; vector: Buffer }>;
       searchNeighbors: SmartStore['searchNeighbors'];
+      vectorForNeighbor: SmartStore['vectorForNeighbor'];
     };
   };
   internal.store = {
+    vectorForNeighbor: () => undefined,
     async find() {
       return {
         document: { ...document, sourceId: 'seed' },
@@ -2307,10 +2313,12 @@ it('reuses indexed and computed vectors only for identical remote descriptions',
     store: {
       find: () => Promise<{ document: SmartDocument; vector: Buffer }>;
       searchNeighbors: SmartStore['searchNeighbors'];
+      vectorForNeighbor: SmartStore['vectorForNeighbor'];
       existing: SmartStore['existing'];
     };
   };
   internal.store = {
+    vectorForNeighbor: () => undefined,
     async existing() {
       return new Map([
         [
@@ -2348,6 +2356,10 @@ it('reuses indexed and computed vectors only for identical remote descriptions',
 
     engine.phase = 'ready';
     remoteNoise.overview = 'New Unrelated synopsis';
+    const { similarLists } = service as unknown as {
+      similarLists: { clear(): void };
+    };
+    similarLists.clear();
     await service.similar('movie', '1', {});
     assert.equal(embedded.length, 2);
     assert.match(embedded[1], /New Unrelated synopsis/);

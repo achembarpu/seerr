@@ -376,6 +376,39 @@ it('reuses saved exact neighbors after restart and reconciles newer catalog chan
   }
 });
 
+it('shares one retained scan between a concurrent shelf and expanded browse list', async () => {
+  const { directory, store } = await versionTestStore();
+  let scans = 0;
+  try {
+    await store.upsertBatch(
+      Array.from({ length: 34 }, (_, index) => ({
+        document: doc(String(index + 1)),
+        vector: quantize([1, (index + 1) / 34]),
+      }))
+    );
+    const videos = [quantize([1, 0])];
+    const options = {
+      retain: 20,
+      fullScan: async (
+        scan: () => Promise<{ id: number; score: number }[][]>
+      ) => {
+        scans++;
+        return scan();
+      },
+    };
+    const [shelf, browse] = await Promise.all([
+      store.searchNeighbors(videos, {}, 6, options),
+      store.searchNeighbors(videos, {}, 20, options),
+    ]);
+    assert.equal(scans, 1);
+    assert.equal(browse[0].length, 20);
+    assert.deepEqual(shelf[0], browse[0].slice(0, 6));
+  } finally {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it('searches a transient in-memory index without a second connection', async () => {
   const store = new SmartStore(':memory:');
   try {

@@ -91,6 +91,10 @@ const nativeVoteBonuses = Buffer.from(
 );
 const littleEndian = endianness() === 'LE';
 
+type NeighborOptions = {
+  retain?: number;
+  fullScan?: (scan: () => Promise<DenseHit[][]>) => Promise<DenseHit[][]>;
+};
 type DenseHit = { id: number; score: number; document?: string };
 type NeighborPool = {
   revision: number;
@@ -240,6 +244,12 @@ export class SmartStore {
     maxSize: 4096,
     sizeCalculation: ({ hits }) => Math.max(1, hits.length),
   });
+  private readonly neighborVectors = new WeakMap<SmartDocument, Buffer>();
+  private neighborWrite: Promise<unknown> = Promise.resolve();
+  private readonly neighborWork = new Map<
+    string,
+    { limit: number; promise: Promise<SmartMatch[][]> }
+  >();
   private readonly documentVersionId = randomUUID();
   private documentRevision = 0;
   private documentWriteEpoch = 0;
@@ -1323,9 +1333,14 @@ export class SmartStore {
     }
   }
 
+  vectorForNeighbor(document: SmartDocument): Buffer | undefined {
+    return this.neighborVectors.get(document);
+  }
+
   private async loadDenseDocuments(
     hits: DenseHit[][],
-    snapshot: sqlite3.Database
+    snapshot: sqlite3.Database,
+    withVectors = false
   ): Promise<SmartMatch[][]> {
     const documents = new Map<number, SmartDocument>();
     const ids = [
@@ -1333,12 +1348,18 @@ export class SmartStore {
     ];
     for (let start = 0; start < ids.length; start += 500) {
       const batch = ids.slice(start, start + 500);
-      const rows = await this.all<Pick<Row, 'id' | 'document'>>(
-        `SELECT id, document FROM smart_documents WHERE id IN (${batch.map(() => '?').join(',')})`,
+      const rows = await this.all<
+        Pick<Row, 'id' | 'document'> & { vector?: Buffer }
+      >(
+        `SELECT id, document${withVectors ? ', vector' : ''} FROM smart_documents WHERE id IN (${batch.map(() => '?').join(',')})`,
         batch,
         snapshot
       );
-      rows.forEach((row) => documents.set(row.id, JSON.parse(row.document)));
+      for (const row of rows) {
+        const document = JSON.parse(row.document) as SmartDocument;
+        documents.set(row.id, document);
+        if (row.vector) this.neighborVectors.set(document, row.vector);
+      }
     }
     return hits.map((group) =>
       group.flatMap(({ id, score }) => {
@@ -1370,9 +1391,35 @@ export class SmartStore {
   async searchNeighbors(
     vectors: readonly Buffer[],
     filters: SmartFilters,
-    limit: number
+    limit: number,
+    options: NeighborOptions = {}
   ): Promise<SmartMatch[][]> {
-    return this.searchVectors(vectors, filters, limit, undefined, limit <= 250);
+    if (limit > 250) return this.searchVectors(vectors, filters, limit);
+    const scope = JSON.stringify([
+      vectors.map((vector) => vector.toString('base64')),
+      filters,
+      Math.min(250, Math.max(limit, options.retain ?? limit)),
+    ]);
+    const pending = this.neighborWork.get(scope);
+    if (pending) {
+      if (pending.limit >= limit)
+        return (await pending.promise).map((matches) =>
+          matches.slice(0, limit)
+        );
+      // The shallow request already finds the full retained shortlist. Join
+      // it before loading the extra documents through a fresh snapshot.
+      await pending.promise.catch(() => []);
+      return this.searchNeighbors(vectors, filters, limit, options);
+    }
+    const promise = this.searchVectors(
+      vectors,
+      filters,
+      limit,
+      undefined,
+      options
+    ).finally(() => this.neighborWork.delete(scope));
+    this.neighborWork.set(scope, { limit, promise });
+    return promise;
   }
 
   private async searchVectors(
@@ -1380,7 +1427,7 @@ export class SmartStore {
     filters: SmartFilters,
     limit: number,
     signal?: AbortSignal,
-    reuseNeighbors = false
+    neighbors?: NeighborOptions
   ): Promise<SmartMatch[][]> {
     signal?.throwIfAborted();
     if (this.closing) throw new Error('Search index is closing');
@@ -1391,12 +1438,13 @@ export class SmartStore {
     // snapshot even when a title is updated or removed during the scan.
     return this.read(async (snapshot, transient) => {
       signal?.throwIfAborted();
-      if (reuseNeighbors && !transient)
-        return await this.searchNeighborSnapshot(
+      if (neighbors && !transient)
+        return this.searchNeighborSnapshot(
           snapshot,
           vectors,
           filters,
-          limit
+          limit,
+          neighbors
         );
       const hits = await this.scanDense(snapshot, vectors, filters, limit, {
         signal,
@@ -1555,8 +1603,10 @@ export class SmartStore {
     snapshot: sqlite3.Database,
     vectors: readonly Buffer[],
     filters: SmartFilters,
-    limit: number
+    limit: number,
+    { retain = limit, fullScan }: NeighborOptions
   ): Promise<SmartMatch[][]> {
+    const retained = Math.min(250, Math.max(limit, retain));
     const scope = [
       filters.mediaType,
       filters.language,
@@ -1582,7 +1632,7 @@ export class SmartStore {
       [],
       snapshot
     );
-    const capacity = limit + neighborReserve;
+    const capacity = retained + neighborReserve;
     type Query = {
       vector: Buffer;
       key: string;
@@ -1595,7 +1645,7 @@ export class SmartStore {
       changed?: Set<number>;
     };
     const queries: Query[] = vectors.map((vector) => {
-      const key = JSON.stringify([vector.toString('base64'), limit, scope]);
+      const key = JSON.stringify([vector.toString('base64'), retained, scope]);
       return {
         vector,
         key,
@@ -1669,7 +1719,11 @@ export class SmartStore {
     for (const query of queries) {
       const previous = query.previous;
       if (previous?.revision === history.latest) {
-        query.matches = previous.matches;
+        if (
+          (previous.matches?.length ?? -1) >=
+          Math.min(limit, previous.hits.length)
+        )
+          query.matches = previous.matches;
         query.hits = previous.hits;
         query.canBeExhaustive = previous.exhaustive;
         continue;
@@ -1690,7 +1744,7 @@ export class SmartStore {
         // Unchanged cached hits still outrank every unchanged row outside the
         // pool. If the reserve cannot cover removals, run the exact full scan.
         const safeCount = previous.exhaustive ? capacity : untouched;
-        if (safeCount >= limit && changed.size <= maxNeighborDelta) {
+        if (safeCount >= retained && changed.size <= maxNeighborDelta) {
           query.safeCount = safeCount;
           query.canBeExhaustive = previous.exhaustive;
           query.changed = changed;
@@ -1703,12 +1757,14 @@ export class SmartStore {
       cold.push(query);
     }
     if (cold.length) {
-      const groups = await this.scanDense(
-        snapshot,
-        cold.map(({ vector }) => vector),
-        filters,
-        capacity
-      );
+      const scan = () =>
+        this.scanDense(
+          snapshot,
+          cold.map(({ vector }) => vector),
+          filters,
+          capacity
+        );
+      const groups = await (fullScan ? fullScan(scan) : scan());
       cold.forEach((query, index) => {
         query.hits = groups[index];
       });
@@ -1741,7 +1797,8 @@ export class SmartStore {
     const toLoad = queries.filter((query) => !query.matches);
     const loaded = await this.loadDenseDocuments(
       toLoad.map(({ hits }) => hits!.slice(0, limit)),
-      snapshot
+      snapshot,
+      true
     );
     toLoad.forEach((query, i) => {
       query.matches = loaded[i];
@@ -1763,20 +1820,23 @@ export class SmartStore {
     ];
     if (save.length) {
       const used = Date.now();
-      await this.run(
-        `INSERT INTO smart_neighborhoods(key, revision, hits, exhaustive, used)
+      this.neighborWrite = this.neighborWrite
+        .then(() =>
+          this.run(
+            `INSERT INTO smart_neighborhoods(key, revision, hits, exhaustive, used)
          VALUES ${save.map(() => '(?, ?, ?, ?, ?)').join(', ')}
          ON CONFLICT(key) DO UPDATE SET revision = excluded.revision, hits = excluded.hits,
            exhaustive = excluded.exhaustive, used = excluded.used
          WHERE excluded.revision >= smart_neighborhoods.revision`,
-        save.flatMap(({ diskKey, hits, canBeExhaustive }) => [
-          diskKey,
-          history.latest,
-          JSON.stringify(hits!.map(({ id, score }) => [id, score])),
-          Number(canBeExhaustive && hits!.length < capacity),
-          used,
-        ])
-      )
+            save.flatMap(({ diskKey, hits, canBeExhaustive }) => [
+              diskKey,
+              history.latest,
+              JSON.stringify(hits!.map(({ id, score }) => [id, score])),
+              Number(canBeExhaustive && hits!.length < capacity),
+              used,
+            ])
+          )
+        )
         .then(() =>
           this.run(`DELETE FROM smart_neighborhoods WHERE key IN (
           SELECT key FROM smart_neighborhoods ORDER BY used DESC, key LIMIT -1 OFFSET ${diskNeighborhoods}
@@ -1784,13 +1844,14 @@ export class SmartStore {
         )
         .catch(() => undefined);
     }
-    return queries.map(({ matches }) => matches!);
+    return queries.map(({ matches }) => matches!.slice(0, limit));
   }
 
   async close(): Promise<void> {
     this.closing = true;
     await this.lexicalTask;
     await Promise.all(this.activeSearches);
+    await this.neighborWrite;
     const idle = this.idleDenseReader;
     this.idleDenseReader = undefined;
     await Promise.all([
