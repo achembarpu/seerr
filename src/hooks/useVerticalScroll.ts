@@ -1,28 +1,23 @@
 import { debounce } from 'lodash';
-import type { MutableRefObject } from 'react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 
-const IS_SCROLLING_CHECK_THROTTLE = 200;
 const BUFFER_HEIGHT = 200;
 
 /**
  * useVerticalScroll is a custom hook to handle infinite scrolling
  *
  * @param callback Callback is executed when page reaches bottom
- * @param shouldFetch Disables callback if true
+ * @param shouldFetch Enables the callback when more results can be loaded
  */
 const useVerticalScroll = (
   callback: () => void,
   shouldFetch: boolean
-): boolean => {
-  const [isScrolling, setScrolling] = useState(false);
+): void => {
+  const callbackRef = useRef(callback);
+  const shouldFetchRef = useRef(shouldFetch);
 
-  type SetTimeoutReturnType = ReturnType<typeof setTimeout>;
-  const scrollingTimer: MutableRefObject<SetTimeoutReturnType | undefined> =
-    useRef(undefined);
-
-  const runCallback = () => {
-    if (shouldFetch) {
+  const runCallback = useCallback(() => {
+    if (shouldFetchRef.current) {
       const scrollTop = Math.max(
         window.pageYOffset,
         document.documentElement.scrollTop,
@@ -32,49 +27,28 @@ const useVerticalScroll = (
         window.innerHeight + scrollTop >=
         document.documentElement.offsetHeight - BUFFER_HEIGHT
       ) {
-        callback();
+        callbackRef.current();
       }
     }
-  };
-
-  const debouncedCallback = debounce(runCallback, 50);
+  }, []);
 
   useEffect(() => {
+    callbackRef.current = callback;
+    shouldFetchRef.current = shouldFetch;
     runCallback();
   });
 
   useEffect(() => {
-    const onScroll = () => {
-      if (scrollingTimer.current !== undefined) {
-        clearTimeout(scrollingTimer.current);
-      }
-      if (!isScrolling) {
-        setScrolling(true);
-      }
-
-      scrollingTimer.current = setTimeout(() => {
-        setScrolling(false);
-      }, IS_SCROLLING_CHECK_THROTTLE);
-      debouncedCallback();
-    };
-
-    const onResize = () => {
-      debouncedCallback();
-    };
-    window.addEventListener('scroll', onScroll, { passive: true });
-    window.addEventListener('resize', onResize, { passive: true });
+    const debouncedCallback = debounce(runCallback, 50);
+    window.addEventListener('scroll', debouncedCallback, { passive: true });
+    window.addEventListener('resize', debouncedCallback, { passive: true });
 
     return () => {
-      window.removeEventListener('scroll', onScroll);
-      window.removeEventListener('resize', onResize);
-
-      if (scrollingTimer.current !== undefined) {
-        clearTimeout(scrollingTimer.current);
-      }
+      window.removeEventListener('scroll', debouncedCallback);
+      window.removeEventListener('resize', debouncedCallback);
+      debouncedCallback.cancel();
     };
-  });
-
-  return isScrolling;
+  }, [runCallback]);
 };
 
 export default useVerticalScroll;
