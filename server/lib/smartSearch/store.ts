@@ -16,7 +16,7 @@ export interface SmartMatch {
   reranked?: boolean;
   relevanceScore?: number;
   seedTitle?: string;
-  seedBasis?: 'feedback' | 'history';
+  seedBasis?: 'feedback' | 'history' | 'requests';
   sharedGenreIds?: number[];
   topics?: string[];
   methods?: (
@@ -95,10 +95,13 @@ type DenseHit = { id: number; score: number; document?: string };
 type NeighborPool = {
   revision: number;
   hits: DenseHit[];
-  matches: SmartMatch[];
+  matches?: SmartMatch[];
   exhaustive: boolean;
 };
 const neighborReserve = 24;
+const diskNeighborhoods = 128;
+const diskNeighborKey = (key: string) =>
+  createHash('sha256').update('neighbors-v1:').update(key).digest('hex');
 const neighborChangeRetention = 8192;
 const maxNeighborDelta = 4096;
 const minKeywordEnrichmentVotes = 100;
@@ -244,6 +247,7 @@ export class SmartStore {
   private canLoadVectorExtension = true;
   private vectorExtensionLoaded = false;
   private nativeVoteRanking?: boolean;
+  private nativeBatchRanking?: boolean;
   private denseCoverAvailable = false;
   constructor(
     private readonly filename: string,
@@ -407,6 +411,10 @@ export class SmartStore {
     await this.run(
       'CREATE TABLE IF NOT EXISTS smart_neighbor_changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id INTEGER NOT NULL)'
     );
+    await this.run(`CREATE TABLE IF NOT EXISTS smart_neighborhoods (
+      key TEXT PRIMARY KEY, revision INTEGER NOT NULL, hits TEXT NOT NULL,
+      exhaustive INTEGER NOT NULL, used INTEGER NOT NULL
+    )`);
     for (const [action, row] of [
       ['INSERT', 'new'],
       ['UPDATE', 'new'],
@@ -425,7 +433,7 @@ export class SmartStore {
         END`);
     }
     await this.run(
-      `CREATE VIRTUAL TABLE IF NOT EXISTS smart_fts USING fts5(title, overview, tokenize='unicode61 remove_diacritics 2')`
+      `CREATE VIRTUAL TABLE IF NOT EXISTS smart_fts USING fts5(title, overview, columnsize=1, tokenize='unicode61 remove_diacritics 2')`
     );
     await this.run(
       'CREATE VIRTUAL TABLE IF NOT EXISTS smart_plot_terms USING fts5vocab(smart_fts, col)'
@@ -459,9 +467,9 @@ export class SmartStore {
       AFTER DELETE ON smart_documents BEGIN
       DELETE FROM smart_keywords WHERE rowid = old.id;
     END`);
-    this.lexicalCount = (
-      await this.all<{ n: number }>('SELECT count(*) AS n FROM smart_fts')
-    )[0].n;
+    // Default FTS5 column sizes have one small row per indexed document.
+    // COUNT on the virtual table reads the much larger synopsis content.
+    this.lexicalCount = await this.countLexical();
     this.lexicalTotal = await this.count();
     this.resumeLexical();
   }
@@ -563,6 +571,7 @@ export class SmartStore {
 
   private async backfillLexical(): Promise<void> {
     let cursor = Number((await this.getState('lexicalCursor')) || 0);
+    const start = cursor;
     let reachedEnd = false;
     while (!this.closing && !this.lexicalPaused) {
       const rows = await this.all<{ id: number }>(
@@ -585,10 +594,10 @@ export class SmartStore {
       await this.setState('lexicalCursor', String(cursor));
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    this.lexicalCount = (
-      await this.all<{ n: number }>('SELECT count(*) AS n FROM smart_fts')
-    )[0].n;
-    this.lexicalTotal = await this.count();
+    if (cursor > start) {
+      this.lexicalCount = await this.countLexical();
+      this.lexicalTotal = await this.count();
+    }
     this.lexicalComplete = reachedEnd;
   }
 
@@ -1146,6 +1155,14 @@ export class SmartStore {
       )
     );
   }
+  private async countLexical(): Promise<number> {
+    return (
+      await this.all<{ n: number }>(
+        'SELECT count(*) AS n FROM smart_fts_docsize'
+      )
+    )[0].n;
+  }
+
   async count(): Promise<number> {
     return (
       await this.all<{ n: number }>('SELECT count(*) AS n FROM smart_documents')
@@ -1214,18 +1231,71 @@ export class SmartStore {
       this.nativeReaders.add(snapshot);
     }
     this.vectorExtensionLoaded = true;
-    this.nativeVoteRanking ??= await this.all(
-      "SELECT 1 FROM pragma_function_list WHERE name = 'seerr_top_votes' AND narg = 6",
-      [],
-      snapshot
-    ).then(
-      (rows) => rows.length > 0,
-      () => false
-    );
+    if (this.nativeVoteRanking === undefined) {
+      const functions = await this.all<{ name: string }>(
+        "SELECT name FROM pragma_function_list WHERE name IN ('seerr_top_votes','seerr_top_batch')",
+        [],
+        snapshot
+      ).catch(() => []);
+      this.nativeVoteRanking = functions.some(
+        ({ name }) => name === 'seerr_top_votes'
+      );
+      this.nativeBatchRanking = functions.some(
+        ({ name }) => name === 'seerr_top_batch'
+      );
+    }
     signal?.throwIfAborted();
     const interrupt = () => snapshot.interrupt();
     signal?.addEventListener('abort', interrupt, { once: true });
     try {
+      const readHits = (
+        data: Buffer,
+        start: number,
+        count: number
+      ): DenseHit[] =>
+        Array.from({ length: count }, (_, index) => {
+          const offset = start + index * 16;
+          return {
+            id: Number(
+              littleEndian
+                ? data.readBigInt64LE(offset)
+                : data.readBigInt64BE(offset)
+            ),
+            score: littleEndian
+              ? data.readDoubleLE(offset + 8)
+              : data.readDoubleBE(offset + 8),
+          };
+        });
+      if (
+        this.nativeBatchRanking &&
+        vectors.length > 1 &&
+        vectors.every(({ length }) => length === vectors[0].length)
+      ) {
+        const [{ hits }] = await this.all<{ hits: Buffer | null }>(
+          `SELECT seerr_top_batch(?, ?, ?, vector, voteCount, id, ?) AS hits
+           FROM smart_documents ${scanIndex} WHERE ${conditions.join(' AND ')}`,
+          [
+            Buffer.concat(vectors),
+            vectors[0].length,
+            limit,
+            nativeVoteBonuses,
+            0,
+            ...filters,
+          ],
+          snapshot
+        );
+        signal?.throwIfAborted();
+        let offset = 0;
+        return vectors.map(() => {
+          if (!hits) return [];
+          const n = littleEndian
+            ? hits.readUInt32LE(offset)
+            : hits.readUInt32BE(offset);
+          const rows = readHits(hits, offset + 4, n);
+          offset += 4 + n * 16;
+          return rows;
+        });
+      }
       const expressions = vectors.map((_, index) =>
         this.nativeVoteRanking
           ? `seerr_top_votes(?, ?, vector, voteCount, id, ?) AS hits${index}`
@@ -1243,22 +1313,7 @@ export class SmartStore {
       signal?.throwIfAborted();
       return vectors.map((_, index) => {
         const result = row[`hits${index}`];
-        const hits: DenseHit[] = [];
-        if (result) {
-          for (let offset = 0; offset < result.length; offset += 16) {
-            hits.push({
-              id: Number(
-                littleEndian
-                  ? result.readBigInt64LE(offset)
-                  : result.readBigInt64BE(offset)
-              ),
-              score: littleEndian
-                ? result.readDoubleLE(offset + 8)
-                : result.readDoubleBE(offset + 8),
-            });
-          }
-        }
-        return hits;
+        return result ? readHits(result, 0, result.length / 16) : [];
       });
     } catch (error) {
       signal?.throwIfAborted();
@@ -1531,6 +1586,7 @@ export class SmartStore {
     type Query = {
       vector: Buffer;
       key: string;
+      diskKey: string;
       previous?: NeighborPool;
       hits?: DenseHit[];
       matches?: SmartMatch[];
@@ -1543,11 +1599,54 @@ export class SmartStore {
       return {
         vector,
         key,
+        diskKey: diskNeighborKey(key),
         previous: this.neighbors.get(key),
         safeCount: capacity,
         canBeExhaustive: true,
       };
     });
+    const missing = queries.filter(({ previous }) => !previous);
+    if (missing.length) {
+      const rows = await this.all<{
+        key: string;
+        revision: number;
+        hits: string;
+        exhaustive: number;
+      }>(
+        `SELECT key, revision, hits, exhaustive FROM smart_neighborhoods
+         WHERE key IN (${missing.map(() => '?').join(',')}) AND revision BETWEEN ? AND ?`,
+        [
+          ...missing.map(({ diskKey }) => diskKey),
+          Math.max(0, history.oldest - 1),
+          history.latest,
+        ],
+        snapshot
+      ).catch(() => []);
+      const byKey = new Map(rows.map((row) => [row.key, row]));
+      for (const query of missing) {
+        const row = byKey.get(query.diskKey);
+        if (!row) continue;
+        try {
+          const hits: [number, number][] = JSON.parse(row.hits);
+          if (
+            !Array.isArray(hits) ||
+            hits.length > capacity ||
+            !hits.every(
+              ([id, score]) =>
+                Number.isSafeInteger(id) && id > 0 && Number.isFinite(score)
+            )
+          )
+            continue;
+          query.previous = {
+            revision: row.revision,
+            exhaustive: !!row.exhaustive,
+            hits: hits.map(([id, score]) => ({ id, score })),
+          };
+        } catch {
+          // Discard a damaged derived record and recalculate from the catalog.
+        }
+      }
+    }
     const oldestCached = Math.min(
       history.latest,
       ...queries.flatMap(({ previous }) =>
@@ -1571,6 +1670,8 @@ export class SmartStore {
       const previous = query.previous;
       if (previous?.revision === history.latest) {
         query.matches = previous.matches;
+        query.hits = previous.hits;
+        query.canBeExhaustive = previous.exhaustive;
         continue;
       }
       if (
@@ -1632,7 +1733,7 @@ export class SmartStore {
                 previous.hits[position].score === score &&
                 !query.changed!.has(id)
             ) &&
-          query.hits.slice(0, limit).length === previous.matches.length
+          query.hits.slice(0, limit).length === previous.matches?.length
         )
           query.matches = previous.matches;
       });
@@ -1654,6 +1755,34 @@ export class SmartStore {
         matches: matches!,
         exhaustive: canBeExhaustive && hits.length < capacity,
       });
+    }
+    const save = [
+      ...new Map(
+        [...cold, ...refresh].map((query) => [query.diskKey, query])
+      ).values(),
+    ];
+    if (save.length) {
+      const used = Date.now();
+      await this.run(
+        `INSERT INTO smart_neighborhoods(key, revision, hits, exhaustive, used)
+         VALUES ${save.map(() => '(?, ?, ?, ?, ?)').join(', ')}
+         ON CONFLICT(key) DO UPDATE SET revision = excluded.revision, hits = excluded.hits,
+           exhaustive = excluded.exhaustive, used = excluded.used
+         WHERE excluded.revision >= smart_neighborhoods.revision`,
+        save.flatMap(({ diskKey, hits, canBeExhaustive }) => [
+          diskKey,
+          history.latest,
+          JSON.stringify(hits!.map(({ id, score }) => [id, score])),
+          Number(canBeExhaustive && hits!.length < capacity),
+          used,
+        ])
+      )
+        .then(() =>
+          this.run(`DELETE FROM smart_neighborhoods WHERE key IN (
+          SELECT key FROM smart_neighborhoods ORDER BY used DESC, key LIMIT -1 OFFSET ${diskNeighborhoods}
+        )`)
+        )
+        .catch(() => undefined);
     }
     return queries.map(({ matches }) => matches!);
   }

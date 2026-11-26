@@ -35,6 +35,7 @@ interface MediaSliderProps {
   sliderKey: string;
   hideWhenEmpty?: boolean;
   maxItems?: number;
+  initialSize?: number;
   extraParams?: string;
   onNewTitles?: (titleCount: number) => void;
   emptyMessage?: (basis: MixedResult['basis']) => string;
@@ -51,6 +52,7 @@ const MediaSlider = ({
   sliderKey,
   hideWhenEmpty = false,
   maxItems = 20,
+  initialSize = 2,
   onNewTitles,
   emptyMessage,
   errorMessage,
@@ -59,21 +61,22 @@ const MediaSlider = ({
 }: MediaSliderProps) => {
   const settings = useSettings();
   const { hasPermission } = useUser();
-  const { data, error, mutate, setSize, size } = useSWRInfinite<MixedResult>(
-    (pageIndex: number, previousPageData: MixedResult | null) => {
-      if (previousPageData && pageIndex + 1 > previousPageData.totalPages) {
-        return null;
-      }
+  const { data, error, isValidating, mutate, setSize, size } =
+    useSWRInfinite<MixedResult>(
+      (pageIndex: number, previousPageData: MixedResult | null) => {
+        if (previousPageData && pageIndex + 1 > previousPageData.totalPages) {
+          return null;
+        }
 
-      return `${url}?page=${pageIndex + 1}${
-        extraParams ? `&${extraParams}` : ''
-      }`;
-    },
-    {
-      initialSize: 2,
-      revalidateFirstPage: false,
-    }
-  );
+        return `${url}?page=${pageIndex + 1}${
+          extraParams ? `&${extraParams}` : ''
+        }`;
+      },
+      {
+        initialSize,
+        revalidateFirstPage: false,
+      }
+    );
 
   let titles = (data ?? []).reduce(
     (a, v) => [...a, ...v.results],
@@ -107,22 +110,6 @@ const MediaSlider = ({
     });
   }
 
-  useEffect(() => {
-    if (
-      titles.length < 24 &&
-      size < 5 &&
-      (data?.[0]?.totalResults ?? 0) > size * 20
-    ) {
-      setSize(size + 1);
-    }
-
-    if (onNewTitles) {
-      // We aren't reporting all titles. We just want to know if there are any titles
-      // at all for our purposes.
-      onNewTitles(titles.length);
-    }
-  }, [titles, setSize, size, data, onNewTitles]);
-
   const blocklistVisibility = hasPermission(
     [Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST],
     { type: 'or' }
@@ -134,8 +121,33 @@ const MediaSlider = ({
       (title as TvResult | MovieResult).mediaInfo?.status !==
         MediaStatus.BLOCKLISTED
   );
+  const visibleCount = visibleTitles.length;
+  useEffect(() => {
+    if (
+      visibleCount < 24 &&
+      size < 5 &&
+      !isValidating &&
+      !error &&
+      (data?.[0]?.totalPages ?? 0) > size
+    ) {
+      setSize(size + 1);
+    }
+
+    if (onNewTitles) {
+      // We aren't reporting all titles. We just want to know if there are any titles
+      // at all for our purposes.
+      onNewTitles(visibleCount);
+    }
+  }, [visibleCount, setSize, size, data, error, isValidating, onNewTitles]);
+
   if (hideWhenEmpty && !visibleTitles.length) return null;
-  const isLoading = !data && !error;
+  const isLoading =
+    !error &&
+    (!data ||
+      (!!emptyMessage &&
+        !visibleCount &&
+        (data[0]?.totalPages ?? 0) > data.length &&
+        data.length < 5));
   const refreshRecommendations = recommendationFeedback ? mutate : undefined;
 
   const finalTitles = visibleTitles.slice(0, maxItems).map((title) => {
@@ -239,7 +251,9 @@ const MediaSlider = ({
           <Slider
             sliderKey={sliderKey}
             isLoading={isLoading}
-            isEmpty={!!emptyMessage && !!data && finalTitles.length === 0}
+            isEmpty={
+              !!emptyMessage && !isLoading && !!data && finalTitles.length === 0
+            }
             emptyMessage={emptyMessage?.(data?.[0]?.basis)}
             items={finalTitles}
           />

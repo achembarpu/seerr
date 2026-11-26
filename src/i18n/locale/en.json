@@ -125,6 +125,7 @@
   "components.Discover.populartv": "Popular Series",
   "components.Discover.recentlyAdded": "Recently Added",
   "components.Discover.recentrequests": "Recent Requests",
+  "components.Discover.recommendationsDisabled": "Turn on Smart Search to see recommendations.",
   "components.Discover.recommendationsUnavailable": "Recommendations couldn’t load. Please try again later.",
   "components.Discover.resetfailed": "Something went wrong resetting the discover customization settings.",
   "components.Discover.resetsuccess": "Sucessfully reset discover customization settings.",

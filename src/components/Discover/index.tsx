@@ -13,6 +13,7 @@ import RecentlyAddedSlider from '@app/components/Discover/RecentlyAddedSlider';
 import StudioSlider from '@app/components/Discover/StudioSlider';
 import TvGenreSlider from '@app/components/Discover/TvGenreSlider';
 import { sliderTitles } from '@app/components/Discover/constants';
+import recommendationMessages from '@app/components/Discover/recommendationMessages';
 import MediaSlider from '@app/components/MediaSlider';
 import { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import useSettings from '@app/hooks/useSettings';
@@ -51,12 +52,6 @@ const messages = defineMessages('components.Discover', {
   customizediscover: 'Customize Discover',
   stopediting: 'Stop Editing',
   createnewslider: 'Create New Slider',
-  noRecommendationSeeds:
-    'Recommendations will appear as Seerr indexes titles from your library and requests.',
-  noVisibleRecommendations:
-    'No recommendations match your visibility settings.',
-  recommendationsUnavailable:
-    'Recommendations couldn’t load. Please try again later.',
 });
 
 const Discover = () => {
@@ -246,17 +241,19 @@ const Discover = () => {
                   sliderKey="smart-recommendations"
                   title={intl.formatMessage(sliderTitles.smartRecommendations)}
                   url="/api/v1/search/smart/recommendations"
+                  linkUrl="/discover/recommended"
+                  initialSize={1}
                   recommendationFeedback
                   loadingMessage={intl.formatMessage(globalMessages.loading)}
                   emptyMessage={(basis) =>
                     intl.formatMessage(
                       basis === 'none'
-                        ? messages.noRecommendationSeeds
-                        : messages.noVisibleRecommendations
+                        ? recommendationMessages.noRecommendationSeeds
+                        : recommendationMessages.noVisibleRecommendations
                     )
                   }
                   errorMessage={intl.formatMessage(
-                    messages.recommendationsUnavailable
+                    recommendationMessages.recommendationsUnavailable
                   )}
                 />
               );

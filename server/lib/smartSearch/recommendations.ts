@@ -4,6 +4,10 @@ import type { SmartDocument, SmartMediaType } from './types';
 import { prepareCosine } from './vectors';
 
 export const recommendationSeedLookback = 24;
+export const recommendationPageSize = 30;
+export const recommendationLimit = recommendationPageSize * 3;
+export const standardRecommendationNeighbors = 72;
+export const extendedRecommendationNeighbors = 120;
 
 export interface RecommendationSeed {
   type: SmartMediaType;
@@ -98,6 +102,8 @@ export interface RecommendationPool {
   catalog?: CatalogRecommendation[];
   keywords?: SmartMatch[];
   lexical?: SmartMatch[];
+  discoveryOnly?: boolean;
+  wider?: SmartMatch[];
 }
 
 const formatGenres = new Map([
@@ -201,6 +207,7 @@ export function rankRecommendationPools(
     score: number;
     supplemental: boolean;
     affinity: number;
+    discoveryOnly: boolean;
   };
   const candidates = new Map<
     string,
@@ -226,6 +233,8 @@ export function rankRecommendationPools(
         catalog = [],
         lexical = [],
         keywords = [],
+        discoveryOnly = false,
+        wider = [],
       },
       pool
     ) => {
@@ -244,6 +253,9 @@ export function rankRecommendationPools(
       const themes = new Map(
         keywords.map((match) => [documentKey(match.document), match])
       );
+      const extended = new Map(
+        wider.map((match) => [documentKey(match.document), match])
+      );
       const similarity = seed && prepareCosine(seed.vector);
       const seedTitle = titleWords(normalizeTitle(seed?.document.title ?? ''));
       const seedTitleLength = seedTitle.trim().length;
@@ -260,24 +272,31 @@ export function rankRecommendationPools(
         ...links.keys(),
         ...topics.keys(),
         ...themes.keys(),
+        ...extended.keys(),
       ])) {
         const match = nearest.get(id);
         const upstream = related.get(id);
         const link = links.get(id);
         const topic = topics.get(id);
         const theme = themes.get(id);
+        const wide =
+          !match && !upstream && !link && !topic && !theme
+            ? extended.get(id)
+            : undefined;
         const document =
           match?.document ??
           link?.document ??
           upstream?.doc ??
           topic?.document ??
-          theme!.document;
+          theme?.document ??
+          wide!.document;
         const title = normalizeTitle(document.title);
         const vector = vectors.get(id);
         // Votes and provider rank are bounded priors. Indexed provider results
         // are checked against the same plot vectors as local retrieval.
         const semantic =
           match?.score ??
+          wide?.score ??
           (similarity && vector ? similarity(vector) : undefined);
         const plot =
           seed &&
@@ -299,7 +318,14 @@ export function rankRecommendationPools(
           semantic >= Math.max(0.35, (neighborhood ?? 0.45) - 0.14) &&
           fit >= -0.045;
         const trustedLink = link && (link.direct || agrees) ? link : undefined;
-        if (!match && !trustedLink && !upstream && !plot && !tagSupport)
+        if (
+          !match &&
+          !trustedLink &&
+          !upstream &&
+          !plot &&
+          !tagSupport &&
+          !wide
+        )
           continue;
         const corroborated = !!match || plot >= 0.33 || tagSupport >= 0.4;
         const graphBonus =
@@ -333,7 +359,7 @@ export function rankRecommendationPools(
           qualityPrior(document, similar) +
           (similar ? 0 : 0.035 * recency - (titleOverlap ? 0.13 : 0));
         const methods: SmartMatch['methods'] = [];
-        if (match) methods.push('semantic');
+        if (match || wide) methods.push('semantic');
         if (plot) methods.push('lexical');
         if (tagSupport) methods.push('tmdb-keyword');
         if (upstream || trustedLink) methods.push('tmdb-recommendation');
@@ -341,7 +367,8 @@ export function rankRecommendationPools(
           pool,
           score,
           affinity,
-          supplemental: !match && !upstream && !trustedLink?.direct,
+          discoveryOnly: discoveryOnly || !!wide,
+          supplemental: !wide && !match && !upstream && !trustedLink?.direct,
           match: {
             document,
             methods,
@@ -383,7 +410,8 @@ export function rankRecommendationPools(
   // count once, and weak matches cannot collect a bonus by sheer frequency.
   for (const candidate of candidates.values()) {
     const independent = new Map<number, number>();
-    for (const { pool, affinity } of candidate.evidence) {
+    for (const { pool, affinity, discoveryOnly } of candidate.evidence) {
+      if (discoveryOnly) continue;
       const group = groups[pool];
       independent.set(group, Math.max(affinity, independent.get(group) ?? 0));
     }
@@ -396,18 +424,26 @@ export function rankRecommendationPools(
   const selected: SmartMatch[] = [];
   const coverage = pools.map(() => 0);
   const supplementalPicks = pools.map(() => 0);
+  // Use explicit requests to discover different interests further down the
+  // list. Watching a title is stronger evidence than requesting one.
+  let personalRemaining = [...candidates.values()].filter(({ evidence }) =>
+    evidence.some(({ discoveryOnly }) => !discoveryOnly)
+  ).length;
   while (selected.length < limit && candidates.size) {
+    const allowDiscovery = selected.length >= 12 || !personalRemaining;
     let bestId = '';
     let bestScore = -Infinity;
     let bestEvidence: Evidence | undefined;
     for (const [id, candidate] of candidates) {
       for (const evidence of candidate.evidence) {
+        if (!allowDiscovery && evidence.discoveryOnly) continue;
         const score =
           evidence.score +
           (0.105 * pools[evidence.pool].recency +
             (evidence.match.seedBasis === 'feedback' ? 0.08 : 0)) /
             (1 + coverage[groups[evidence.pool]]) +
           candidate.corroboration -
+          (evidence.discoveryOnly ? 0.025 : 0) -
           (similar ? 0 : 0.023 * Math.min(4, coverage[groups[evidence.pool]])) -
           (evidence.supplemental
             ? 0.035 * supplementalPicks[evidence.pool]
@@ -423,13 +459,18 @@ export function rankRecommendationPools(
     if (!bestEvidence) break;
     const best = candidates.get(bestId)!;
     candidates.delete(bestId);
+    if (best.evidence.some(({ discoveryOnly }) => !discoveryOnly))
+      personalRemaining--;
     selected.push(
       similar ? { ...bestEvidence.match, score: bestScore } : bestEvidence.match
     );
     if (bestEvidence.supplemental) supplementalPicks[bestEvidence.pool]++;
     const covered = new Set([groups[bestEvidence.pool]]);
     for (const evidence of best.evidence)
-      if (evidence.score >= bestEvidence.score - 0.07)
+      if (
+        (allowDiscovery || !evidence.discoveryOnly) &&
+        evidence.score >= bestEvidence.score - 0.07
+      )
         covered.add(groups[evidence.pool]);
     for (const group of covered) coverage[group]++;
     const similarity = best.vector && prepareCosine(best.vector);

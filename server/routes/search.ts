@@ -14,6 +14,7 @@ import {
   explanationTerms,
 } from '@server/lib/smartSearch/explanation';
 import {
+  recommendationPageSize,
   recommendationSeedLookback,
   type RecommendationSeed,
 } from '@server/lib/smartSearch/recommendations';
@@ -167,13 +168,33 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       return res.status(401).json({ message: 'User missing from request.' });
     res.set('Cache-Control', 'private, no-store');
     const filters = smartFilters(req.query);
-    const [watched, feedback] = await Promise.all([
+    const requestedTitles = async () => {
+      const requests = await getRepository(MediaRequest).find({
+        where: { requestedBy: { id: req.user!.id } },
+        order: { createdAt: 'DESC', id: 'DESC' },
+        take: recommendationSeedLookback,
+      });
+      const seeds = new Map<string, RecommendationSeed>();
+      for (const { media } of requests) {
+        if (
+          !media?.tmdbId ||
+          (media.mediaType !== 'movie' && media.mediaType !== 'tv')
+        )
+          continue;
+        const key = `${media.mediaType}:${media.tmdbId}`;
+        if (!seeds.has(key))
+          seeds.set(key, { type: media.mediaType, id: String(media.tmdbId) });
+      }
+      return [...seeds.values()];
+    };
+    const [watched, feedback, requested] = await Promise.all([
       plexWatchHistory.titles(req.user),
       getRepository(RecommendationFeedback).find({
         where: { userId: req.user.id },
         select: { mediaType: true, tmdbId: true, preference: true },
         order: { updated: 'DESC' },
       }),
+      requestedTitles(),
     ]);
     const liked: RecommendationSeed[] = [];
     const dismissed: RecommendationSeed[] = [];
@@ -202,6 +223,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
           localOnly: true,
           dismissed,
           exclude: liked,
+          ...(requested.length ? { requested } : {}),
         })
       : [];
     const personalBasis =
@@ -210,26 +232,10 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       ? personalBasis
       : 'none';
     if (!matches.length) {
-      const requests = await getRepository(MediaRequest).find({
-        where: { requestedBy: { id: req.user.id } },
-        order: { createdAt: 'DESC', id: 'DESC' },
-        take: recommendationSeedLookback,
-      });
-      const seeds = requests.flatMap(({ media }) =>
-        media?.tmdbId &&
-        (media.mediaType === 'movie' || media.mediaType === 'tv')
-          ? [
-              {
-                type: media.mediaType as SmartMediaType,
-                id: String(media.tmdbId),
-              },
-            ]
-          : []
-      );
-      if (seeds.length) {
+      if (requested.length) {
         basis = 'requests';
         matches = await smartSearch.recommendations(
-          seeds,
+          requested,
           filters,
           req.locale,
           fallbackOptions
@@ -267,14 +273,27 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
         : [];
       basis = matches.length ? 'library' : 'none';
     }
-    const results = await smartCards(matches, req.user, {
-      related: true,
-      basis: basis === 'none' ? undefined : basis,
-    });
+    const requestedPage = Number(req.query.page ?? 1);
+    const page =
+      Number.isSafeInteger(requestedPage) && requestedPage > 0
+        ? requestedPage
+        : 1;
+    const offset = (page - 1) * recommendationPageSize;
+    const results = await smartCards(
+      matches.slice(offset, offset + recommendationPageSize),
+      req.user,
+      {
+        related: true,
+        basis: basis === 'none' ? undefined : basis,
+      }
+    );
     return res.status(200).json({
-      page: 1,
-      totalPages: 1,
-      totalResults: results.length,
+      page,
+      totalPages: Math.max(
+        1,
+        Math.ceil(matches.length / recommendationPageSize)
+      ),
+      totalResults: matches.length,
       results,
       basis,
     });
