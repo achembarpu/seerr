@@ -9,6 +9,7 @@ import { useIntl } from 'react-intl';
 const messages = defineMessages('components.TitleCard.MatchReason', {
   label: 'Why did {title} match?',
   requested: 'Like {title}, a title you requested',
+  watched: 'Like {title}, a title you watched',
   library: 'Like {title} in your library',
   similar: 'Like {title}',
   description: 'Similar plot',
@@ -40,7 +41,9 @@ const MatchReason = ({
           ? messages.requested
           : explanation.basis === 'library'
             ? messages.library
-            : messages.similar,
+            : explanation.basis === 'history'
+              ? messages.watched
+              : messages.similar,
         { title: explanation.seedTitle }
       )
     : explanation.terms?.length

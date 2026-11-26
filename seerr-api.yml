@@ -5301,6 +5301,58 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserSettings'
+  /user/{userId}/settings/plex-watch-history:
+    parameters:
+      - in: path
+        name: userId
+        required: true
+        schema: { type: integer, minimum: 1 }
+    get:
+      summary: Get your Plex watch history sync status
+      tags: [users]
+      responses:
+        '200':
+          description: Your watch history sync status
+          content:
+            application/json:
+              schema: &plexWatchHistoryStatus
+                type: object
+                required: [available, enabled, state, count]
+                properties:
+                  available: { type: boolean }
+                  enabled: { type: boolean }
+                  state:
+                    {
+                      type: string,
+                      enum: [off, pending, syncing, ready, error],
+                    }
+                  count: { type: integer, minimum: 0 }
+                  lastSyncAt: { type: string, format: date-time }
+        '403':
+          description: This setting is private to the account owner
+    put:
+      summary: Enable or disable your Plex watch history sync
+      description: Disabling sync clears the imported watch history.
+      tags: [users]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        '200':
+          description: Updated watch history sync status
+          content:
+            application/json:
+              schema: *plexWatchHistoryStatus
+        '403':
+          description: This setting is private to the account owner
+        '409':
+          description: A Plex account must be linked to enable sync
   /user/{userId}/settings/password:
     get:
       summary: Get password page informatiom
@@ -5700,7 +5752,8 @@ paths:
                 additionalProperties: true
   /search/smart/recommendations:
     get:
-      summary: Recommend media based on the current user's requests
+      summary: Recommend media for the current user
+      description: Uses opted-in Plex playback history when available, with requests and recently available library titles as fallbacks.
       tags: [search]
       parameters:
         - in: query

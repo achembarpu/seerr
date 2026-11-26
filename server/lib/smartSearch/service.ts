@@ -1833,7 +1833,8 @@ export class SmartSearchService {
   async recommendations(
     seeds: { type: SmartMediaType; id: string }[],
     filters: SmartFilters,
-    language?: string
+    language?: string,
+    { localOnly = false } = {}
   ) {
     if (!seeds.length || !this.enabled() || this.closing) return [];
     // The HTTP server can accept Discover requests before the startup
@@ -1855,7 +1856,7 @@ export class SmartSearchService {
     const sources = selectRecommendationSeeds(recent, 5);
     const remote = Promise.all(
       sources.map(({ type, id }, index) =>
-        index < 3 && this.source.fetchRelated
+        !localOnly && index < 3 && this.source.fetchRelated
           ? withDeadline(this.source.fetchRelated(type, id, language)).catch(
               () => []
             )
@@ -1866,7 +1867,7 @@ export class SmartSearchService {
       sources.map(
         ({ type, id, indexed }, index) =>
           indexed ??
-          (index < 3
+          (!localOnly && index < 3
             ? withDeadline(this.seed(type, id), 2000).catch(() => undefined)
             : undefined)
       )

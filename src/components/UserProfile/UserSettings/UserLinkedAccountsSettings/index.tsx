@@ -19,6 +19,7 @@ import { useMemo, useState } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR from 'swr';
 import LinkJellyfinModal from './LinkJellyfinModal';
+import PlexWatchHistorySettings from './PlexWatchHistorySettings';
 
 const messages = defineMessages(
   'components.UserProfile.UserSettings.UserLinkedAccountsSettings',
@@ -256,6 +257,13 @@ const UserLinkedAccountsSettings = () => {
           </h3>
         </div>
       )}
+
+      {user &&
+        currentUser?.id === user.id &&
+        settings.currentSettings.mediaServerType === MediaServerType.PLEX &&
+        accounts.some((account) => account.type === ServerType.PLEX) && (
+          <PlexWatchHistorySettings userId={user.id} />
+        )}
 
       <LinkJellyfinModal
         show={showJellyfinModal}

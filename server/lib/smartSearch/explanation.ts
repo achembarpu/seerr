@@ -39,7 +39,7 @@ function* words(text: string) {
 export function explainMatch(
   match: SmartMatch,
   queryTerms: readonly string[] = [],
-  basis?: 'requests' | 'library'
+  basis?: MatchExplanation['basis']
 ): MatchExplanation {
   const methods = match.methods ?? [];
   const wanted = new Set(queryTerms);

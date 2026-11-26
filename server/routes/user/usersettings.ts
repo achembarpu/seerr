@@ -7,10 +7,12 @@ import { getRepository } from '@server/datasource';
 import { User } from '@server/entity/User';
 import { UserSettings } from '@server/entity/UserSettings';
 import type {
+  PlexWatchHistoryStatus,
   UserSettingsGeneralResponse,
   UserSettingsNotificationsResponse,
 } from '@server/interfaces/api/userSettingsInterfaces';
 import { Permission } from '@server/lib/permissions';
+import plexWatchHistory from '@server/lib/plexWatchHistory';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { isAuthenticated } from '@server/middleware/auth';
@@ -27,6 +29,47 @@ import { Not } from 'typeorm';
 import { canMakePermissionsChange, canModifyUser } from '.';
 
 const userSettingsRoutes = Router({ mergeParams: true });
+
+userSettingsRoutes.get<{ id: string }, PlexWatchHistoryStatus>(
+  '/plex-watch-history',
+  isOwnProfile(),
+  async (req, res, next) => {
+    try {
+      res.set('Cache-Control', 'private, no-store');
+      return res.json(await plexWatchHistory.status(Number(req.params.id)));
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+userSettingsRoutes.put<
+  { id: string },
+  PlexWatchHistoryStatus,
+  { enabled?: unknown }
+>('/plex-watch-history', isOwnProfile(), async (req, res, next) => {
+  try {
+    const userId = Number(req.params.id);
+    if (typeof req.body?.enabled !== 'boolean')
+      return next({
+        status: 400,
+        message: 'A boolean enabled setting is required.',
+      });
+    if (req.body.enabled) {
+      if (!(await plexWatchHistory.enable(userId)))
+        return next({
+          status: 409,
+          message: 'Link a Plex account before enabling watch history.',
+        });
+    } else {
+      await plexWatchHistory.disable(userId);
+    }
+    res.set('Cache-Control', 'private, no-store');
+    return res.json(await plexWatchHistory.status(userId));
+  } catch (error) {
+    return next(error);
+  }
+});
 
 userSettingsRoutes.get<{ id: string }, UserSettingsGeneralResponse>(
   '/main',
@@ -365,6 +408,7 @@ userSettingsRoutes.delete<{ id: string }>(
       user.plexUsername = null;
       user.plexToken = null;
       await userRepository.save(user);
+      await plexWatchHistory.disable(user.id);
 
       return res.status(204).send();
     } catch (e) {

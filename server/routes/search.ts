@@ -5,6 +5,7 @@ import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
 import { MediaRequest } from '@server/entity/MediaRequest';
 import type { User } from '@server/entity/User';
+import plexWatchHistory from '@server/lib/plexWatchHistory';
 import { findSearchProvider } from '@server/lib/search';
 import searchIndex from '@server/lib/searchIndex/service';
 import {
@@ -19,7 +20,11 @@ import type {
   SmartMediaType,
 } from '@server/lib/smartSearch/types';
 import logger from '@server/logger';
-import type { MovieResult, TvResult } from '@server/models/Search';
+import type {
+  MatchExplanation,
+  MovieResult,
+  TvResult,
+} from '@server/models/Search';
 import {
   mapMovieDetailsToResult,
   mapMovieResult,
@@ -84,7 +89,7 @@ const smartCards = (
   user: User | undefined,
   context: {
     query?: string;
-    basis?: 'requests' | 'library';
+    basis?: MatchExplanation['basis'];
     related?: boolean;
   } = {}
 ) => {
@@ -152,32 +157,42 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
   try {
     if (!req.user)
       return res.status(401).json({ message: 'User missing from request.' });
-    const requests = await getRepository(MediaRequest).find({
-      where: { requestedBy: { id: req.user.id } },
-      order: { createdAt: 'DESC', id: 'DESC' },
-      take: recommendationSeedLookback,
-    });
-    const seeds = requests
-      .filter(
-        (request) =>
-          request.media?.tmdbId &&
-          (request.media.mediaType === 'movie' ||
-            request.media.mediaType === 'tv')
-      )
-      .map((request) => ({
-        type: request.media.mediaType as SmartMediaType,
-        id: String(request.media.tmdbId),
-      }));
-    let basis: 'requests' | 'library' | 'none' = seeds.length
-      ? 'requests'
-      : 'none';
-    let matches = seeds.length
+    res.set('Cache-Control', 'private, no-store');
+    const filters = smartFilters(req.query);
+    const watched = await plexWatchHistory.titles(req.user);
+    let matches = watched.length
       ? await smartSearch.recommendations(
-          seeds,
-          smartFilters(req.query),
-          req.locale
+          watched.map(({ type, id }) => ({ type, id })),
+          filters,
+          req.locale,
+          { localOnly: true }
         )
       : [];
+    let basis: NonNullable<MatchExplanation['basis']> | 'none' = matches.length
+      ? 'history'
+      : 'none';
+    if (!matches.length) {
+      const requests = await getRepository(MediaRequest).find({
+        where: { requestedBy: { id: req.user.id } },
+        order: { createdAt: 'DESC', id: 'DESC' },
+        take: recommendationSeedLookback,
+      });
+      const seeds = requests.flatMap(({ media }) =>
+        media?.tmdbId &&
+        (media.mediaType === 'movie' || media.mediaType === 'tv')
+          ? [
+              {
+                type: media.mediaType as SmartMediaType,
+                id: String(media.tmdbId),
+              },
+            ]
+          : []
+      );
+      if (seeds.length) {
+        basis = 'requests';
+        matches = await smartSearch.recommendations(seeds, filters, req.locale);
+      }
+    }
     if (!matches.length) {
       const available = In([
         MediaStatus.AVAILABLE,
@@ -200,11 +215,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
           id: String(media.tmdbId),
         }));
       matches = librarySeeds.length
-        ? await smartSearch.recommendations(
-            librarySeeds,
-            smartFilters(req.query),
-            req.locale
-          )
+        ? await smartSearch.recommendations(librarySeeds, filters, req.locale)
         : [];
       basis = matches.length ? 'library' : 'none';
     }
