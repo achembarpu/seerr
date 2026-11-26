@@ -5753,7 +5753,7 @@ paths:
   /search/smart/recommendations:
     get:
       summary: Recommend media for the current user
-      description: Uses opted-in Plex playback history when available, with requests and recently available library titles as fallbacks.
+      description: Uses the current user's feedback and opted-in Plex playback history, with requests and recently available library titles as fallbacks.
       tags: [search]
       parameters:
         - in: query
@@ -5788,6 +5788,29 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+  /search/smart/recommendations/feedback:
+    put:
+      summary: Save or clear your recommendation feedback for a title
+      tags: [search]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mediaType, id, feedback]
+              properties:
+                mediaType: { type: string, enum: [movie, tv] }
+                id: { type: integer, minimum: 1, maximum: 2147483647 }
+                feedback:
+                  { type: string, nullable: true, enum: [more, less, null] }
+      responses:
+        '204':
+          description: Feedback saved or cleared
+        '400':
+          description: Invalid feedback
+        '401':
+          description: Sign in to provide recommendation feedback
   /search/smart/similar:
     get:
       summary: Find similar media in the local index

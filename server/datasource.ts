@@ -6,6 +6,7 @@ import Media from '@server/entity/Media';
 import { MediaRequest } from '@server/entity/MediaRequest';
 import OverrideRule from '@server/entity/OverrideRule';
 import { PlexWatchHistory } from '@server/entity/PlexWatchHistory';
+import { RecommendationFeedback } from '@server/entity/RecommendationFeedback';
 import Season from '@server/entity/Season';
 import SeasonRequest from '@server/entity/SeasonRequest';
 import { Session } from '@server/entity/Session';
@@ -34,6 +35,7 @@ const entities = [
   MediaRequest,
   OverrideRule,
   PlexWatchHistory,
+  RecommendationFeedback,
   Season,
   SeasonRequest,
   Session,

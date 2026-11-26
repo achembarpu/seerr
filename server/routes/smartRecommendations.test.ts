@@ -2,6 +2,7 @@ import { MediaStatus } from '@server/constants/media';
 import * as datasource from '@server/datasource';
 import Media from '@server/entity/Media';
 import MediaRequest from '@server/entity/MediaRequest';
+import { RecommendationFeedback } from '@server/entity/RecommendationFeedback';
 import plexWatchHistory from '@server/lib/plexWatchHistory';
 import smartSearch from '@server/lib/smartSearch/service';
 import type { SmartMatch } from '@server/lib/smartSearch/store';
@@ -13,6 +14,7 @@ import { In } from 'typeorm';
 import searchRoutes from './search';
 
 const app = express();
+app.use(express.json());
 app.use((req, _res, next) => {
   req.user = { id: 42 } as typeof req.user;
   req.locale = 'fr';
@@ -23,6 +25,10 @@ let options: unknown;
 let libraryOptions: unknown;
 let requestRows: unknown[] = [];
 let libraryRows: unknown[] = [];
+let feedbackRows: unknown[] = [];
+let feedbackQuery: unknown;
+let feedbackWrite: unknown;
+let feedbackDelete: unknown;
 const repository = mock.method(datasource, 'getRepository', ((
   entity: unknown
 ) => ({
@@ -31,8 +37,18 @@ const repository = mock.method(datasource, 'getRepository', ((
       options = value;
       return requestRows;
     }
+    if (entity === RecommendationFeedback) {
+      feedbackQuery = value;
+      return feedbackRows;
+    }
     libraryOptions = value;
     return libraryRows;
+  },
+  upsert: async (value: unknown) => {
+    feedbackWrite = value;
+  },
+  delete: async (value: unknown) => {
+    feedbackDelete = value;
   },
 })) as unknown as typeof datasource.getRepository);
 const recommendations = mock.method(
@@ -118,13 +134,60 @@ it('uses opted-in Plex history first and keeps its recommendation query local', 
     assert.equal(response.body.results[0].matchExplanation.basis, 'history');
     assert.equal(response.headers['cache-control'], 'private, no-store');
     assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[0], [
-      { type: 'tv', id: '31' },
+      { type: 'tv', id: '31', basis: 'history' },
     ]);
     assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[3], {
       localOnly: true,
+      dismissed: [],
+      exclude: [],
     });
   } finally {
     history.mock.restore();
     recommendations.mock.mockImplementation(async () => []);
+  }
+});
+
+it('writes and clears recommendation feedback for the authenticated user only', async () => {
+  const url = '/search/smart/recommendations/feedback';
+  await request(app)
+    .put(url)
+    .send({ mediaType: 'person', id: 1, feedback: 'more' })
+    .expect(400);
+  await request(app)
+    .put(url)
+    .send({ mediaType: 'tv', id: 15, feedback: 'more', userId: 666 })
+    .expect(204);
+  assert.equal((feedbackWrite as { userId: number }).userId, 42);
+  await request(app)
+    .put(url)
+    .send({ mediaType: 'tv', id: 15, feedback: null })
+    .expect(204);
+  assert.deepEqual(feedbackDelete, { userId: 42, mediaType: 'tv', tmdbId: 15 });
+});
+
+it('uses positive feedback privately and excludes dismissed titles from fallback ranking', async () => {
+  feedbackRows = [
+    { mediaType: 'tv', tmdbId: 15, preference: 'more' },
+    { mediaType: 'movie', tmdbId: 15, preference: 'less' },
+  ];
+  libraryRows = [{ mediaType: 'movie', tmdbId: 25 }];
+  const previous = recommendations.mock.calls.length;
+  try {
+    await request(app).get('/search/smart/recommendations').expect(200);
+    assert.deepEqual((feedbackQuery as { where: object }).where, {
+      userId: 42,
+    });
+    const calls = recommendations.mock.calls.slice(previous);
+    assert.deepEqual(calls[0].arguments[0], [
+      { type: 'tv', id: '15', basis: 'feedback' },
+    ]);
+    assert.deepEqual(calls.at(-1)?.arguments[3], {
+      localOnly: true,
+      dismissed: [{ type: 'movie', id: '15' }],
+      exclude: [{ type: 'tv', id: '15' }],
+    });
+  } finally {
+    feedbackRows = [];
+    libraryRows = [];
   }
 });

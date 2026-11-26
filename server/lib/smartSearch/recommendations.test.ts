@@ -137,3 +137,87 @@ it('checks upstream candidates against indexed plots and keeps strong sparse mat
   );
   assert.deepEqual(ranked[1].methods, ['semantic', 'tmdb-recommendation']);
 });
+
+it('recovers a related but midrange plot and prefers evidence from compatible genres', () => {
+  const vector = quantize([1, 0, 0]);
+  const good = document('investigators');
+  const weak = document('haunted', { genreIds: [27] });
+  const ranked = rankRecommendationPools(
+    [
+      {
+        seed: { document: document('source'), vector },
+        recency: 1,
+        basis: 'feedback',
+        local: [{ document: document('ordinary match'), score: 0.55 }],
+        remote: [],
+        lexical: [
+          { document: good, score: 0.9 },
+          { document: weak, score: 0.95 },
+        ],
+        catalog: [good],
+      },
+    ],
+    new Map([
+      ['movie:investigators', quantize([0.5, 0.86, 0])],
+      ['movie:haunted', quantize([0.4, 0.916, 0])],
+    ])
+  );
+  assert.equal(ranked[0].document.sourceId, 'investigators');
+  assert.equal(ranked[0].seedBasis, 'feedback');
+  assert.deepEqual(ranked[0].methods, ['lexical', 'tmdb-recommendation']);
+});
+
+it('negative feedback demotes near duplicates without penalizing other strong plots', () => {
+  const near = quantize([1, 0, 0]);
+  const far = quantize([0.4, 0.85, 0]);
+  const pools = [
+    {
+      recency: 1,
+      remote: [],
+      local: [
+        { document: document('near'), score: 0.82 },
+        { document: document('far'), score: 0.8 },
+      ],
+    },
+  ];
+  const vectors = new Map([
+    ['movie:near', near],
+    ['movie:far', far],
+  ]);
+  assert.equal(
+    rankRecommendationPools(pools, vectors, 1)[0].document.sourceId,
+    'near'
+  );
+  assert.equal(
+    rankRecommendationPools(pools, vectors, 1, [near])[0].document.sourceId,
+    'far'
+  );
+});
+
+it('prioritizes an explicit positive and blends it with other evidence across the row', () => {
+  const matches = (prefix: string, score: number) =>
+    Array.from({ length: 8 }, (_, i) => ({
+      document: document(`${prefix}-${i}`),
+      score,
+    }));
+  const ranked = rankRecommendationPools(
+    [
+      {
+        basis: 'feedback',
+        recency: 1,
+        local: matches('liked', 0.6),
+        remote: [],
+      },
+      {
+        basis: 'history',
+        recency: 1,
+        local: matches('watched', 0.63),
+        remote: [],
+      },
+    ],
+    new Map(),
+    4
+  );
+  assert.equal(ranked[0].seedBasis, 'feedback');
+  assert.ok(ranked.some((match) => match.seedBasis === 'history'));
+});

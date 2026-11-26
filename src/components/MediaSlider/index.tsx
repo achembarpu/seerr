@@ -11,6 +11,7 @@ import {
 import { MediaStatus } from '@server/constants/media';
 import { Permission } from '@server/lib/permissions';
 import type {
+  MatchExplanation,
   MovieResult,
   PersonResult,
   TvResult,
@@ -24,7 +25,7 @@ interface MixedResult {
   totalResults: number;
   totalPages: number;
   results: (TvResult | MovieResult | PersonResult)[];
-  basis?: 'requests' | 'library' | 'none';
+  basis?: MatchExplanation['basis'] | 'none';
 }
 
 interface MediaSliderProps {
@@ -39,6 +40,7 @@ interface MediaSliderProps {
   emptyMessage?: (basis: MixedResult['basis']) => string;
   errorMessage?: string;
   loadingMessage?: string;
+  recommendationFeedback?: boolean;
 }
 
 const MediaSlider = ({
@@ -53,10 +55,11 @@ const MediaSlider = ({
   emptyMessage,
   errorMessage,
   loadingMessage,
+  recommendationFeedback = false,
 }: MediaSliderProps) => {
   const settings = useSettings();
   const { hasPermission } = useUser();
-  const { data, error, setSize, size } = useSWRInfinite<MixedResult>(
+  const { data, error, mutate, setSize, size } = useSWRInfinite<MixedResult>(
     (pageIndex: number, previousPageData: MixedResult | null) => {
       if (previousPageData && pageIndex + 1 > previousPageData.totalPages) {
         return null;
@@ -133,6 +136,7 @@ const MediaSlider = ({
   );
   if (hideWhenEmpty && !visibleTitles.length) return null;
   const isLoading = !data && !error;
+  const refreshRecommendations = recommendationFeedback ? mutate : undefined;
 
   const finalTitles = visibleTitles.slice(0, maxItems).map((title) => {
     switch (title.mediaType) {
@@ -146,6 +150,7 @@ const MediaSlider = ({
             status={title.mediaInfo?.status}
             summary={title.overview}
             matchExplanation={title.matchExplanation}
+            onRecommendationFeedbackChanged={refreshRecommendations}
             title={title.title}
             userScore={title.voteAverage}
             year={title.releaseDate}
@@ -163,6 +168,7 @@ const MediaSlider = ({
             status={title.mediaInfo?.status}
             summary={title.overview}
             matchExplanation={title.matchExplanation}
+            onRecommendationFeedbackChanged={refreshRecommendations}
             title={title.name}
             userScore={title.voteAverage}
             year={title.firstAirDate}

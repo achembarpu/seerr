@@ -10,6 +10,7 @@ const messages = defineMessages('components.TitleCard.MatchReason', {
   label: 'Why did {title} match?',
   requested: 'Like {title}, a title you requested',
   watched: 'Like {title}, a title you watched',
+  preferred: 'You asked for more like {title}',
   library: 'Like {title} in your library',
   similar: 'Like {title}',
   description: 'Similar plot',
@@ -21,6 +22,12 @@ const messages = defineMessages('components.TitleCard.MatchReason', {
 });
 
 const genreNames = new Map<number, string>(genres);
+const seedReasons = {
+  requests: messages.requested,
+  library: messages.library,
+  history: messages.watched,
+  feedback: messages.preferred,
+};
 
 const MatchReason = ({
   explanation,
@@ -37,13 +44,7 @@ const MatchReason = ({
     .slice(0, 2);
   const primary = explanation.seedTitle
     ? intl.formatMessage(
-        explanation.basis === 'requests'
-          ? messages.requested
-          : explanation.basis === 'library'
-            ? messages.library
-            : explanation.basis === 'history'
-              ? messages.watched
-              : messages.similar,
+        explanation.basis ? seedReasons[explanation.basis] : messages.similar,
         { title: explanation.seedTitle }
       )
     : explanation.terms?.length
@@ -76,6 +77,16 @@ const MatchReason = ({
       content={
         <div className="max-w-56 whitespace-normal leading-snug">
           <p className="font-medium">{primary}</p>
+          {explanation.seedTitle &&
+            (explanation.tmdb === 'related' || explanation.lexical) && (
+              <p className="mt-1 text-xs text-gray-400">
+                {intl.formatMessage(
+                  explanation.tmdb === 'related'
+                    ? messages.related
+                    : messages.lexical
+                )}
+              </p>
+            )}
           {!!commonGenres.length && (
             <p className="mt-1 text-xs text-gray-400">
               {intl.formatMessage(messages.genres, {

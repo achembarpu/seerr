@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  readCatalogRecommendations,
+  refreshCatalogRecommendations,
+} from './catalogRecommendations';
+import { SmartStore } from './store';
+import type { MetadataSource, SmartDocument } from './types';
+import { quantize } from './vectors';
+
+const document = (
+  sourceId: string,
+  overrides: Partial<SmartDocument> = {}
+): SmartDocument => ({
+  source: 'tmdb',
+  sourceId,
+  mediaType: 'movie',
+  title: `Title ${sourceId}`,
+  overview: 'A family adventure',
+  originalLanguage: 'en',
+  year: 2020,
+  genreIds: [12],
+  voteAverage: 8,
+  voteCount: 20,
+  popularity: 1,
+  card: { id: Number(sourceId) },
+  ...overrides,
+});
+
+const source = (
+  fetchRecommendations: NonNullable<MetadataSource['fetchRecommendations']>
+): MetadataSource => ({
+  id: 'tmdb',
+  fetchRecommendations,
+  fetchOne: async () => undefined,
+  fetchPage: async () => ({ documents: [], totalPages: 0 }),
+});
+
+const add = (store: SmartStore, documents: SmartDocument[]) =>
+  store.upsertBatch(
+    documents.map((document) => ({ document, vector: quantize([1, 0]) }))
+  );
+
+test('refreshes only public catalog seeds and resolves cached links in provider order', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await add(store, [
+    document('1', { voteCount: 1000 }),
+    document('1', { mediaType: 'tv', voteCount: 1200 }),
+    document('2'),
+    document('3'),
+    document('4', { source: 'another-catalog', voteCount: 5000 }),
+    document('5', { mediaType: 'tv' }),
+  ]);
+  const fetched: string[] = [];
+  const signal = new AbortController().signal;
+  const metadata = source(async (type, id, passedSignal) => {
+    assert.equal(passedSignal, signal);
+    fetched.push(`${type}:${id}`);
+    return type === 'movie' ? ['3', '2', '2', '1', '5', '4', '6'] : [];
+  });
+
+  assert.deepEqual(
+    await readCatalogRecommendations(store, 'tmdb', 'movie', '9'),
+    []
+  );
+  assert.deepEqual(fetched, []);
+
+  await refreshCatalogRecommendations(store, metadata, signal);
+  assert.deepEqual(fetched, ['movie:1', 'tv:1']);
+  assert.deepEqual(
+    (await readCatalogRecommendations(store, 'tmdb', 'movie', '1')).map(
+      ({ sourceId }) => sourceId
+    ),
+    ['3', '2']
+  );
+  await refreshCatalogRecommendations(store, metadata, signal);
+  assert.deepEqual(fetched, ['movie:1', 'tv:1']);
+});
+
+test('serves stale links during refresh outages and drops links past their maximum age', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await add(store, [document('1', { voteCount: 1000 }), document('2')]);
+
+  const origin = Date.now();
+  const day = 24 * 60 * 60 * 1000;
+  let now = origin;
+  t.mock.method(Date, 'now', () => now);
+  const signal = new AbortController().signal;
+  const metadata = source(async () => ['2']);
+  const read = () => readCatalogRecommendations(store, 'tmdb', 'movie', '1');
+  await refreshCatalogRecommendations(store, metadata, signal);
+  assert.equal((await read()).length, 1);
+
+  now = origin + 29 * day;
+  const unavailable = source(async () => {
+    throw new Error('Unavailable');
+  });
+  await assert.rejects(
+    refreshCatalogRecommendations(store, unavailable, signal),
+    /Unavailable/
+  );
+  assert.equal((await read()).length, 1);
+
+  now = origin + 85 * day;
+  assert.deepEqual(await read(), []);
+  await refreshCatalogRecommendations(store, metadata, signal);
+  assert.equal((await read()).length, 1);
+});
+
+test('does not persist a provider response that finishes after cancellation', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await add(store, [document('1', { voteCount: 1000 }), document('2')]);
+
+  const controller = new AbortController();
+  const metadata = source(async () => {
+    controller.abort();
+    return ['2'];
+  });
+  await assert.rejects(
+    refreshCatalogRecommendations(store, metadata, controller.signal),
+    { name: 'AbortError' }
+  );
+  assert.deepEqual(
+    await readCatalogRecommendations(store, 'tmdb', 'movie', '1'),
+    []
+  );
+});
+
+test('chooses due work within the catalog cohort even when a lower-ranked title is unpopulated', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await add(
+    store,
+    Array.from({ length: 1001 }, (_, index) =>
+      document(String(index + 1), { voteCount: 2000 - index })
+    )
+  );
+  const prefix = 'catalogRecommendations:tmdb:movie:';
+  const now = Date.now();
+  await store.setState(
+    `${prefix}1`,
+    JSON.stringify({ refreshedAt: now, ids: [] })
+  );
+  const due = await store.catalogRecommendationSeeds(
+    'tmdb',
+    'movie',
+    prefix,
+    now - 1,
+    1001
+  );
+  assert.equal(due.length, 999);
+  assert.equal(due[0], '2');
+  assert.equal(due.at(-1), '1000');
+  assert.ok(!due.includes('1001'));
+});

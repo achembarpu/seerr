@@ -5,6 +5,10 @@ import { LRUCache } from 'lru-cache';
 import { performance } from 'node:perf_hooks';
 import path from 'path';
 import { setTimeout as delay } from 'timers/promises';
+import {
+  readCatalogRecommendations,
+  refreshCatalogRecommendations,
+} from './catalogRecommendations';
 import { EmbeddingEngine } from './engine';
 import {
   rankRecommendationPools,
@@ -12,6 +16,7 @@ import {
   recommendationKey,
   recommendationSeedLookback,
   selectRecommendationSeeds,
+  type RecommendationSeed,
 } from './recommendations';
 import {
   SmartStore,
@@ -338,6 +343,9 @@ export class SmartSearchService {
   private keywordTimer?: NodeJS.Timeout;
   private keywordController?: AbortController;
   private keywordWork?: Promise<void>;
+  private catalogTimer?: NodeJS.Timeout;
+  private catalogController?: AbortController;
+  private catalogWork?: Promise<void>;
   private idleTimer?: NodeJS.Timeout;
   private runtimeController = new AbortController();
   private cursor?: Cursor;
@@ -353,6 +361,10 @@ export class SmartSearchService {
   private readonly relatedEmbeddings = new LRUCache<string, Buffer>({
     max: 256,
     ttl: 30 * 60 * 1000,
+  });
+  private readonly relatedPlots = new LRUCache<string, SmartMatch[]>({
+    max: 64,
+    ttl: 15 * 60 * 1000,
   });
   private count = 0;
   private nextCountAt = 0;
@@ -612,6 +624,7 @@ export class SmartSearchService {
       this.nextRefreshAt = undefined;
       this.controller?.abort();
       this.stopKeywordEnrichment();
+      this.stopCatalogRefresh();
       this.store?.pauseLexical();
       this.runtimeController.abort();
       if (this.idleTimer) clearTimeout(this.idleTimer);
@@ -629,12 +642,14 @@ export class SmartSearchService {
         .catch(() => undefined);
     if (getSettings().main.smartSearchRefreshInterval === 'manual') {
       this.stopKeywordEnrichment();
+      this.stopCatalogRefresh();
       void this.open().catch((error) => {
         this.error = String(error);
       });
       return;
     }
     this.scheduleKeywordEnrichment(0);
+    this.scheduleCatalogRefresh(0);
     if (!this.controller && !this.timer) {
       this.inFlight = this.refresh().catch((error) => {
         logger.error('Smart search failed', {
@@ -654,6 +669,7 @@ export class SmartSearchService {
     this.nextRefreshAt = undefined;
     this.controller?.abort();
     this.runtimeController.abort();
+    this.stopCatalogRefresh();
     this.engine.stop();
     this.reranker.stop();
     if (this.rerankerIdle) clearTimeout(this.rerankerIdle);
@@ -667,7 +683,59 @@ export class SmartSearchService {
     this.nextRefreshAt = undefined;
     this.inFlight = this.refresh(rescan, true);
     this.enrichKeywords();
+    this.refreshCatalog();
     return true;
+  }
+
+  private scheduleCatalogRefresh(wait: number) {
+    if (
+      !this.enabled() ||
+      this.closing ||
+      !this.source.fetchRecommendations ||
+      this.catalogTimer ||
+      this.catalogWork ||
+      getSettings().main.smartSearchRefreshInterval === 'manual'
+    )
+      return;
+    this.catalogTimer = setTimeout(() => {
+      this.catalogTimer = undefined;
+      this.refreshCatalog();
+    }, wait);
+    this.catalogTimer.unref();
+  }
+
+  private stopCatalogRefresh() {
+    if (this.catalogTimer) clearTimeout(this.catalogTimer);
+    this.catalogTimer = undefined;
+    this.catalogController?.abort();
+  }
+
+  private refreshCatalog() {
+    if (
+      !this.enabled() ||
+      this.closing ||
+      !this.source.fetchRecommendations ||
+      this.catalogWork
+    )
+      return;
+    this.stopCatalogRefresh();
+    const controller = new AbortController();
+    this.catalogController = controller;
+    this.catalogWork = this.open()
+      .then((store) =>
+        refreshCatalogRecommendations(store, this.source, controller.signal)
+      )
+      .catch(() => {
+        if (!controller.signal.aborted)
+          logger.warn('Could not refresh catalog recommendations', {
+            label: 'Smart Search',
+          });
+      })
+      .finally(() => {
+        this.catalogController = undefined;
+        this.catalogWork = undefined;
+        this.scheduleCatalogRefresh(30 * 60 * 1000);
+      });
   }
 
   private scheduleKeywordEnrichment(wait: number): void {
@@ -1830,11 +1898,45 @@ export class SmartSearchService {
       }));
   }
 
+  private async relatedPlotMatches(
+    store: SmartStore,
+    doc: SmartDocument,
+    filters: SmartFilters
+  ) {
+    const key = JSON.stringify([
+      doc.mediaType,
+      doc.sourceId,
+      doc.overview,
+      filters,
+    ]);
+    const cached = this.relatedPlots.get(key);
+    if (cached) return cached;
+    try {
+      const matches = await store.searchRelatedPlots(
+        doc,
+        filters,
+        AbortSignal.timeout(2000)
+      );
+      this.relatedPlots.set(key, matches);
+      return matches;
+    } catch {
+      return [];
+    }
+  }
+
   async recommendations(
-    seeds: { type: SmartMediaType; id: string }[],
+    seeds: RecommendationSeed[],
     filters: SmartFilters,
     language?: string,
-    { localOnly = false } = {}
+    {
+      localOnly = false,
+      dismissed = [],
+      exclude = [],
+    }: {
+      localOnly?: boolean;
+      dismissed?: readonly RecommendationSeed[];
+      exclude?: readonly RecommendationSeed[];
+    } = {}
   ) {
     if (!seeds.length || !this.enabled() || this.closing) return [];
     // The HTTP server can accept Discover requests before the startup
@@ -1842,9 +1944,19 @@ export class SmartSearchService {
     // that there are no recommendations.
     const store = await this.open().catch(() => undefined);
     if (!store) return [];
-    const unique = new Map(
-      seeds.map((seed) => [recommendationKey(seed.type, seed.id), seed])
+    const rejected = new Set(
+      dismissed.map(({ type, id }) => recommendationKey(type, id))
     );
+    const unique = new Map<string, RecommendationSeed>();
+    for (const seed of seeds) {
+      const key = recommendationKey(seed.type, seed.id);
+      if (!rejected.has(key) && !unique.has(key)) unique.set(key, seed);
+    }
+    const excluded = new Set([
+      ...unique.keys(),
+      ...rejected,
+      ...exclude.map(({ type, id }) => recommendationKey(type, id)),
+    ]);
     const recent = await Promise.all(
       [...unique.values()]
         .slice(0, recommendationSeedLookback)
@@ -1854,6 +1966,20 @@ export class SmartSearchService {
         }))
     );
     const sources = selectRecommendationSeeds(recent, 5);
+    const supplements = Promise.all(
+      sources.map(async ({ type, id, indexed }) => {
+        if (!localOnly) return { catalog: [], lexical: [] };
+        const [catalog, lexical] = await Promise.all([
+          readCatalogRecommendations(store, this.source.id, type, id).catch(
+            () => []
+          ),
+          indexed
+            ? this.relatedPlotMatches(store, indexed.document, filters)
+            : [],
+        ]);
+        return { catalog, lexical };
+      })
+    );
     const remote = Promise.all(
       sources.map(({ type, id }, index) =>
         !localOnly && index < 3 && this.source.fetchRelated
@@ -1881,25 +2007,36 @@ export class SmartSearchService {
         ).catch(() => [])
       : [];
     const remotePools = await remote;
+    const localSupplements = await supplements;
     const eligible = (doc: SmartDocument) =>
-      !unique.has(recommendationKey(doc.mediaType, doc.sourceId)) &&
+      !excluded.has(recommendationKey(doc.mediaType, doc.sourceId)) &&
       matchesFilters(doc, filters);
     let localIndex = 0;
     const ids = { movie: new Set<string>(), tv: new Set<string>() };
-    const pools = sources.map(({ recency }, index) => {
+    const pools = sources.map(({ recency, basis }, index) => {
       const seed = seedsBySource[index];
       const local = (seed ? (localPools[localIndex++] ?? []) : []).filter(
         ({ document }) => eligible(document)
       );
       const remote = remotePools[index].filter(eligible).slice(0, 24);
+      const catalog = localSupplements[index].catalog.filter(eligible);
+      const lexical = localSupplements[index].lexical.filter(({ document }) =>
+        eligible(document)
+      );
       for (const { document } of local)
         ids[document.mediaType].add(document.sourceId);
       for (const document of remote)
         ids[document.mediaType].add(document.sourceId);
-      return { seed, recency, local, remote };
+      for (const document of catalog)
+        ids[document.mediaType].add(document.sourceId);
+      for (const { document } of lexical)
+        ids[document.mediaType].add(document.sourceId);
+      return { seed, basis, recency, local, remote, catalog, lexical };
     });
 
     const candidateVectors = new Map<string, Buffer>();
+    const negative = dismissed.slice(0, 4);
+    for (const { type, id } of negative) ids[type].add(id);
     await Promise.all(
       (['movie', 'tv'] as const).map(async (type) => {
         if (!ids[type].size) return;
@@ -1910,16 +2047,27 @@ export class SmartSearchService {
           candidateVectors.set(recommendationKey(type, id), vector);
       })
     );
-    return rankRecommendationPools(pools, candidateVectors);
+    const negativeVectors = negative.flatMap(({ type, id }) => {
+      const vector = candidateVectors.get(recommendationKey(type, id));
+      return vector ? [vector] : [];
+    });
+    return rankRecommendationPools(
+      pools,
+      candidateVectors,
+      30,
+      negativeVectors
+    );
   }
 
   async close(): Promise<void> {
     this.clearRerankScores();
     this.clearDenseCache();
     this.relatedEmbeddings.clear();
+    this.relatedPlots.clear();
     this.closing = true;
     if (this.timer) clearTimeout(this.timer);
     this.stopKeywordEnrichment();
+    this.stopCatalogRefresh();
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.controller?.abort();
     this.runtimeController.abort();
@@ -1928,6 +2076,7 @@ export class SmartSearchService {
     if (this.rerankerIdle) clearTimeout(this.rerankerIdle);
     await this.inFlight;
     await this.keywordWork;
+    await this.catalogWork;
     await this.opening?.catch(() => undefined);
     await this.store?.close();
     this.store = undefined;

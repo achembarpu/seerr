@@ -8,6 +8,7 @@ import RequestModal from '@app/components/RequestModal';
 import ErrorCard from '@app/components/TitleCard/ErrorCard';
 import MatchReason from '@app/components/TitleCard/MatchReason';
 import Placeholder from '@app/components/TitleCard/Placeholder';
+import RecommendationFeedback from '@app/components/TitleCard/RecommendationFeedback';
 import { useIsTouch } from '@app/hooks/useIsTouch';
 import useToasts from '@app/hooks/useToasts';
 import { Permission, UserType, useUser } from '@app/hooks/useUser';
@@ -45,6 +46,7 @@ interface TitleCardProps {
   isAddedToWatchlist?: number | boolean;
   mutateParent?: () => void;
   matchExplanation?: MatchExplanation;
+  onRecommendationFeedbackChanged?: () => Promise<unknown>;
 }
 
 const messages = defineMessages('components.TitleCard', {
@@ -70,6 +72,7 @@ const TitleCard = ({
   canExpand = false,
   mutateParent,
   matchExplanation,
+  onRecommendationFeedbackChanged,
 }: TitleCardProps) => {
   const isTouch = useIsTouch();
   const intl = useIntl();
@@ -316,6 +319,9 @@ const TitleCard = ({
   const showHideButton = hasPermission([Permission.MANAGE_BLOCKLIST], {
     type: 'or',
   });
+  const showFeedback =
+    onRecommendationFeedbackChanged &&
+    (mediaType === 'movie' || mediaType === 'tv');
 
   return (
     <div
@@ -406,6 +412,7 @@ const TitleCard = ({
             </div>
             <div className="ml-auto flex items-start gap-1">
               {(matchExplanation ||
+                showFeedback ||
                 (showDetail && currentStatus !== MediaStatus.BLOCKLISTED)) && (
                 <div className="flex flex-col items-end gap-1">
                   {matchExplanation && (
@@ -413,6 +420,14 @@ const TitleCard = ({
                       explanation={matchExplanation}
                       title={title}
                       isTouch={isTouch}
+                    />
+                  )}
+                  {showFeedback && (
+                    <RecommendationFeedback
+                      id={id}
+                      mediaType={mediaType}
+                      title={title}
+                      onFeedbackChanged={onRecommendationFeedbackChanged}
                     />
                   )}
                   {showDetail &&

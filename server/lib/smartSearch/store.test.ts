@@ -720,6 +720,49 @@ it('uses covering metadata for selective lexical search with the same filter and
   }
 });
 
+it('finds plot neighbors with several distinctive terms and preserves media filters', async () => {
+  const store = new SmartStore(':memory:');
+  try {
+    await store.initialize();
+    const seed = doc('1', {
+      overview: 'A conglomerate wrestles with succession.',
+    });
+    const vector = quantize([1, 0]);
+    await store.upsertBatch([
+      { document: seed, vector },
+      {
+        document: doc('2', {
+          overview: 'The conglomerate faces a succession crisis.',
+        }),
+        vector,
+      },
+      {
+        document: doc('3', { overview: 'A conglomerate runs an airport.' }),
+        vector,
+      },
+      {
+        document: doc('4', {
+          overview: 'A conglomerate plans its succession.',
+          mediaType: 'tv',
+        }),
+        vector,
+      },
+    ]);
+    const matches = await store.searchRelatedPlots(seed, {});
+    assert.deepEqual(
+      matches.map(({ document }) => document.sourceId),
+      ['2']
+    );
+    const tv = await store.searchRelatedPlots(seed, { mediaType: 'tv' });
+    assert.deepEqual(
+      tv.map(({ document }) => document.sourceId),
+      ['4']
+    );
+  } finally {
+    await store.close();
+  }
+});
+
 it('retrieves compound keywords, prioritizes multiple matching terms and honors filters', async () => {
   const { directory, store } = await versionTestStore();
   const vector = quantize([1, 0]);
