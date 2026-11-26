@@ -56,7 +56,12 @@ interface UserHookResponse {
 export const useUser = ({
   id,
   initialData,
-}: { id?: number; initialData?: User } = {}): UserHookResponse => {
+  monitorSession = false,
+}: {
+  id?: number;
+  initialData?: User;
+  monitorSession?: boolean;
+} = {}): UserHookResponse => {
   const router = useRouter();
   const isAuthPage = /^\/(login|setup|resetpassword(?:\/|$))/.test(
     router.pathname
@@ -68,9 +73,9 @@ export const useUser = ({
     mutate: revalidate,
   } = useSWR<User>(id ? `/api/v1/user/${id}` : `/api/v1/auth/me`, {
     fallbackData: initialData,
-    refreshInterval: !isAuthPage ? 30000 : 0,
+    refreshInterval: !isAuthPage && (id || monitorSession) ? 30000 : 0,
     revalidateOnFocus: !isAuthPage,
-    revalidateOnMount: !isAuthPage,
+    revalidateOnMount: !isAuthPage && (!!id || monitorSession),
     revalidateOnReconnect: !isAuthPage,
     errorRetryInterval: 30000,
     shouldRetryOnError: false,
