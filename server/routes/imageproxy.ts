@@ -2,6 +2,7 @@ import ImageProxy from '@server/lib/imageproxy';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { Router } from 'express';
+import { createHash } from 'node:crypto';
 
 const router = Router();
 
@@ -78,15 +79,18 @@ router.get<{
       return next({ status: 400, message: 'Unsupported image type.' });
     }
 
-    res.writeHead(200, {
+    const etag = createHash('sha256')
+      .update(imageData.imageBuffer)
+      .digest('hex');
+    res.set({
       'Content-Type': `image/${imageData.meta.extension}`,
-      'Content-Length': imageData.imageBuffer.length,
       'Cache-Control': `public, max-age=${imageData.meta.curRevalidate}`,
+      ETag: `"${etag}"`,
       'OS-Cache-Key': imageData.meta.cacheKey,
       'OS-Cache-Status': imageData.meta.cacheMiss ? 'MISS' : 'HIT',
     });
 
-    res.end(imageData.imageBuffer);
+    return res.send(imageData.imageBuffer);
   } catch (e) {
     logger.error('Failed to proxy image', {
       imagePath,
