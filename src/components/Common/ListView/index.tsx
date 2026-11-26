@@ -18,10 +18,12 @@ type ListViewProps = {
   items?: (TvResult | MovieResult | PersonResult | CollectionResult)[];
   plexItems?: WatchlistItem[];
   isEmpty?: boolean;
+  emptyMessage?: string;
   isLoading?: boolean;
   isReachingEnd?: boolean;
   onScrollBottom?: () => void;
   mutateParent?: () => void;
+  onRecommendationFeedbackChanged?: () => Promise<unknown>;
   stableItemKeys?: boolean;
   placeholderCount?: number;
 };
@@ -29,11 +31,13 @@ type ListViewProps = {
 const ListView = ({
   items,
   isEmpty,
+  emptyMessage,
   isLoading,
   onScrollBottom,
   isReachingEnd,
   plexItems,
   mutateParent,
+  onRecommendationFeedbackChanged,
   stableItemKeys,
   placeholderCount = 20,
 }: ListViewProps) => {
@@ -53,7 +57,7 @@ const ListView = ({
     <>
       {isEmpty && (
         <div className="mt-64 w-full text-center text-2xl text-gray-400">
-          {intl.formatMessage(globalMessages.noresults)}
+          {emptyMessage ?? intl.formatMessage(globalMessages.noresults)}
         </div>
       )}
       <ul className="cards-vertical">
@@ -96,6 +100,9 @@ const ListView = ({
                     status={title.mediaInfo?.status}
                     summary={title.overview}
                     matchExplanation={title.matchExplanation}
+                    onRecommendationFeedbackChanged={
+                      onRecommendationFeedbackChanged
+                    }
                     title={title.title}
                     userScore={title.voteAverage}
                     year={title.releaseDate}
@@ -119,6 +126,9 @@ const ListView = ({
                     status={title.mediaInfo?.status}
                     summary={title.overview}
                     matchExplanation={title.matchExplanation}
+                    onRecommendationFeedbackChanged={
+                      onRecommendationFeedbackChanged
+                    }
                     title={title.name}
                     userScore={title.voteAverage}
                     year={title.firstAirDate}

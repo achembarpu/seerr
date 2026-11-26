@@ -5753,7 +5753,7 @@ paths:
   /search/smart/recommendations:
     get:
       summary: Recommend media for the current user
-      description: Uses the current user's feedback and opted-in Plex playback history, with requests and recently available library titles as fallbacks.
+      description: Uses the current user's feedback, opted-in Plex playback history, and requests, with recently available library titles as a fallback. Returns up to 90 results in pages of 30.
       tags: [search]
       parameters:
         - in: query

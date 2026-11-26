@@ -62,3 +62,9 @@ Conversational discovery is an optional second model and download, not a capabil
 - Evaluate ordinary human-judged requests, negative filters, similarities, rating thresholds, queries across diverse languages and scripts, and short descriptions. Evaluate title typos separately across those languages and scripts. Compare keyword-only, Bekko, E5 and EmbeddingGemma; measure relevance and wrong-constraint rates, not just model leaderboard averages or quantized-vector overlap.
 - Test real Docker builds and inference on Alpine amd64 and arm64, CPU budgets and accelerators where supported, including full-container peak memory and query latency while indexing. Docker was unavailable in this research environment; no container or NAS benchmark has been performed.
 - Test conversation separately for unsupported claims, spoiler leakage, user isolation, prompt injection through descriptions, permission checks and safe handling of unknown metadata. Chat must remain optional.
+
+## Browsing recommendations
+
+The Recommended shelf links to a full grid with up to 90 results. It shares the same ranked list and feedback controls. When private watch history or votes are available, the most relevant recommendations occupy the shelf and past requests can add distinct story matches deeper in the list. The wider candidate pool also helps multilingual discovery while preserving the primary matches.
+
+The local store keeps a bounded set of exact title neighborhoods across restarts. It stores catalog result IDs and scores without user IDs. Each read checks the catalog revision and re-scores changed rows before returning a result. It falls back to a full exact scan if the change history cannot prove the saved list remains correct. This does not recreate the existing vector or synopsis index.

@@ -11,11 +11,14 @@ import {
 } from './catalogRecommendations';
 import { EmbeddingEngine } from './engine';
 import {
+  extendedRecommendationNeighbors,
   rankRecommendationPools,
   ratingEvidence,
   recommendationKey,
+  recommendationLimit,
   recommendationSeedLookback,
   selectRecommendationSeeds,
+  standardRecommendationNeighbors,
   type RecommendationPool,
   type RecommendationSeed,
 } from './recommendations';
@@ -317,6 +320,12 @@ export class SmartSearchService {
     max: 64,
     ttl: 15 * 60 * 1000,
   });
+  // Keep a small, stable recommendation list across the Discover shelf and
+  // its paginated page. Different votes or watch history form a new key.
+  private readonly recommendationLists = new LRUCache<
+    string,
+    Promise<SmartMatch[]>
+  >({ max: 24, ttl: 90_000 });
   private count = 0;
   private nextCountAt = 0;
   private error?: string;
@@ -570,6 +579,7 @@ export class SmartSearchService {
       this.clearRerankScores();
       this.clearDenseCache();
       this.relatedEmbeddings.clear();
+      this.recommendationLists.clear();
       if (this.timer) clearTimeout(this.timer);
       this.timer = undefined;
       this.nextRefreshAt = undefined;
@@ -599,8 +609,9 @@ export class SmartSearchService {
       });
       return;
     }
-    this.scheduleKeywordEnrichment(0);
-    this.scheduleCatalogRefresh(0);
+    // Cold browsing takes priority over optional catalog/keyword maintenance.
+    this.scheduleKeywordEnrichment(30_000);
+    this.scheduleCatalogRefresh(60_000);
     if (!this.controller && !this.timer) {
       this.inFlight = this.refresh().catch((error) => {
         logger.error('Smart search failed', {
@@ -612,6 +623,7 @@ export class SmartSearchService {
   }
 
   reconfigure(): void {
+    this.recommendationLists.clear();
     this.clearRerankScores();
     this.clearDenseCache();
     this.relatedEmbeddings.clear();
@@ -1915,8 +1927,9 @@ export class SmartSearchService {
     for (const { type, id } of additional) ids[type].add(id);
     const add = ({ mediaType, sourceId }: SmartDocument) =>
       ids[mediaType].add(sourceId);
-    for (const { local, remote, catalog, lexical, keywords } of pools) {
+    for (const { local, remote, catalog, lexical, keywords, wider } of pools) {
       for (const { document } of local) add(document);
+      for (const { document } of wider ?? []) add(document);
       for (const document of remote) add(document);
       for (const { document } of catalog ?? []) add(document);
       for (const { document } of lexical ?? []) add(document);
@@ -1944,18 +1957,61 @@ export class SmartSearchService {
       localOnly = false,
       dismissed = [],
       exclude = [],
+      requested = [],
     }: {
       localOnly?: boolean;
       dismissed?: readonly RecommendationSeed[];
       exclude?: readonly RecommendationSeed[];
+      requested?: readonly RecommendationSeed[];
     } = {}
-  ) {
+  ): Promise<SmartMatch[]> {
     if (!seeds.length || !this.enabled() || this.closing) return [];
+    const key = JSON.stringify([
+      seeds,
+      filters,
+      language,
+      localOnly,
+      dismissed,
+      exclude,
+      requested,
+    ]);
+    const existing = this.recommendationLists.get(key);
+    if (existing) return existing;
+    const ranked = this.rankRecommendations(
+      seeds,
+      filters,
+      language,
+      localOnly,
+      dismissed,
+      exclude,
+      requested
+    );
+    const work = ranked.then(({ matches }) => matches);
+    this.recommendationLists.set(key, work);
+    const drop = () => {
+      if (this.recommendationLists.peek(key) === work)
+        this.recommendationLists.delete(key);
+    };
+    void ranked.then(({ matches, complete }) => {
+      if (!complete || !matches.length) drop();
+    }, drop);
+    return work;
+  }
+
+  private async rankRecommendations(
+    seeds: RecommendationSeed[],
+    filters: SmartFilters,
+    language: string | undefined,
+    localOnly: boolean,
+    dismissed: readonly RecommendationSeed[],
+    exclude: readonly RecommendationSeed[],
+    requested: readonly RecommendationSeed[]
+  ) {
     // The HTTP server can accept Discover requests before the startup
     // task opens the index. Join its in-progress open instead of reporting
     // that there are no recommendations.
     const store = await this.open().catch(() => undefined);
-    if (!store) return [];
+    if (!store) return { matches: [], complete: false };
     const rejected = new Set(
       dismissed.map(({ type, id }) => recommendationKey(type, id))
     );
@@ -1969,15 +2025,35 @@ export class SmartSearchService {
       ...rejected,
       ...exclude.map(({ type, id }) => recommendationKey(type, id)),
     ]);
-    const recent = await Promise.all(
-      [...unique.values()]
-        .slice(0, recommendationSeedLookback)
-        .map(async (item) => ({
-          ...item,
-          indexed: await store.find(this.source.id, item.type, item.id),
-        }))
+    const requestSeeds = new Map<string, RecommendationSeed>();
+    for (const title of requested) {
+      const key = recommendationKey(title.type, title.id);
+      if (!unique.has(key) && !rejected.has(key)) requestSeeds.set(key, title);
+      excluded.add(key);
+    }
+    const find = async (entry: RecommendationSeed) => ({
+      ...entry,
+      indexed: await store.find(this.source.id, entry.type, entry.id),
+    });
+    const [recent, requests] = await Promise.all([
+      Promise.all(
+        [...unique.values()].slice(0, recommendationSeedLookback).map(find)
+      ),
+      Promise.all([...requestSeeds.values()].slice(0, 10).map(find)),
+    ]);
+    const personal = selectRecommendationSeeds(recent, 7);
+    const discovery = selectRecommendationSeeds(
+      requests.filter(({ indexed }) => indexed),
+      Math.min(2, 8 - personal.length)
     );
-    const sources = selectRecommendationSeeds(recent, 7);
+    const sources = [
+      ...personal.map((entry) => ({ ...entry, discoveryOnly: false })),
+      ...discovery.map((entry) => ({
+        ...entry,
+        basis: 'requests' as const,
+        discoveryOnly: true,
+      })),
+    ];
     const supplements = Promise.all(
       sources.map(async ({ type, id, indexed }) => {
         const [catalog, content] = await Promise.all([
@@ -2012,10 +2088,18 @@ export class SmartSearchService {
     const vectors = seedsBySource.flatMap((seed) =>
       seed ? [seed.vector] : []
     );
+    let complete = true;
     const localPools = vectors.length
       ? await this.runDenseScan(() =>
-          store.searchNeighbors(vectors, filters, 72)
-        ).catch(() => [])
+          store.searchNeighbors(
+            vectors,
+            filters,
+            extendedRecommendationNeighbors
+          )
+        ).catch(() => {
+          complete = false;
+          return [];
+        })
       : [];
     const remotePools = await remote;
     const localSupplements = await supplements;
@@ -2023,18 +2107,25 @@ export class SmartSearchService {
       !excluded.has(recommendationKey(doc.mediaType, doc.sourceId)) &&
       matchesFilters(doc, filters);
     let localIndex = 0;
-    const pools = sources.map(({ recency, basis }, index) => {
+    const pools = sources.map(({ recency, basis, discoveryOnly }, index) => {
       const seed = seedsBySource[index];
-      const local = (seed ? (localPools[localIndex++] ?? []) : []).filter(
-        ({ document }) => eligible(document)
-      );
+      const neighbors = seed ? (localPools[localIndex++] ?? []) : [];
+      const keep = ({ document }: SmartMatch) => eligible(document);
+      const local = neighbors
+        .slice(0, standardRecommendationNeighbors)
+        .filter(keep);
+      const wider = neighbors
+        .slice(standardRecommendationNeighbors)
+        .filter(keep);
       const remote = remotePools[index].filter(eligible).slice(0, 24);
       const { catalog, lexical, keywords } = localSupplements[index];
       return {
         seed,
         basis,
         recency,
+        discoveryOnly,
         local,
+        wider,
         remote,
         catalog: catalog.filter(({ document }) => eligible(document)),
         lexical: lexical.filter(({ document }) => eligible(document)),
@@ -2052,12 +2143,15 @@ export class SmartSearchService {
       const vector = candidateVectors.get(recommendationKey(type, id));
       return vector ? [vector] : [];
     });
-    return rankRecommendationPools(
-      pools,
-      candidateVectors,
-      30,
-      negativeVectors
-    );
+    return {
+      matches: rankRecommendationPools(
+        pools,
+        candidateVectors,
+        recommendationLimit,
+        negativeVectors
+      ),
+      complete,
+    };
   }
 
   async close(): Promise<void> {
@@ -2065,6 +2159,7 @@ export class SmartSearchService {
     this.clearDenseCache();
     this.relatedEmbeddings.clear();
     this.relatedContent.clear();
+    this.recommendationLists.clear();
     this.closing = true;
     if (this.timer) clearTimeout(this.timer);
     this.stopKeywordEnrichment();

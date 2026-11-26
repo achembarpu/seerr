@@ -338,6 +338,44 @@ it('updates exact reusable neighbor pools from changed rows and rebuilds when hi
   }
 });
 
+it('reuses saved exact neighbors after restart and reconciles newer catalog changes', async () => {
+  const { directory, filename, store } = await versionTestStore();
+  const observer = new SmartStore(filename);
+  const resumed = new SmartStore(filename);
+  const vectors = [quantize([1, 0]), quantize([0, 1])];
+  const filter = { language: 'en' };
+  const plans: string[] = [];
+  try {
+    await store.upsertBatch(
+      Array.from({ length: 40 }, (_, i) => ({
+        document: doc(String(i + 1)),
+        vector: quantize([1, (i + 4) / 41]),
+      }))
+    );
+    await store.searchNeighbors(vectors, filter, 6);
+    await store.close();
+    await observer.upsert(doc('45'), quantize([0, 1]));
+    await observer.remove('tmdb', 'movie', '40');
+    await resumed.initialize();
+    const internal = resumed as unknown as VersionTestInternals;
+    const original = internal.all.bind(resumed);
+    internal.all = async (...args) => {
+      if (args[0].startsWith('SELECT id, vector, voteCount'))
+        plans.push(args[0].includes('id IN') ? 'delta' : 'full');
+      return original(...args);
+    };
+    const actual = await resumed.searchNeighbors(vectors, filter, 6);
+    assert.ok(plans.length && plans.every((plan) => plan === 'delta'));
+    assert.equal(actual[1][0].document.sourceId, '45');
+    assert.deepEqual(actual, await resumed.searchMany(vectors, filter, 6));
+  } finally {
+    await store.close().catch(() => undefined);
+    await observer.close();
+    await resumed.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it('searches a transient in-memory index without a second connection', async () => {
   const store = new SmartStore(':memory:');
   try {
@@ -1214,6 +1252,32 @@ it(
       const tied = await portable.search(tiedVector, {}, 1);
       assert.equal(tied[0]?.document.sourceId, '50');
       assert.deepEqual(await native.search(tiedVector, {}, 1), tied);
+      const batchVectors = Array.from({ length: 8 }, (_, query) =>
+        quantize(
+          Array.from({ length: 48 }, (_, i) => Math.sin((i + 1) * (query + 1)))
+        )
+      );
+      await portable.upsertBatch(
+        batchVectors.map((vector, index) => ({
+          document: doc(String(70 + index), {
+            voteCount: index * 300,
+            originalLanguage: 'en',
+          }),
+          vector,
+        }))
+      );
+      assert.deepEqual(
+        await native.searchMany(
+          batchVectors,
+          { language: 'en', minVotes: 200 },
+          5
+        ),
+        await portable.searchMany(
+          batchVectors,
+          { language: 'en', minVotes: 200 },
+          5
+        )
+      );
       assert.equal(extensionLoads, 1);
     } finally {
       await Promise.all([

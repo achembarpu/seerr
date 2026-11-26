@@ -307,3 +307,35 @@ it('credits specific shared themes but does not let a graph edge override an unr
   assert.equal(match.document.sourceId, 'specific');
   assert.deepEqual(match.topics, ['haunted house', 'family secrets']);
 });
+
+it('preserves the personal shelf and uses both request interests and wider evidence deeper', () => {
+  const ranked = rankRecommendationPools(
+    [
+      {
+        recency: 1,
+        basis: 'history',
+        remote: [],
+        local: Array.from({ length: 14 }, (_, index) => ({
+          document: document(`watched-${index}`),
+          score: 0.65 - index * 0.01,
+        })),
+        wider: [{ document: document('possible-hidden-gem'), score: 0.75 }],
+      },
+      {
+        recency: 1,
+        basis: 'requests',
+        discoveryOnly: true,
+        remote: [],
+        local: [{ document: document('requested-theme'), score: 0.94 }],
+      },
+    ],
+    new Map(),
+    16
+  );
+  assert.deepEqual(
+    ranked.slice(0, 12).map(({ document }) => document.sourceId),
+    Array.from({ length: 12 }, (_, index) => `watched-${index}`)
+  );
+  assert.equal(ranked[12].seedBasis, 'requests');
+  assert.equal(ranked[13].document.sourceId, 'possible-hidden-gem');
+});

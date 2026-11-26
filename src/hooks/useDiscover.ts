@@ -32,7 +32,7 @@ interface DiscoverResult<T, S> {
   error: unknown;
   titles: T[];
   firstResultData?: BaseSearchResult<T> & S;
-  mutate?: () => void;
+  mutate: () => Promise<unknown>;
 }
 
 const extraEncodes: [RegExp, string][] = [
@@ -64,6 +64,7 @@ const useDiscover = <
     hideBlocklisted = true,
     hideRequested = true,
     initialSize = 3,
+    continueThroughHiddenPages = false,
   } = {}
 ): DiscoverResult<T, S> => {
   const settings = useSettings();
@@ -161,8 +162,8 @@ const useDiscover = <
 
   const isEmpty = !isLoadingInitialData && titles?.length === 0;
   const isReachingEnd =
-    isEmpty ||
-    (!!data && (data[data?.length - 1]?.results.length ?? 0) < 20) ||
+    (!continueThroughHiddenPages &&
+      (isEmpty || (!!data && (data.at(-1)?.results.length ?? 0) < 20))) ||
     (!!data && (data[data.length - 1]?.totalPages ?? 0) <= data.length);
 
   useEffect(() => {

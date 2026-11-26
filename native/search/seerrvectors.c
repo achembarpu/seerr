@@ -184,6 +184,150 @@ static void top_final(sqlite3_context *ctx) {
 
 }
 
+#define MAX_BATCH_QUERIES 8
+
+typedef struct {
+    int size;
+    int length;
+    Search queries[MAX_BATCH_QUERIES];
+    int8_t *vectors;
+    Hit *hits;
+} Batch;
+
+static void batch_products(const Batch *batch, const int8_t *candidate,
+                           int *dot, int *norm) {
+    int i = 0;
+    *norm = 0;
+    for (int q = 0; q < batch->size; ++q) dot[q] = 0;
+#if defined(__ARM_FEATURE_DOTPROD)
+    int32x4_t dots[MAX_BATCH_QUERIES];
+    for (int q = 0; q < batch->size; ++q) dots[q] = vdupq_n_s32(0);
+    int32x4_t norms = vdupq_n_s32(0);
+    for (; i + 16 <= batch->length; i += 16) {
+        int8x16_t item = vld1q_s8(candidate + i);
+        norms = vdotq_s32(norms, item, item);
+        for (int q = 0; q < batch->size; ++q) {
+            int8x16_t query = vld1q_s8(batch->queries[q].query + i);
+            dots[q] = vdotq_s32(dots[q], query, item);
+        }
+    }
+    *norm = vaddvq_s32(norms);
+    for (int q = 0; q < batch->size; ++q) dot[q] = vaddvq_s32(dots[q]);
+#endif
+    for (; i < batch->length; ++i) {
+        int value = candidate[i];
+        *norm += value * value;
+        for (int q = 0; q < batch->size; ++q)
+            dot[q] += value * batch->queries[q].query[i];
+    }
+}
+
+static void batch_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    Batch *batch = sqlite3_aggregate_context(ctx, sizeof(*batch));
+    if (!batch) { sqlite3_result_error_nomem(ctx); return; }
+    if (!batch->vectors) {
+        int length = sqlite3_value_int(argv[1]);
+        int capacity = sqlite3_value_int(argv[2]);
+        int bytes = sqlite3_value_bytes(argv[0]);
+        Search *first = &batch->queries[0];
+        if (length < 1 || length > 4096 || capacity < 1 || capacity > 1024 ||
+            bytes < length || bytes % length || bytes / length > MAX_BATCH_QUERIES ||
+            sqlite3_value_bytes(argv[6]) != sizeof(first->vote_bonuses)) {
+            sqlite3_result_error(ctx, "Invalid batched search inputs", -1);
+            return;
+        }
+        const void *vectors = sqlite3_value_blob(argv[0]);
+        const void *bonuses = sqlite3_value_blob(argv[6]);
+        if (!vectors || !bonuses) { sqlite3_result_error_nomem(ctx); return; }
+        memcpy(first->vote_bonuses, bonuses, sizeof(first->vote_bonuses));
+        first->max_bonus = MAX_VOTE_BONUS;
+        for (int i = 0; i < VOTE_BONUS_COUNT; ++i) {
+            double bonus = first->vote_bonuses[i];
+            if (!isfinite(bonus)) {
+                sqlite3_result_error(ctx, "Invalid vote bonus", -1);
+                return;
+            }
+            if (bonus > first->max_bonus) first->max_bonus = bonus;
+        }
+        int size = bytes / length;
+        batch->vectors = sqlite3_malloc(bytes);
+        batch->hits = sqlite3_malloc64((sqlite3_uint64)size * capacity * sizeof(Hit));
+        if (!batch->vectors || !batch->hits) {
+            sqlite3_free(batch->vectors);
+            sqlite3_free(batch->hits);
+            batch->vectors = NULL;
+            batch->hits = NULL;
+            sqlite3_result_error_nomem(ctx);
+            return;
+        }
+        memcpy(batch->vectors, vectors, bytes);
+        batch->length = length;
+        batch->size = size;
+        for (int q = 0; q < size; ++q) {
+            Search *search = &batch->queries[q];
+            search->query = batch->vectors + q * length;
+            search->hits = batch->hits + q * capacity;
+            search->capacity = capacity;
+            int ignored;
+            products(search->query, search->query, length, &ignored, &search->norm);
+        }
+    }
+    int norm = 0;
+    int dot[MAX_BATCH_QUERIES] = {0};
+    if (sqlite3_value_bytes(argv[3]) == batch->length) {
+        const int8_t *candidate = sqlite3_value_blob(argv[3]);
+        if (!candidate) { sqlite3_result_error_nomem(ctx); return; }
+        batch_products(batch, candidate, dot, &norm);
+    }
+    double upper = batch->queries[0].max_bonus;
+    double bonus = 0;
+    sqlite3_int64 id = 0;
+    int have_rank = 0;
+    for (int q = 0; q < batch->size; ++q) {
+        Search *search = &batch->queries[q];
+        double score = norm && search->norm ? dot[q] / sqrt((double)search->norm * norm) : 0;
+        if (search->count == search->capacity && score + upper < search->hits[0].rank)
+            continue;
+        if (!have_rank) {
+            bonus = bonus_for_votes(fmax(0, sqlite3_value_double(argv[4])),
+                                    (const char *)batch->queries[0].vote_bonuses);
+            id = sqlite3_value_int64(argv[5]);
+            have_rank = 1;
+        }
+        collect(search, (Hit){id, score, score + bonus});
+    }
+}
+
+static void batch_final(sqlite3_context *ctx) {
+    Batch *batch = sqlite3_aggregate_context(ctx, 0);
+    if (!batch || !batch->size) return;
+    int bytes = 0;
+    for (int q = 0; q < batch->size; ++q)
+        bytes += sizeof(int32_t) + batch->queries[q].count * (sizeof(sqlite3_int64) + sizeof(double));
+    char *out = sqlite3_malloc(bytes);
+    if (out) {
+        char *position = out;
+        for (int q = 0; q < batch->size; ++q) {
+            Search *search = &batch->queries[q];
+            int32_t count = search->count;
+            qsort(search->hits, count, sizeof(Hit), compare_hits);
+            memcpy(position, &count, sizeof(count));
+            position += sizeof(count);
+            for (int i = 0; i < count; ++i) {
+                memcpy(position, &search->hits[i].id, sizeof(sqlite3_int64));
+                position += sizeof(sqlite3_int64);
+                memcpy(position, &search->hits[i].score, sizeof(double));
+                position += sizeof(double);
+            }
+        }
+    }
+    sqlite3_free(batch->vectors);
+    sqlite3_free(batch->hits);
+    if (out) sqlite3_result_blob(ctx, out, bytes, sqlite3_free);
+    else sqlite3_result_error_nomem(ctx);
+}
+
 static void vote_bonus(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc;
     double votes = fmax(0, sqlite3_value_double(argv[1]));
@@ -207,6 +351,10 @@ int sqlite3_seerrvectors_init(sqlite3 *db, char **error,
     rc = sqlite3_create_function_v2(db, "seerr_top_votes", 6,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, NULL,
         top_step, top_final, NULL);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_create_function_v2(db, "seerr_top_batch", 7,
+        SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, NULL,
+        batch_step, batch_final, NULL);
     if (rc != SQLITE_OK) return rc;
     return sqlite3_create_function_v2(db, "seerr_top", 5,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, NULL,

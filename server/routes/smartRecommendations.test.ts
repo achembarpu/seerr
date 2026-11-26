@@ -191,3 +191,67 @@ it('uses positive feedback privately and excludes dismissed titles from fallback
     libraryRows = [];
   }
 });
+
+it('slices the shared personalized list into ordered, disjoint browse pages', async () => {
+  const requestedTitle = { media: { mediaType: 'movie', tmdbId: 91 } };
+  requestRows = [requestedTitle, requestedTitle];
+  const history = mock.method(plexWatchHistory, 'titles', async () => [
+    { type: 'tv' as const, id: '30', viewedAt: 100 },
+  ]);
+  recommendations.mock.mockImplementation(async () =>
+    Array.from(
+      { length: 63 },
+      (_, i): SmartMatch => ({
+        score: 1,
+        seedBasis: 'history',
+        seedTitle: 'Watched',
+        methods: ['semantic'],
+        document: {
+          source: 'tmdb',
+          sourceId: String(i + 101),
+          mediaType: 'tv',
+          title: 'Pick',
+          overview: 'A synopsis.',
+          originalLanguage: 'en',
+          year: 2025,
+          genreIds: [],
+          voteAverage: 7,
+          voteCount: 99,
+          popularity: 1,
+          card: { id: i + 101, mediaType: 'tv' },
+        },
+      })
+    )
+  );
+  try {
+    const responses = [];
+    for (const page of [1, 2, 3, 4]) {
+      const { body } = await request(app)
+        .get(`/search/smart/recommendations?page=${page}`)
+        .expect(200);
+      assert.equal(body.page, page);
+      assert.equal(body.totalPages, 3);
+      assert.equal(body.totalResults, 63);
+      responses.push(body.results);
+    }
+    assert.deepEqual(
+      responses.map((page) => page.length),
+      [30, 30, 3, 0]
+    );
+    assert.deepEqual(
+      responses.flat().map(({ id }) => id),
+      Array.from({ length: 63 }, (_, index) => index + 101)
+    );
+    assert.equal(responses[2][0].matchExplanation.basis, 'history');
+    assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[3], {
+      localOnly: true,
+      dismissed: [],
+      exclude: [],
+      requested: [{ type: 'movie', id: '91' }],
+    });
+  } finally {
+    requestRows = [];
+    history.mock.restore();
+    recommendations.mock.mockImplementation(async () => []);
+  }
+});
