@@ -137,6 +137,7 @@ it('uses opted-in Plex history first and keeps its recommendation query local', 
       { type: 'tv', id: '31', basis: 'history', viewedAt: 100 },
     ]);
     assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[3], {
+      limit: 31,
       localOnly: true,
       dismissed: [],
       exclude: [],
@@ -182,6 +183,7 @@ it('uses positive feedback privately and excludes dismissed titles from fallback
       { type: 'tv', id: '15', basis: 'feedback' },
     ]);
     assert.deepEqual(calls.at(-1)?.arguments[3], {
+      limit: 31,
       localOnly: true,
       dismissed: [{ type: 'movie', id: '15' }],
       exclude: [{ type: 'tv', id: '15' }],
@@ -244,6 +246,7 @@ it('slices the shared personalized list into ordered, disjoint browse pages', as
     );
     assert.equal(responses[2][0].matchExplanation.basis, 'history');
     assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[3], {
+      limit: 90,
       localOnly: true,
       dismissed: [],
       exclude: [],
@@ -253,5 +256,64 @@ it('slices the shared personalized list into ordered, disjoint browse pages', as
     requestRows = [];
     history.mock.restore();
     recommendations.mock.mockImplementation(async () => []);
+  }
+});
+
+it('only ranks a preview or enough to fill the requested More Like This page', async () => {
+  const similar = mock.method(
+    smartSearch,
+    'similar',
+    async (
+      ...args: Parameters<typeof smartSearch.similar>
+    ): Promise<SmartMatch[]> =>
+      Array.from({ length: args[4]?.limit ?? 0 }, (_, i) => ({
+        score: 1,
+        seedTitle: 'Original',
+        methods: ['semantic'],
+        document: {
+          source: 'tmdb',
+          sourceId: String(i + 1),
+          mediaType: 'movie',
+          title: 'Pick',
+          overview: 'Story',
+          originalLanguage: 'ja',
+          year: null,
+          genreIds: [],
+          voteAverage: 7,
+          voteCount: 100,
+          popularity: 0,
+          card: { id: i + 1, mediaType: 'movie' },
+        },
+      }))
+  );
+  try {
+    const url = '/search/smart/similar?mediaType=movie&id=99';
+    const { body: preview } = await request(app)
+      .get(url + '&preview=true')
+      .expect(200);
+    assert.equal(preview.results.length, 12);
+    assert.equal(preview.totalPages, 1);
+    assert.deepEqual(similar.mock.calls.at(-1)?.arguments[4], {
+      preview: true,
+      limit: 12,
+    });
+    const { body: first } = await request(app).get(url).expect(200);
+    assert.equal(first.results.length, 30);
+    assert.equal(first.totalPages, 2);
+    assert.deepEqual(similar.mock.calls.at(-1)?.arguments[4], {
+      preview: false,
+      limit: 31,
+    });
+    const { body: second } = await request(app)
+      .get(url + '&page=2')
+      .expect(200);
+    assert.equal(second.results[0].id, 31);
+    assert.equal(second.results[0].matchExplanation.seedTitle, 'Original');
+    assert.deepEqual(similar.mock.calls.at(-1)?.arguments[4], {
+      preview: false,
+      limit: 61,
+    });
+  } finally {
+    similar.mock.restore();
   }
 });

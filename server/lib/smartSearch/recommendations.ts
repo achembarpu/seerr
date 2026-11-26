@@ -5,6 +5,7 @@ import { prepareCosine } from './vectors';
 
 export const recommendationSeedLookback = 24;
 export const recommendationPageSize = 30;
+export const recommendationPreviewLimit = 12;
 export const recommendationLimit = recommendationPageSize * 3;
 export const standardRecommendationNeighbors = 72;
 export const extendedRecommendationNeighbors = 120;
@@ -138,14 +139,18 @@ function storyPrior(seed: SmartDocument, doc: SmartDocument): number {
   );
 }
 
-function qualityPrior(doc: SmartDocument, similar: boolean): number {
+function qualityPrior(
+  doc: SmartDocument,
+  similar: boolean,
+  calibrated: boolean
+): number {
   const audience = Math.min(
     1,
     Math.log1p(Math.max(0, doc.voteCount)) / Math.log(2001)
   );
   return (
-    (similar ? 0.024 : 0.055) * ratingEvidence(doc) +
-    (similar ? 0.036 : 0.09) * audience -
+    (calibrated ? 0.075 : similar ? 0.024 : 0.055) * ratingEvidence(doc) +
+    (calibrated ? 0.13 : similar ? 0.036 : 0.09) * audience -
     (doc.card.posterPath ? 0 : 0.04) -
     (doc.overview ? 0 : 0.055)
   );
@@ -193,13 +198,12 @@ function plotSupport(
 }
 
 /** Pick by story affinity with diminishing returns for repeated interests and plots. */
-export function rankRecommendationPools(
+export function createRecommendationRanker(
   pools: RecommendationPool[],
   vectors: ReadonlyMap<string, Buffer>,
-  limit = 30,
   dismissed: readonly Buffer[] = [],
   mode: 'discover' | 'similar' = 'discover'
-): SmartMatch[] {
+) {
   const similar = mode === 'similar';
   type Evidence = {
     match: SmartMatch;
@@ -216,6 +220,7 @@ export function rankRecommendationPools(
       family: string;
       vector?: Buffer;
       redundancy: number;
+      compared: number;
       feedbackPenalty: number;
       corroboration: number;
     }
@@ -259,6 +264,8 @@ export function rankRecommendationPools(
       const similarity = seed && prepareCosine(seed.vector);
       const seedTitle = titleWords(normalizeTitle(seed?.document.title ?? ''));
       const seedTitleLength = seedTitle.trim().length;
+      const exactSeedTitle = titleKey(seedTitle);
+      const calibrated = similar && local.length >= 12;
       // Cosines from different seeds have different baselines. Keep some of
       // the absolute confidence while comparing each match to its neighborhood.
       const neighborhood = local[19]?.score;
@@ -331,9 +338,11 @@ export function rankRecommendationPools(
         const graphBonus =
           (trustedLink?.strength ?? 0) *
           (agrees
-            ? corroborated || similar
-              ? 0.135
-              : 0.08
+            ? calibrated
+              ? 0.21
+              : corroborated || similar
+                ? 0.135
+                : 0.08
             : semantic === undefined
               ? 0.12
               : 0.035);
@@ -354,10 +363,23 @@ export function rankRecommendationPools(
           seedTitleLength >= 9 &&
           (semantic ?? 0) >= 0.6 &&
           titleWords(title).includes(seedTitle);
+        const derivative =
+          similar &&
+          (titleOverlap ||
+            (exactSeedTitle.length >= 4 && titleKey(title) === exactSeedTitle));
+        const corroboration =
+          Number(plot >= 0.38) +
+          Number(tagSupport >= 0.36) +
+          Number(!!trustedLink && agrees);
+        // When the local catalog has enough alternatives, use audience
+        // confidence to separate established close matches from thin entries.
         const score =
           affinity +
-          qualityPrior(document, similar) +
-          (similar ? 0 : 0.035 * recency - (titleOverlap ? 0.13 : 0));
+          qualityPrior(document, similar, calibrated) +
+          (similar
+            ? 0.018 * Math.min(2, Math.max(0, corroboration - 1)) -
+              (derivative ? 0.19 : 0)
+            : 0.035 * recency - (titleOverlap ? 0.13 : 0));
         const methods: SmartMatch['methods'] = [];
         if (match || wide) methods.push('semantic');
         if (plot) methods.push('lexical');
@@ -391,6 +413,7 @@ export function rankRecommendationPools(
             family: titleFamily(title),
             vector,
             redundancy: 0,
+            compared: 0,
             corroboration: 0,
             // A negative vote hides the title itself before retrieval is ranked.
             // Only close neighbors should get a penalty for the same vote.
@@ -429,60 +452,105 @@ export function rankRecommendationPools(
   let personalRemaining = [...candidates.values()].filter(({ evidence }) =>
     evidence.some(({ discoveryOnly }) => !discoveryOnly)
   ).length;
-  while (selected.length < limit && candidates.size) {
-    const allowDiscovery = selected.length >= 12 || !personalRemaining;
-    let bestId = '';
-    let bestScore = -Infinity;
-    let bestEvidence: Evidence | undefined;
-    for (const [id, candidate] of candidates) {
-      for (const evidence of candidate.evidence) {
-        if (!allowDiscovery && evidence.discoveryOnly) continue;
+  const selectedFamilies = new Set<string>();
+  const selectedVectors: ReturnType<typeof prepareCosine>[] = [];
+  const coveredTopics = new Set<string>();
+  const diversityWeight = similar ? 0.25 : 0.4;
+  return (limit: number): SmartMatch[] => {
+    while (selected.length < limit && candidates.size) {
+      const pastPreview = selected.length >= recommendationPreviewLimit;
+      const allowDiscovery = pastPreview || !personalRemaining;
+      let bestId = '';
+      let bestScore = -Infinity;
+      let bestEvidence: Evidence | undefined;
+      for (const [id, candidate] of candidates) {
+        let strongest: Evidence | undefined;
+        let upper = -Infinity;
+        for (const evidence of candidate.evidence) {
+          if (!allowDiscovery && evidence.discoveryOnly) continue;
+          const uncovered =
+            pastPreview &&
+            evidence.match.topics?.some((topic) => !coveredTopics.has(topic));
+          const score =
+            evidence.score +
+            (0.105 * pools[evidence.pool].recency +
+              (evidence.match.seedBasis === 'feedback' ? 0.08 : 0)) /
+              (1 + coverage[groups[evidence.pool]]) +
+            candidate.corroboration +
+            (uncovered ? 0.013 : 0) -
+            (evidence.discoveryOnly ? 0.025 : 0) -
+            (similar
+              ? 0
+              : 0.023 * Math.min(4, coverage[groups[evidence.pool]])) -
+            (evidence.supplemental
+              ? 0.035 * supplementalPicks[evidence.pool]
+              : 0) -
+            candidate.feedbackPenalty;
+          if (score > upper) {
+            upper = score;
+            strongest = evidence;
+          }
+        }
+        if (!strongest) continue;
+        // Redundancy only grows as the list is built. An old penalty bounds
+        // this candidate's score from above and often rules it out without
+        // comparing it to any of the newly selected vectors.
+        if (
+          upper - diversityWeight * Math.max(0, candidate.redundancy - 0.7) <=
+          bestScore
+        )
+          continue;
+        if (candidate.family && selectedFamilies.has(candidate.family))
+          candidate.redundancy = 1;
+        else if (candidate.vector) {
+          for (let i = candidate.compared; i < selectedVectors.length; i++)
+            candidate.redundancy = Math.max(
+              candidate.redundancy,
+              selectedVectors[i](candidate.vector)
+            );
+          candidate.compared = selectedVectors.length;
+        }
         const score =
-          evidence.score +
-          (0.105 * pools[evidence.pool].recency +
-            (evidence.match.seedBasis === 'feedback' ? 0.08 : 0)) /
-            (1 + coverage[groups[evidence.pool]]) +
-          candidate.corroboration -
-          (evidence.discoveryOnly ? 0.025 : 0) -
-          (similar ? 0 : 0.023 * Math.min(4, coverage[groups[evidence.pool]])) -
-          (evidence.supplemental
-            ? 0.035 * supplementalPicks[evidence.pool]
-            : 0) -
-          candidate.feedbackPenalty -
-          (similar ? 0.25 : 0.4) * Math.max(0, candidate.redundancy - 0.7);
+          upper - diversityWeight * Math.max(0, candidate.redundancy - 0.7);
         if (score <= bestScore) continue;
         bestId = id;
         bestScore = score;
-        bestEvidence = evidence;
+        bestEvidence = strongest;
       }
+      if (!bestEvidence) break;
+      const best = candidates.get(bestId)!;
+      candidates.delete(bestId);
+      if (best.evidence.some(({ discoveryOnly }) => !discoveryOnly))
+        personalRemaining--;
+      selected.push(
+        similar
+          ? { ...bestEvidence.match, score: bestScore }
+          : bestEvidence.match
+      );
+      for (const topic of bestEvidence.match.topics ?? [])
+        coveredTopics.add(topic);
+      if (bestEvidence.supplemental) supplementalPicks[bestEvidence.pool]++;
+      const covered = new Set([groups[bestEvidence.pool]]);
+      for (const evidence of best.evidence)
+        if (
+          (allowDiscovery || !evidence.discoveryOnly) &&
+          evidence.score >= bestEvidence.score - 0.07
+        )
+          covered.add(groups[evidence.pool]);
+      for (const group of covered) coverage[group]++;
+      if (best.family) selectedFamilies.add(best.family);
+      if (best.vector) selectedVectors.push(prepareCosine(best.vector));
     }
-    if (!bestEvidence) break;
-    const best = candidates.get(bestId)!;
-    candidates.delete(bestId);
-    if (best.evidence.some(({ discoveryOnly }) => !discoveryOnly))
-      personalRemaining--;
-    selected.push(
-      similar ? { ...bestEvidence.match, score: bestScore } : bestEvidence.match
-    );
-    if (bestEvidence.supplemental) supplementalPicks[bestEvidence.pool]++;
-    const covered = new Set([groups[bestEvidence.pool]]);
-    for (const evidence of best.evidence)
-      if (
-        (allowDiscovery || !evidence.discoveryOnly) &&
-        evidence.score >= bestEvidence.score - 0.07
-      )
-        covered.add(groups[evidence.pool]);
-    for (const group of covered) coverage[group]++;
-    const similarity = best.vector && prepareCosine(best.vector);
-    for (const candidate of candidates.values()) {
-      if (best.family && best.family === candidate.family)
-        candidate.redundancy = 1;
-      else if (similarity && candidate.vector)
-        candidate.redundancy = Math.max(
-          candidate.redundancy,
-          similarity(candidate.vector)
-        );
-    }
-  }
-  return selected;
+    return selected.slice(0, limit);
+  };
+}
+
+export function rankRecommendationPools(
+  pools: RecommendationPool[],
+  vectors: ReadonlyMap<string, Buffer>,
+  limit = 30,
+  dismissed: readonly Buffer[] = [],
+  mode: 'discover' | 'similar' = 'discover'
+): SmartMatch[] {
+  return createRecommendationRanker(pools, vectors, dismissed, mode)(limit);
 }

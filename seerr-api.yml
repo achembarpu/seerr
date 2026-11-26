@@ -5757,6 +5757,10 @@ paths:
       tags: [search]
       parameters:
         - in: query
+          name: preview
+          description: Return the first 12 matches for a carousel. Browse requests rank additional results as needed.
+          schema: { type: boolean }
+        - in: query
           name: page
           schema: { type: integer, minimum: 1 }
         - in: query
@@ -5824,6 +5828,10 @@ paths:
           name: mediaType
           required: true
           schema: { type: string, enum: [movie, tv] }
+        - in: query
+          name: preview
+          description: Return the first 12 matches for a carousel. Browse requests rank additional results as needed.
+          schema: { type: boolean }
         - in: query
           name: page
           schema: { type: integer, minimum: 1 }

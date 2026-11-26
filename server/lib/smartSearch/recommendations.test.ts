@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import {
+  createRecommendationRanker,
   rankRecommendationPools,
   selectRecommendationSeeds,
 } from './recommendations';
@@ -338,4 +339,58 @@ it('preserves the personal shelf and uses both request interests and wider evide
   );
   assert.equal(ranked[12].seedBasis, 'requests');
   assert.equal(ranked[13].document.sourceId, 'possible-hidden-gem');
+});
+
+it('continues a browse ranking from the exact preview with no duplicate positions', () => {
+  const docs = Array.from({ length: 36 }, (_, index) => ({
+    document: document(String(index + 10), {
+      title: index % 4 ? `Title ${index}` : `Franchise: ${index}`,
+    }),
+    score: 0.87 - index / 100,
+  }));
+  const vectors = new Map(
+    docs.map(({ document }, index) => [
+      `movie:${document.sourceId}`,
+      quantize([Math.sin(index), Math.cos(index), 1]),
+    ])
+  );
+  const pools = [{ recency: 1, remote: [], local: docs }];
+  const take = createRecommendationRanker(pools, vectors);
+  const preview = take(12);
+  const full = take(32);
+  assert.deepEqual(preview, full.slice(0, 12));
+  assert.deepEqual(full, rankRecommendationPools(pools, vectors, 32));
+  assert.equal(new Set(full.map(({ document }) => document.sourceId)).size, 32);
+});
+
+it('prefers a distinct established story ahead of a derivative title in More Like This', () => {
+  const seed = {
+    document: document('1', { title: 'A Silent Night' }),
+    vector: quantize([1, 0]),
+  };
+  const matches = [
+    {
+      document: document('2', {
+        title: 'A Silent Night: The Stage Show',
+        voteCount: 6,
+      }),
+      score: 0.88,
+    },
+    {
+      document: document('3', { title: 'A Distinct Story', voteCount: 700 }),
+      score: 0.81,
+    },
+    ...Array.from({ length: 12 }, (_, index) => ({
+      document: document(String(index + 10)),
+      score: 0.55,
+    })),
+  ];
+  const ranked = rankRecommendationPools(
+    [{ seed, local: matches, recency: 0, remote: [] }],
+    new Map(),
+    2,
+    [],
+    'similar'
+  );
+  assert.equal(ranked[0].document.sourceId, '3');
 });

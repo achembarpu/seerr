@@ -1162,7 +1162,8 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
         linkUrl={`/movie/${data.id}/similar`}
         title={intl.formatMessage(messages.moreLikeThis)}
         url="/api/v1/search/smart/similar"
-        extraParams={`mediaType=movie&id=${router.query.movieId}`}
+        extraParams={`mediaType=movie&id=${data.id}&preview=true`}
+        initialSize={1}
         loadingMessage={intl.formatMessage(globalMessages.loading)}
         emptyMessage={() => intl.formatMessage(globalMessages.noresults)}
         errorMessage={intl.formatMessage(globalMessages.error)}

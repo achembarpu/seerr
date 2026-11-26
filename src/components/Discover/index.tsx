@@ -242,7 +242,9 @@ const Discover = () => {
                   title={intl.formatMessage(sliderTitles.smartRecommendations)}
                   url="/api/v1/search/smart/recommendations"
                   linkUrl="/discover/recommended"
+                  extraParams="preview=true"
                   initialSize={1}
+                  maxItems={12}
                   recommendationFeedback
                   loadingMessage={intl.formatMessage(globalMessages.loading)}
                   emptyMessage={(basis) =>

@@ -14,7 +14,9 @@ import {
   explanationTerms,
 } from '@server/lib/smartSearch/explanation';
 import {
+  recommendationLimit,
   recommendationPageSize,
+  recommendationPreviewLimit,
   recommendationSeedLookback,
   type RecommendationSeed,
 } from '@server/lib/smartSearch/recommendations';
@@ -68,6 +70,18 @@ const smartFilters = (query: Record<string, unknown>): SmartFilters => {
     minRating: numeric('minRating'),
     minVotes: numeric('minVotes'),
   };
+};
+
+const recommendationWindow = (query: Record<string, unknown>) => {
+  const preview = query.preview === true || query.preview === 'true';
+  const input = Number(query.page ?? 1);
+  const page = !preview && Number.isSafeInteger(input) && input > 0 ? input : 1;
+  const size = preview ? recommendationPreviewLimit : recommendationPageSize;
+  const offset = (page - 1) * size;
+  const limit = preview
+    ? size
+    : Math.min(recommendationLimit, offset + size + 1);
+  return { preview, page, size, offset, limit };
 };
 
 type MediaCard = MovieResult | TvResult;
@@ -168,6 +182,11 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       return res.status(401).json({ message: 'User missing from request.' });
     res.set('Cache-Control', 'private, no-store');
     const filters = smartFilters(req.query);
+    const { preview, page, size, offset, limit } = recommendationWindow(
+      req.query
+    );
+    const depth = preview ? { preview, limit } : { limit };
+
     const requestedTitles = async () => {
       const requests = await getRepository(MediaRequest).find({
         where: { requestedBy: { id: req.user!.id } },
@@ -216,10 +235,16 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
     ];
     const fallbackOptions =
       watched.length || feedback.length
-        ? { localOnly: true, dismissed, exclude: [...liked, ...watched] }
-        : undefined;
+        ? {
+            ...depth,
+            localOnly: true,
+            dismissed,
+            exclude: [...liked, ...watched],
+          }
+        : depth;
     let matches = personal.length
       ? await smartSearch.recommendations(personal, filters, req.locale, {
+          ...depth,
           localOnly: true,
           dismissed,
           exclude: liked,
@@ -273,14 +298,8 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
         : [];
       basis = matches.length ? 'library' : 'none';
     }
-    const requestedPage = Number(req.query.page ?? 1);
-    const page =
-      Number.isSafeInteger(requestedPage) && requestedPage > 0
-        ? requestedPage
-        : 1;
-    const offset = (page - 1) * recommendationPageSize;
     const results = await smartCards(
-      matches.slice(offset, offset + recommendationPageSize),
+      matches.slice(offset, offset + size),
       req.user,
       {
         related: true,
@@ -289,11 +308,8 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
     );
     return res.status(200).json({
       page,
-      totalPages: Math.max(
-        1,
-        Math.ceil(matches.length / recommendationPageSize)
-      ),
-      totalResults: matches.length,
+      totalPages: preview ? 1 : Math.max(1, Math.ceil(matches.length / size)),
+      totalResults: preview ? results.length : matches.length,
       results,
       basis,
     });
@@ -340,16 +356,27 @@ searchRoutes.put('/smart/recommendations/feedback', async (req, res, next) => {
 searchRoutes.get('/smart/similar', async (req, res, next) => {
   try {
     const type = req.query.mediaType as SmartMediaType;
+    const { preview, page, size, offset, limit } = recommendationWindow(
+      req.query
+    );
     const matches = await smartSearch.similar(
       type,
       String(req.query.id),
       smartFilters(req.query),
-      (req.query.language as string) ?? req.locale
+      (req.query.language as string) ?? req.locale,
+      { preview, limit }
     );
-    const results = await smartCards(matches, req.user, { related: true });
-    return res
-      .status(200)
-      .json({ page: 1, totalPages: 1, totalResults: results.length, results });
+    const results = await smartCards(
+      matches.slice(offset, offset + size),
+      req.user,
+      { related: true }
+    );
+    return res.status(200).json({
+      page,
+      totalPages: preview ? 1 : Math.max(1, Math.ceil(matches.length / size)),
+      totalResults: preview ? results.length : matches.length,
+      results,
+    });
   } catch (error) {
     return next(error);
   }
