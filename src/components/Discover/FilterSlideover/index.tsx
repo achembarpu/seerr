@@ -1,8 +1,8 @@
 import Button from '@app/components/Common/Button';
 import MultiRangeSlider from '@app/components/Common/MultiRangeSlider';
 import SlideOver from '@app/components/Common/SlideOver';
-import type { FilterOptions } from '@app/components/Discover/constants';
-import { countActiveFilters } from '@app/components/Discover/constants';
+import type { FilterOptions } from '@app/components/Discover/filterOptions';
+import { countActiveFilters } from '@app/components/Discover/filterOptions';
 import LanguageSelector from '@app/components/LanguageSelector';
 import {
   CompanySelector,
@@ -47,7 +47,7 @@ const messages = defineMessages('components.Discover.FilterSlideover', {
   certification: 'Content Rating',
 });
 
-type FilterSlideoverProps = {
+export type FilterSlideoverProps = {
   show: boolean;
   onClose: () => void;
   type: 'movie' | 'tv';
