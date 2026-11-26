@@ -16,7 +16,7 @@ import type {
   TvResult,
 } from '@server/models/Search';
 import Link from 'next/link';
-import { useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import useSWRInfinite from 'swr/infinite';
 
 interface MixedResult {
@@ -56,6 +56,10 @@ const MediaSlider = ({
 }: MediaSliderProps) => {
   const settings = useSettings();
   const { hasPermission } = useUser();
+  const requestKey = `${url}?${extraParams ?? ''}`;
+  const [nearEndKey, setNearEndKey] = useState<string>();
+  const nearEnd = nearEndKey === requestKey;
+  const onNearEnd = useCallback(() => setNearEndKey(requestKey), [requestKey]);
   const { data, error, setSize, size } = useSWRInfinite<MixedResult>(
     (pageIndex: number, previousPageData: MixedResult | null) => {
       if (previousPageData && pageIndex + 1 > previousPageData.totalPages) {
@@ -120,7 +124,9 @@ const MediaSlider = ({
     if (
       data &&
       data.length === size &&
-      visibleTitles.length < maxItems + (linkUrl ? 4 : 0) &&
+      (visibleTitles.length < maxItems ||
+        (!!linkUrl && nearEnd && visibleTitles.length < maxItems + 4)) &&
+      !error &&
       size < 5 &&
       size < (data[data.length - 1]?.totalPages ?? 0)
     ) {
@@ -137,6 +143,8 @@ const MediaSlider = ({
     visibleTitles.length,
     maxItems,
     linkUrl,
+    nearEnd,
+    error,
     setSize,
     size,
     data,
@@ -247,6 +255,7 @@ const MediaSlider = ({
             isEmpty={!!emptyMessage && !!data && finalTitles.length === 0}
             emptyMessage={emptyMessage?.(data?.[0]?.basis)}
             items={finalTitles}
+            onNearEnd={linkUrl ? onNearEnd : undefined}
           />
         )}
       </div>
