@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { before, describe, it } from 'node:test';
+import { before, describe, it, mock } from 'node:test';
 
 import TheMovieDb from '@server/api/themoviedb';
 import type {
   TmdbMovieDetails,
   TmdbTvDetails,
 } from '@server/api/themoviedb/interfaces';
+import Tvdb from '@server/api/tvdb';
 import { IssueType } from '@server/constants/issue';
 import {
   MediaRequestStatus,
@@ -19,7 +20,7 @@ import Media from '@server/entity/Media';
 import { MediaRequest } from '@server/entity/MediaRequest';
 import { User } from '@server/entity/User';
 import { Permission } from '@server/lib/permissions';
-import { getSettings } from '@server/lib/settings';
+import { MetadataProviderType, getSettings } from '@server/lib/settings';
 import { checkUser, isAuthenticated } from '@server/middleware/auth';
 import { setupTestDb } from '@server/test/db';
 import type { Express } from 'express';
@@ -33,6 +34,7 @@ import tvRoutes from './tv';
 const OWNER_EMAIL = 'owner@seerr.dev';
 const OWNER_PLEX_ID = 918273;
 const COMMENT_BODY = 'Only visible to issue viewers';
+const tvShowCalls: { tvId: number; language?: string }[] = [];
 
 Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
   get() {
@@ -58,8 +60,9 @@ Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
 
 Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
   get() {
-    return async ({ tvId }: { tvId: number }) =>
-      ({
+    return async ({ tvId, language }: { tvId: number; language?: string }) => {
+      tvShowCalls.push({ tvId, language });
+      return {
         id: tvId,
         genres: [],
         original_language: 'en',
@@ -78,7 +81,8 @@ Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
         episode_run_time: [],
         created_by: [],
         videos: { results: [] },
-      }) as unknown as TmdbTvDetails;
+      } as unknown as TmdbTvDetails;
+    };
   },
   set() {},
   configurable: true,
@@ -121,6 +125,52 @@ before(async () => {
 });
 
 setupTestDb();
+
+describe('TV detail metadata', () => {
+  it('reuses the localized TMDB result when TMDB is the metadata provider', async () => {
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    tvShowCalls.length = 0;
+
+    const res = await agent.get('/tv/12345?language=fr');
+
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(tvShowCalls, [{ tvId: 12345, language: 'fr' }]);
+  });
+
+  it('still uses the configured alternate provider for localized details', async () => {
+    const settings = getSettings();
+    const originalSettings = { ...settings.metadataSettings };
+    const providerCalls: { tvId: number; language?: string }[] = [];
+    const getInstance = mock.method(
+      Tvdb,
+      'getInstance',
+      async () =>
+        ({
+          getTvShow: async (args: { tvId: number; language?: string }) => {
+            providerCalls.push(args);
+            const data = await new TheMovieDb().getTvShow(args);
+            return { ...data, overview: 'Alternate provider overview' };
+          },
+        }) as Tvdb
+    );
+
+    try {
+      settings.metadataSettings = {
+        ...originalSettings,
+        tv: MetadataProviderType.TVDB,
+      };
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      const res = await agent.get('/tv/12345?language=fr');
+
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.overview, 'Alternate provider overview');
+      assert.deepStrictEqual(providerCalls, [{ tvId: 12345, language: 'fr' }]);
+    } finally {
+      settings.metadataSettings = originalSettings;
+      getInstance.mock.restore();
+    }
+  });
+});
 
 async function loginAs(email: string, password: string) {
   const settings = getSettings();
