@@ -3,6 +3,7 @@ import type { PermissionCheckOptions } from '@server/lib/permissions';
 import { hasPermission, Permission } from '@server/lib/permissions';
 import type { NotificationAgentKey } from '@server/lib/settings';
 import { useRouter } from 'next/router';
+import { useCallback } from 'react';
 import type { MutatorCallback } from 'swr';
 import useSWR from 'swr';
 
@@ -75,12 +76,12 @@ export const useUser = ({
     shouldRetryOnError: false,
   });
 
-  const checkPermission = (
-    permission: Permission | Permission[],
-    options?: PermissionCheckOptions
-  ): boolean => {
-    return hasPermission(permission, data?.permissions ?? 0, options);
-  };
+  const permissions = data?.permissions ?? 0;
+  const checkPermission = useCallback(
+    (permission: Permission | Permission[], options?: PermissionCheckOptions) =>
+      hasPermission(permission, permissions, options),
+    [permissions]
+  );
 
   return {
     user: data,
