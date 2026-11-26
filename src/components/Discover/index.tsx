@@ -3,8 +3,6 @@ import ConfirmButton from '@app/components/Common/ConfirmButton';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import Tooltip from '@app/components/Common/Tooltip';
-import CreateSlider from '@app/components/Discover/CreateSlider';
-import DiscoverSliderEdit from '@app/components/Discover/DiscoverSliderEdit';
 import MovieGenreSlider from '@app/components/Discover/MovieGenreSlider';
 import NetworkSlider from '@app/components/Discover/NetworkSlider';
 import PlexWatchlistSlider from '@app/components/Discover/PlexWatchlistSlider';
@@ -31,9 +29,18 @@ import {
 import { DiscoverSliderType } from '@server/constants/discover';
 import type DiscoverSlider from '@server/entity/DiscoverSlider';
 import axios from 'axios';
+import dynamic from 'next/dynamic';
 import { useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR from 'swr';
+
+const CreateSlider = dynamic(
+  () => import('@app/components/Discover/CreateSlider'),
+  { loading: () => <LoadingSpinner /> }
+);
+const DiscoverSliderEdit = dynamic(
+  () => import('@app/components/Discover/DiscoverSliderEdit')
+);
 
 const messages = defineMessages('components.Discover', {
   discover: 'Discover',
