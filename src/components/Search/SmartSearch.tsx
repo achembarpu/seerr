@@ -1,11 +1,15 @@
 import Button from '@app/components/Common/Button';
 import SlideOver from '@app/components/Common/SlideOver';
-import LanguageSelector from '@app/components/LanguageSelector';
 import { genres } from '@app/i18n/mediaGenres';
 import defineMessages from '@app/utils/defineMessages';
 import { FunnelIcon, XCircleIcon } from '@heroicons/react/24/solid';
+import dynamic from 'next/dynamic';
 import { useState } from 'react';
 import { useIntl } from 'react-intl';
+
+const LanguageSelector = dynamic(
+  () => import('@app/components/LanguageSelector')
+);
 
 const messages = defineMessages('components.Search.SmartSearch', {
   type: 'Type',
@@ -55,6 +59,7 @@ const SmartSearch = ({
 }) => {
   const intl = useIntl();
   const [showFilters, setShowFilters] = useState(false);
+  const [hasOpenedFilters, setHasOpenedFilters] = useState(false);
   const { type, language, yearFrom, yearTo, rating, votes, genre } = filters;
   const setType = (type: string) => setFilters({ ...filters, type });
   const setLanguage = (language: string) =>
@@ -76,7 +81,13 @@ const SmartSearch = ({
   ].filter(Boolean).length;
   return (
     <>
-      <Button type="button" onClick={() => setShowFilters(true)}>
+      <Button
+        type="button"
+        onClick={() => {
+          setHasOpenedFilters(true);
+          setShowFilters(true);
+        }}
+      >
         <FunnelIcon />
         <span>
           {intl.formatMessage(messages.activeFilters, { count: activeFilters })}
@@ -139,12 +150,14 @@ const SmartSearch = ({
             <div className="mb-2 text-lg font-semibold">
               {intl.formatMessage(messages.language)}
             </div>
-            <LanguageSelector
-              value={language}
-              setFieldValue={(_field, value) =>
-                setLanguage(value.split('|').filter(Boolean).at(-1) ?? '')
-              }
-            />
+            {hasOpenedFilters && (
+              <LanguageSelector
+                value={language}
+                setFieldValue={(_field, value) =>
+                  setLanguage(value.split('|').filter(Boolean).at(-1) ?? '')
+                }
+              />
+            )}
           </div>
           <div>
             <div className="mb-2 text-lg font-semibold">
