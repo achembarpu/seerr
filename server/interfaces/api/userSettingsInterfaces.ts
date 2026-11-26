@@ -1,5 +1,13 @@
 import type { NotificationAgentKey } from '@server/lib/settings';
 
+export interface PlexWatchHistoryStatus {
+  available: boolean;
+  enabled: boolean;
+  state: 'off' | 'pending' | 'syncing' | 'ready' | 'error';
+  lastSyncAt?: string;
+  count: number;
+}
+
 export interface UserSettingsGeneralResponse {
   username?: string;
   email?: string;

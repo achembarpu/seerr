@@ -12,6 +12,23 @@ interface PlexStatusResponse {
   };
 }
 
+export interface PlexPlayback {
+  accountID: number | string;
+  type: string;
+  ratingKey: string;
+  grandparentKey?: string;
+  grandparentRatingKey?: string;
+  librarySectionID?: string | number;
+  viewedAt: number;
+}
+
+interface PlexPlaybackPage {
+  Metadata?: PlexPlayback[];
+  offset?: number;
+  totalSize?: number;
+  size: number;
+}
+
 export interface PlexLibraryItem {
   ratingKey: string;
   parentRatingKey?: string;
@@ -125,8 +142,51 @@ class PlexAPI extends ExternalAPI {
     );
   }
 
-  public async getStatus(): Promise<PlexStatusResponse> {
-    return await this.get('/');
+  public async getStatus(signal?: AbortSignal): Promise<PlexStatusResponse> {
+    return this.get('/', signal && { signal, maxRedirects: 0 });
+  }
+
+  public async getHistoryAccountId(
+    username: string,
+    signal: AbortSignal
+  ): Promise<number> {
+    const { MediaContainer } = await this.get<{
+      MediaContainer: { Account?: { id: number; name: string }[] };
+    }>('/accounts', { signal, maxRedirects: 0 });
+    const matched = MediaContainer.Account?.filter(
+      (account) => account.name?.toLowerCase() === username.toLowerCase()
+    );
+    const id = Number(matched?.[0]?.id);
+    if (matched?.length !== 1 || !Number.isSafeInteger(id) || id < 1)
+      throw new Error(
+        'Unable to identify the linked Plex account on this server'
+      );
+    return id;
+  }
+
+  public async getPlaybackHistory(
+    accountId: number,
+    since: number,
+    offset: number,
+    size: number,
+    signal: AbortSignal
+  ): Promise<PlexPlaybackPage> {
+    const { MediaContainer } = await this.get<{
+      MediaContainer: PlexPlaybackPage;
+    }>('/status/sessions/history/all', {
+      params: {
+        accountID: accountId,
+        'viewedAt>': since,
+        sort: 'viewedAt:desc',
+      },
+      headers: {
+        'X-Plex-Container-Start': String(offset),
+        'X-Plex-Container-Size': String(size),
+      },
+      signal,
+      maxRedirects: 0,
+    });
+    return MediaContainer;
   }
 
   public async getLibraries(): Promise<PlexLibrary[]> {
@@ -201,12 +261,21 @@ class PlexAPI extends ExternalAPI {
 
   public async getMetadata(
     key: string,
-    options: { includeChildren?: boolean } = {}
+    options: {
+      includeChildren?: boolean;
+      includeGuids?: boolean;
+      signal?: AbortSignal;
+    } = {}
   ): Promise<PlexMetadata> {
     const response = await this.get<PlexMetadataResponse>(
       `/library/metadata/${key}${
-        options.includeChildren ? '?includeChildren=1' : ''
-      }`
+        options.includeChildren
+          ? '?includeChildren=1'
+          : options.includeGuids
+            ? '?includeGuids=1'
+            : ''
+      }`,
+      options.signal && { signal: options.signal, maxRedirects: 0 }
     );
 
     return response.MediaContainer.Metadata[0];

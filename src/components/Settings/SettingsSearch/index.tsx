@@ -11,11 +11,13 @@ import {
   MagnifyingGlassIcon,
   SparklesIcon,
 } from '@heroicons/react/24/outline';
+import { MediaServerType } from '@server/constants/server';
 import type { SearchIndexStatus } from '@server/lib/searchIndex/service';
 import type { MainSettings } from '@server/lib/settings';
 import type { SmartSearchService } from '@server/lib/smartSearch/service';
 import axios from 'axios';
 import { Field, Form, Formik } from 'formik';
+import Link from 'next/link';
 import type { ChangeEvent } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR, { mutate } from 'swr';
@@ -80,6 +82,7 @@ const messages = defineMessages('components.Settings.SettingsMain', {
   smartCardTitle: 'Smart search',
   smartCardDescription:
     'Find movies and series by their descriptions, and discover similar titles. Uses a locally downloaded embedding model.',
+  plexHistorySettings: 'Manage Plex watch history in Linked Accounts',
   rerankCardTitle: 'Relevance reranking',
   rerankRequiresSmart: 'Turn on smart search to use reranking.',
   titleSources: 'Title index sources',
@@ -194,7 +197,15 @@ const SettingsSearch = () => {
     error: smartStatusError,
     mutate: refreshSmartStatus,
   } = useSWR<SmartStatus>(data ? '/api/v1/settings/smart-search' : null, {
-    refreshInterval: 3000,
+    refreshInterval: (status) =>
+      status?.indexing ||
+      status?.phase === 'downloading' ||
+      status?.phase === 'starting' ||
+      status?.lexical?.indexing ||
+      status?.reranker?.phase === 'downloading' ||
+      status?.reranker?.phase === 'starting'
+        ? 3000
+        : 30000,
     revalidateOnFocus: false,
   });
   const sourceLabels = {
@@ -489,6 +500,14 @@ const SettingsSearch = () => {
                       <p className="mt-1 max-w-2xl text-sm leading-5 text-gray-400">
                         {intl.formatMessage(messages.smartCardDescription)}
                       </p>
+                      {data.mediaServerType === MediaServerType.PLEX && (
+                        <Link
+                          href="/profile/settings/linked-accounts#plex-watch-history"
+                          className="mt-1 inline-block text-sm text-indigo-300 hover:text-indigo-200 hover:underline"
+                        >
+                          {intl.formatMessage(messages.plexHistorySettings)}
+                        </Link>
+                      )}
                     </div>
                   </div>
                   <label

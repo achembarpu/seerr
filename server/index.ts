@@ -18,6 +18,7 @@ import TelegramAgent from '@server/lib/notifications/agents/telegram';
 import WebhookAgent from '@server/lib/notifications/agents/webhook';
 import WebPushAgent from '@server/lib/notifications/agents/webpush';
 import checkOverseerrMerge from '@server/lib/overseerrMerge';
+import plexWatchHistory from '@server/lib/plexWatchHistory';
 import searchIndex from '@server/lib/searchIndex/service';
 import { getSettings } from '@server/lib/settings';
 import smartSearch from '@server/lib/smartSearch/service';
@@ -61,7 +62,9 @@ const shutdown = () => {
   shuttingDown = true;
   const deadline = setTimeout(() => process.exit(1), 5000);
   deadline.unref();
-  void smartSearch.close().finally(() => process.exit(0));
+  void Promise.allSettled([smartSearch.close(), plexWatchHistory.close()]).then(
+    () => process.exit(0)
+  );
 };
 process.once('SIGTERM', shutdown);
 process.once('SIGINT', shutdown);
@@ -173,6 +176,7 @@ app
       startJobs();
       searchIndex.start();
       smartSearch.start();
+      plexWatchHistory.start();
     } else {
       logger.info(
         `Skipping starting the scheduled jobs as we have no Plex/Jellyfin/Emby servers setup yet`,
