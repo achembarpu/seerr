@@ -746,6 +746,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
             <Tooltip content={intl.formatMessage(messages.manageseries)}>
               <Button
                 buttonType="ghost"
+                aria-label={intl.formatMessage(messages.manageseries)}
                 onClick={() => setShowManager(true)}
                 className="relative ml-2 first:ml-0"
               >

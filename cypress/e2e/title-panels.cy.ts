@@ -75,11 +75,18 @@ describe('Title management panels', () => {
     cy.wait(5500);
     cy.window().then((win) => win.dispatchEvent(new win.Event('focus')));
     cy.wait('@movie');
+    cy.get('@watchData.all').should('have.length', 0);
     cy.get('button[aria-label="Report an Issue"]').click();
     cy.get('[data-testid=modal-title]')
       .first()
       .should('contain', 'Report an Issue');
     cy.get('[data-testid=modal-cancel-button]').click();
     cy.get('[data-testid=modal-title]').should('not.exist');
+    cy.intercept('GET', '/api/v1/media/9876/watch_data', {
+      data: { users: [], playCount: 4, playCount7Days: 1, playCount30Days: 2 },
+    }).as('openWatchData');
+    cy.get('button[aria-label="Manage Movie"]').click();
+    cy.wait('@openWatchData');
+    cy.get('button[aria-label="Close panel"]').click();
   });
 });
