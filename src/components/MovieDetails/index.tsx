@@ -693,6 +693,7 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
               <Tooltip content={intl.formatMessage(messages.managemovie)}>
                 <Button
                   buttonType="ghost"
+                  aria-label={intl.formatMessage(messages.managemovie)}
                   onClick={() => setShowManager(true)}
                   className="relative ml-2 first:ml-0"
                 >
