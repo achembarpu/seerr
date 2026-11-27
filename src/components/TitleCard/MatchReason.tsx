@@ -10,6 +10,8 @@ const messages = defineMessages('components.TitleCard.MatchReason', {
   label: 'Why did {title} match?',
   recommendationLabel: 'Why was {title} recommended?',
   requested: 'Based on your request for {title}',
+  watchlist: 'Because {title} is on your watchlist',
+  catalog: 'Based on catalog ratings and popularity',
   watched: 'Because you watched {title}',
   preferred: 'Because you asked for more like {title}',
   library: 'Similar to {title} in your library',
@@ -26,6 +28,8 @@ const messages = defineMessages('components.TitleCard.MatchReason', {
 const genreNames = new Map<number, string>(genres);
 const seedReasons = {
   requests: messages.requested,
+  watchlist: messages.watchlist,
+  catalog: messages.catalog,
   library: messages.library,
   history: messages.watched,
   feedback: messages.preferred,
@@ -48,19 +52,23 @@ const MatchReason = ({
     ? intl.formatMessage(basis ? seedReasons[basis] : messages.similar, {
         title: seedTitle,
       })
-    : terms?.length
-      ? intl.formatMessage(messages.mentions, {
-          terms: intl.formatList(terms.slice(0, 2).map((term) => `“${term}”`)),
-        })
-      : description
-        ? intl.formatMessage(messages.description)
-        : lexical
-          ? intl.formatMessage(messages.lexical)
-          : tmdb
-            ? intl.formatMessage(
-                tmdb === 'related' ? messages.related : messages.keywords
-              )
-            : undefined;
+    : basis === 'catalog'
+      ? intl.formatMessage(messages.catalog)
+      : terms?.length
+        ? intl.formatMessage(messages.mentions, {
+            terms: intl.formatList(
+              terms.slice(0, 2).map((term) => `“${term}”`)
+            ),
+          })
+        : description
+          ? intl.formatMessage(messages.description)
+          : lexical
+            ? intl.formatMessage(messages.lexical)
+            : tmdb
+              ? intl.formatMessage(
+                  tmdb === 'related' ? messages.related : messages.keywords
+                )
+              : undefined;
   if (!reason) return null;
 
   let clue: string | undefined;

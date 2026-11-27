@@ -11,6 +11,7 @@ import {
 } from './catalogRecommendations';
 import { EmbeddingEngine } from './engine';
 import {
+  catalogRelevance,
   createRecommendationRanker,
   extendedRecommendationNeighbors,
   ratingEvidence,
@@ -20,6 +21,7 @@ import {
   recommendationSeedLookback,
   selectRecommendationSeeds,
   standardRecommendationNeighbors,
+  type RecommendationMode,
   type RecommendationPool,
   type RecommendationSeed,
 } from './recommendations';
@@ -33,11 +35,13 @@ import {
   type SmartMatch,
 } from './store';
 import { TmdbMetadataSource } from './tmdb';
-import type {
-  MetadataSource,
-  SmartDocument,
-  SmartFilters,
-  SmartMediaType,
+import {
+  smartMediaTypes,
+  type MetadataSource,
+  type RelatedDocument,
+  type SmartDocument,
+  type SmartFilters,
+  type SmartMediaType,
 } from './types';
 import { quantize } from './vectors';
 
@@ -324,10 +328,14 @@ export class SmartSearchService {
     string,
     Promise<{ take: (limit: number) => SmartMatch[]; complete: boolean }>
   >({ max: 16, ttl: 90_000 });
+  private readonly catalogCandidates = new LRUCache<
+    string,
+    Promise<SmartDocument[][]>
+  >({ max: 16, ttl: 90_000 });
   private readonly similarLists = new LRUCache<
     string,
     Promise<{
-      take: (limit: number) => Promise<SmartMatch[]>;
+      take: (limit: number, preview: boolean) => Promise<SmartMatch[]>;
       complete: boolean;
     }>
   >({ max: 16, ttl: 90_000 });
@@ -585,6 +593,7 @@ export class SmartSearchService {
       this.clearDenseCache();
       this.relatedEmbeddings.clear();
       this.recommendationLists.clear();
+      this.catalogCandidates.clear();
       this.similarLists.clear();
       if (this.timer) clearTimeout(this.timer);
       this.timer = undefined;
@@ -630,6 +639,7 @@ export class SmartSearchService {
 
   reconfigure(): void {
     this.recommendationLists.clear();
+    this.catalogCandidates.clear();
     this.similarLists.clear();
     this.clearRerankScores();
     this.clearDenseCache();
@@ -1755,7 +1765,8 @@ export class SmartSearchService {
     });
     const missing = new Map<string, SmartDocument>();
     for (const [index, doc] of documents.entries()) {
-      if (!vectors[index]) missing.set(hashes[index], doc);
+      if (!vectors[index] && doc.overview.trim())
+        missing.set(hashes[index], doc);
     }
     if (
       !missing.size ||
@@ -1788,7 +1799,17 @@ export class SmartSearchService {
     id: string,
     filters: SmartFilters,
     language?: string,
-    { preview = false, limit = 30 }: { preview?: boolean; limit?: number } = {}
+    {
+      preview = false,
+      limit = 30,
+      mode = 'similar',
+      indexedOnly = false,
+    }: {
+      preview?: boolean;
+      limit?: number;
+      mode?: Extract<RecommendationMode, 'similar' | 'related'>;
+      indexedOnly?: boolean;
+    } = {}
   ): Promise<SmartMatch[]> {
     const applied = { ...filters, mediaType: filters.mediaType ?? type };
     const key = JSON.stringify([
@@ -1797,11 +1818,19 @@ export class SmartSearchService {
       applied,
       language,
       this.enabled(),
-      preview,
+      mode,
+      indexedOnly,
     ]);
     let plan = this.similarLists.get(key);
     if (!plan) {
-      plan = this.prepareSimilar(type, id, applied, language, preview);
+      plan = this.prepareSimilar(
+        type,
+        id,
+        applied,
+        language,
+        mode,
+        indexedOnly
+      );
       this.similarLists.set(key, plan);
     }
     const pending = plan;
@@ -1811,7 +1840,7 @@ export class SmartSearchService {
     };
     try {
       const { take, complete } = await pending;
-      const matches = await take(limit);
+      const matches = await take(limit, preview);
       if (!matches.length || !complete) drop();
       return matches;
     } catch (error) {
@@ -1825,7 +1854,8 @@ export class SmartSearchService {
     id: string,
     filters: SmartFilters,
     language: string | undefined,
-    preview: boolean
+    mode: Extract<RecommendationMode, 'similar' | 'related'>,
+    indexedOnly: boolean
   ) {
     const eligible = (doc: SmartDocument) =>
       matchesFilters(doc, filters) &&
@@ -1835,39 +1865,37 @@ export class SmartSearchService {
         ? (
             await withDeadline(
               this.source.fetchRelated(type, id, language),
-              preview ? 650 : 1300
+              850
             ).catch(() => [])
-          )
-            .filter(eligible)
-            .slice(0, 24)
+          ).filter(eligible)
         : [];
-    let relatedLookup: Promise<SmartDocument[]> | undefined;
+    let relatedLookup: Promise<RelatedDocument[]> | undefined;
     const relatedFromSource = () =>
       (relatedLookup ??= loadRelated().catch(() => []));
     const seed =
       this.enabled() && !this.closing
         ? await withDeadline(
-            this.open().then(() =>
-              this.seed(type, id, preview, () => {
-                // No indexed seed: overlap the provider fallback with any local
-                // embedding setup, instead of paying both delays in sequence.
-                void relatedFromSource();
-              })
+            this.open().then((store) =>
+              indexedOnly
+                ? store.find(this.source.id, type, id)
+                : this.seed(type, id, this.engine.phase !== 'ready', () => {
+                    void relatedFromSource();
+                  })
             ),
             1800
           ).catch(() => undefined)
         : undefined;
     const store = this.store;
     if (!seed || !store) {
-      const remote = (await relatedFromSource()).map(
-        (document): SmartMatch => ({
-          document,
-          score: 0,
-          methods: ['tmdb-similar'],
-        })
+      const remote = indexedOnly ? [] : await relatedFromSource();
+      const rank = createRecommendationRanker(
+        [{ recency: 0, local: [], remote }],
+        new Map(),
+        [],
+        mode
       );
       return {
-        take: async (limit: number) => remote.slice(0, limit),
+        take: async (limit: number) => rank(limit),
         complete: !this.enabled(),
       };
     }
@@ -1877,7 +1905,7 @@ export class SmartSearchService {
         .searchNeighbors(
           [seed.vector],
           filters,
-          preview ? similarPreviewNeighbors : extendedRecommendationNeighbors,
+          extendedRecommendationNeighbors,
           {
             retain: extendedRecommendationNeighbors,
             fullScan: (scan) => this.runDenseScan(scan),
@@ -1918,34 +1946,27 @@ export class SmartSearchService {
       this.candidateVectors(store, [pool]).catch(
         () => new Map<string, Buffer>()
       ),
-      corroborated ? [] : relatedFromSource(),
+      corroborated && mode === 'similar' ? [] : relatedFromSource(),
     ]);
     pool.remote = remote;
     if (remote.length) {
       // Retain the subset whose synopsis matches the catalog even if some
       // provider cards lack vectors and the model is idle.
-      const indexed = await this.embedRelated(
-        store,
-        type,
-        remote,
-        !preview
-      ).catch(() => []);
-      const localIds = new Set(
-        local.map(({ document }) =>
-          recommendationKey(document.mediaType, document.sourceId)
-        )
+      const indexed = await this.embedRelated(store, type, remote, true).catch(
+        () => []
       );
       remote.forEach((doc, index) => {
         const key = recommendationKey(doc.mediaType, doc.sourceId);
         const vector = indexed[index];
         if (vector) vectors.set(key, vector);
-        else if (!localIds.has(key)) vectors.delete(key);
       });
     }
 
-    const rank = createRecommendationRanker([pool], vectors, [], 'similar');
+    const rank = createRecommendationRanker([pool], vectors, [], mode);
     let refinement: Promise<SmartMatch[]> | undefined;
-    const take = async (limit: number) => {
+    const prefix = recommendationPreviewLimit;
+    const budget = 8;
+    const take = async (limit: number, preview: boolean) => {
       const candidates = rank(limit);
       const accelerated =
         !!this.reranker.activeDevice &&
@@ -1956,13 +1977,11 @@ export class SmartSearchService {
         !seed.document.overview ||
         !this.rerankerEnabled() ||
         this.reranker.phase !== 'ready' ||
-        candidates.length <= recommendationPreviewLimit + 2
+        candidates.length < prefix + budget
       )
         return candidates;
       // The carousel and browse page share the strongest deterministic
       // matches. The model can refine the next group once, on demand.
-      const prefix = recommendationPreviewLimit;
-      const budget = 8;
       refinement ??= (async () => {
         const block = rank(prefix + budget).slice(prefix);
         if (this.rerankerBusy || block[0].score - block.at(-1)!.score > 0.1)
@@ -2005,6 +2024,7 @@ export class SmartSearchService {
       doc.mediaType,
       doc.sourceId,
       doc.overview,
+      doc.keywords,
       filters,
     ]);
     const cached = this.relatedContent.get(key);
@@ -2084,14 +2104,13 @@ export class SmartSearchService {
       localOnly = false,
       dismissed = [],
       exclude = [],
-      requested = [],
-      preview = false,
+      supplemental = [],
       limit = recommendationLimit,
     }: {
       localOnly?: boolean;
       dismissed?: readonly RecommendationSeed[];
       exclude?: readonly RecommendationSeed[];
-      requested?: readonly RecommendationSeed[];
+      supplemental?: readonly RecommendationSeed[];
       preview?: boolean;
       limit?: number;
     } = {}
@@ -2104,8 +2123,7 @@ export class SmartSearchService {
       localOnly,
       dismissed,
       exclude,
-      requested,
-      preview,
+      supplemental,
     ]);
     let work = this.recommendationLists.get(key);
     if (!work) {
@@ -2116,8 +2134,7 @@ export class SmartSearchService {
         localOnly,
         dismissed,
         exclude,
-        requested,
-        preview
+        supplemental
       );
       this.recommendationLists.set(key, work);
       const pending = work;
@@ -2140,8 +2157,7 @@ export class SmartSearchService {
     localOnly: boolean,
     dismissed: readonly RecommendationSeed[],
     exclude: readonly RecommendationSeed[],
-    requested: readonly RecommendationSeed[],
-    preview: boolean
+    supplemental: readonly RecommendationSeed[]
   ) {
     // The HTTP server can accept Discover requests before the startup
     // task opens the index. Join its in-progress open instead of reporting
@@ -2161,33 +2177,37 @@ export class SmartSearchService {
       ...rejected,
       ...exclude.map(({ type, id }) => recommendationKey(type, id)),
     ]);
-    const requestSeeds = new Map<string, RecommendationSeed>();
-    for (const title of requested) {
+    const supplementalSeeds = new Map<string, RecommendationSeed>();
+    for (const title of supplemental) {
       const key = recommendationKey(title.type, title.id);
-      if (!preview && !unique.has(key) && !rejected.has(key))
-        requestSeeds.set(key, title);
+      if (!unique.has(key) && !rejected.has(key))
+        supplementalSeeds.set(key, title);
       excluded.add(key);
     }
     const find = async (entry: RecommendationSeed) => ({
       ...entry,
       indexed: await store.find(this.source.id, entry.type, entry.id),
     });
-    const [recent, requests] = await Promise.all([
+    const [recent, additional] = await Promise.all([
       Promise.all(
         [...unique.values()].slice(0, recommendationSeedLookback).map(find)
       ),
-      Promise.all([...requestSeeds.values()].slice(0, 10).map(find)),
+      Promise.all(
+        [...supplementalSeeds.values()]
+          .slice(0, 2 * recommendationSeedLookback)
+          .map(find)
+      ),
     ]);
     const personal = selectRecommendationSeeds(recent, 7);
     const discovery = selectRecommendationSeeds(
-      requests.filter(({ indexed }) => indexed),
+      additional.filter(({ indexed }) => indexed),
       Math.min(2, 8 - personal.length)
     );
     const sources = [
       ...personal.map((entry) => ({ ...entry, discoveryOnly: false })),
       ...discovery.map((entry) => ({
         ...entry,
-        basis: 'requests' as const,
+        basis: entry.basis ?? ('requests' as const),
         discoveryOnly: true,
       })),
     ];
@@ -2228,17 +2248,10 @@ export class SmartSearchService {
     let complete = true;
     const localPools = vectors.length
       ? await store
-          .searchNeighbors(
-            vectors,
-            filters,
-            preview
-              ? standardRecommendationNeighbors
-              : extendedRecommendationNeighbors,
-            {
-              retain: extendedRecommendationNeighbors,
-              fullScan: (scan) => this.runDenseScan(scan),
-            }
-          )
+          .searchNeighbors(vectors, filters, extendedRecommendationNeighbors, {
+            retain: extendedRecommendationNeighbors,
+            fullScan: (scan) => this.runDenseScan(scan),
+          })
           .catch(() => {
             complete = false;
             return [];
@@ -2260,7 +2273,7 @@ export class SmartSearchService {
       const wider = neighbors
         .slice(standardRecommendationNeighbors)
         .filter(keep);
-      const remote = remotePools[index].filter(eligible).slice(0, 24);
+      const remote = remotePools[index].filter(eligible);
       const { catalog, lexical, keywords } = localSupplements[index];
       return {
         seed,
@@ -2276,16 +2289,16 @@ export class SmartSearchService {
       };
     });
 
-    const negative = dismissed.slice(0, 4);
+    const negative = dismissed.slice(0, 12);
     const candidateVectors = await this.candidateVectors(
       store,
       pools,
       negative
-    );
-    const negativeVectors = negative.flatMap(({ type, id }) => {
-      const vector = candidateVectors.get(recommendationKey(type, id));
-      return vector ? [vector] : [];
+    ).catch(() => {
+      complete = false;
+      return new Map<string, Buffer>();
     });
+    const negativeVectors = this.dismissedVectors(candidateVectors, negative);
     return {
       take: createRecommendationRanker(
         pools,
@@ -2296,12 +2309,116 @@ export class SmartSearchService {
     };
   }
 
+  private dismissedVectors(
+    vectors: ReadonlyMap<string, Buffer>,
+    dismissed: readonly RecommendationSeed[]
+  ): Buffer[] {
+    return dismissed.flatMap(({ type, id }) => {
+      const vector = vectors.get(recommendationKey(type, id));
+      return vector ? [vector] : [];
+    });
+  }
+
+  async catalogDiscovery(
+    filters: SmartFilters,
+    language: string | undefined,
+    exclude: readonly RecommendationSeed[],
+    limit: number,
+    dismissed: readonly RecommendationSeed[] = []
+  ): Promise<SmartMatch[]> {
+    if (!this.enabled() || this.closing) return [];
+    const rejected = new Set(
+      [...exclude, ...dismissed].map(({ type, id }) =>
+        recommendationKey(type, id)
+      )
+    );
+    const negatives = dismissed.slice(0, 12);
+    const preferred = language?.split(/[-_]/u, 1)[0].toLowerCase();
+    const cohortKey = JSON.stringify([filters, preferred]);
+    const key = JSON.stringify([
+      'catalog',
+      cohortKey,
+      [...rejected].sort(),
+      negatives,
+    ]);
+    let work = this.recommendationLists.get(key);
+    if (!work) {
+      work = (async () => {
+        const store = await this.open();
+        const formats = filters.mediaType
+          ? [filters.mediaType]
+          : smartMediaTypes;
+        const lanes = formats.flatMap((mediaType) => {
+          const format = { ...filters, mediaType };
+          return preferred && !filters.language
+            ? [format, { ...format, language: preferred }]
+            : [format];
+        });
+        let cohort = this.catalogCandidates.get(cohortKey);
+        if (!cohort) {
+          cohort = Promise.all(
+            lanes.map((lane) =>
+              store.catalogDiscoveryCandidates(this.source.id, lane)
+            )
+          );
+          this.catalogCandidates.set(cohortKey, cohort);
+          const pending = cohort;
+          void pending.catch(() => {
+            if (this.catalogCandidates.peek(cohortKey) === pending)
+              this.catalogCandidates.delete(cohortKey);
+          });
+        }
+        const groups = await cohort;
+        const byId = new Map<string, SmartMatch>();
+        for (const doc of groups.flat()) {
+          const id = recommendationKey(doc.mediaType, doc.sourceId);
+          if (!rejected.has(id))
+            byId.set(id, {
+              document: doc,
+              score: catalogRelevance(doc, preferred),
+            });
+        }
+        const pool: RecommendationPool = {
+          basis: 'catalog',
+          recency: 0,
+          local: [...byId.values()],
+          remote: [],
+        };
+        const vectors = negatives.length
+          ? await this.candidateVectors(store, [pool], negatives).catch(
+              () => new Map<string, Buffer>()
+            )
+          : new Map<string, Buffer>();
+        return {
+          complete: true,
+          take: createRecommendationRanker(
+            [pool],
+            vectors,
+            this.dismissedVectors(vectors, negatives),
+            'catalog'
+          ),
+        };
+      })();
+      this.recommendationLists.set(key, work);
+      const pending = work;
+      void pending.catch(() => {
+        if (this.recommendationLists.peek(key) === pending)
+          this.recommendationLists.delete(key);
+      });
+    }
+    return work.then(
+      ({ take }) => take(limit),
+      () => []
+    );
+  }
+
   async close(): Promise<void> {
     this.clearRerankScores();
     this.clearDenseCache();
     this.relatedEmbeddings.clear();
     this.relatedContent.clear();
     this.recommendationLists.clear();
+    this.catalogCandidates.clear();
     this.similarLists.clear();
     this.closing = true;
     if (this.timer) clearTimeout(this.timer);

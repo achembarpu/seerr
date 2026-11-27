@@ -10,6 +10,7 @@ import logger from '@server/logger';
 import { mapMovieDetails } from '@server/models/Movie';
 import { mapMovieResult } from '@server/models/Search';
 import { Router } from 'express';
+import { rankedTitlePage } from './titleRecommendations';
 
 const movieRoutes = Router();
 
@@ -64,6 +65,16 @@ movieRoutes.get('/:id/recommendations', async (req, res, next) => {
   const tmdb = new TheMovieDb();
 
   try {
+    const ranked = await rankedTitlePage(
+      'movie',
+      String(req.params.id),
+      Number(req.query.page ?? 1),
+      (req.query.language as string) ?? req.locale,
+      'related',
+      req.user
+    );
+    if (ranked) return res.status(200).json(ranked);
+
     const results = await tmdb.getMovieRecommendations({
       movieId: Number(req.params.id),
       page: Number(req.query.page),
@@ -110,6 +121,16 @@ movieRoutes.get('/:id/similar', async (req, res, next) => {
   const tmdb = new TheMovieDb();
 
   try {
+    const ranked = await rankedTitlePage(
+      'movie',
+      String(req.params.id),
+      Number(req.query.page ?? 1),
+      (req.query.language as string) ?? req.locale,
+      'similar',
+      req.user
+    );
+    if (ranked) return res.status(200).json(ranked);
+
     const results = await tmdb.getMovieSimilar({
       movieId: Number(req.params.id),
       page: Number(req.query.page),

@@ -820,8 +820,13 @@ it('finds plot neighbors with several distinctive terms and preserves media filt
       },
     ]);
     const matches = await store.searchRelatedPlots(seed, {});
+    assert.deepEqual(matches.map(({ document }) => document.sourceId).sort(), [
+      '2',
+      '4',
+    ]);
+    const movies = await store.searchRelatedPlots(seed, { mediaType: 'movie' });
     assert.deepEqual(
-      matches.map(({ document }) => document.sourceId),
+      movies.map(({ document }) => document.sourceId),
       ['2']
     );
     const tv = await store.searchRelatedPlots(seed, { mediaType: 'tv' });

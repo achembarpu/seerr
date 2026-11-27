@@ -2367,3 +2367,95 @@ it('reuses indexed and computed vectors only for identical remote descriptions',
     settings.smartSearchRerank = original;
   }
 });
+
+it('ranks cold-start titles from the local catalog, honoring filters and dismissals', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const service = new SmartSearchService(() => true);
+  (service as unknown as { store: SmartStore }).store = store;
+  t.after(() => service.close());
+  await store.upsertBatch([
+    {
+      document: { ...document, sourceId: '1', originalLanguage: 'ja' },
+      vector: quantize([1, 0]),
+    },
+    {
+      document: { ...document, sourceId: '2', originalLanguage: 'ja' },
+      vector: quantize([1, 0]),
+    },
+    {
+      document: { ...document, sourceId: '3', originalLanguage: 'ja' },
+      vector: quantize([0, 1]),
+    },
+    {
+      document: {
+        ...document,
+        sourceId: '4',
+        originalLanguage: 'ja',
+        mediaType: 'tv',
+      },
+      vector: quantize([0, 1]),
+    },
+    {
+      document: { ...document, sourceId: '5', originalLanguage: 'fr' },
+      vector: quantize([0, 1]),
+    },
+  ]);
+  const filters = { language: 'ja', mediaType: 'movie' as const };
+  const dismissed = [{ type: 'movie' as const, id: '1' }];
+  const preview = await service.catalogDiscovery(
+    filters,
+    'ja-JP',
+    [],
+    1,
+    dismissed
+  );
+  const matches = await service.catalogDiscovery(
+    filters,
+    'ja-JP',
+    [],
+    30,
+    dismissed
+  );
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['3', '2']
+  );
+  assert.deepEqual(preview, matches.slice(0, 1));
+});
+
+it('shares one indexed plan across consecutive More Like This shelf and browse requests', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const vector = quantize([1, 0]);
+  await store.upsertBatch(
+    Array.from({ length: 37 }, (_, index) => ({
+      document: {
+        ...document,
+        sourceId: String(index + 1),
+        title: `Title ${index + 1}`,
+      },
+      vector,
+    }))
+  );
+  const service = new SmartSearchService(() => true, undefined, {
+    id: 'tmdb',
+    async fetchPage() {
+      return { documents: [], totalPages: 0 };
+    },
+    async fetchOne() {
+      return undefined;
+    },
+  });
+  (service as unknown as { store: SmartStore }).store = store;
+  t.after(() => service.close());
+  const scans = t.mock.method(store, 'searchNeighbors');
+  const preview = await service.similar('movie', '1', {}, 'en', {
+    preview: true,
+    limit: 12,
+  });
+  const browse = await service.similar('movie', '1', {}, 'en', { limit: 31 });
+  assert.equal(scans.mock.callCount(), 1);
+  assert.equal(browse.length, 31);
+  assert.deepEqual(preview, browse.slice(0, 12));
+});

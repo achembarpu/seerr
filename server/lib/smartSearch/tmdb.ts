@@ -19,6 +19,7 @@ import {
 import { TmdbKeywordCatalog, normalizeTmdbKeyword } from './keywordCatalog';
 import type {
   MetadataSource,
+  RelatedDocument,
   SmartDocument,
   SmartFilters,
   SmartMediaType,
@@ -52,9 +53,13 @@ export class TmdbMetadataSource implements MetadataSource {
   private document(
     item: TmdbMovieResult | TmdbTvResult,
     mediaType: SmartMediaType,
-    keywords?: string[]
+    keywords?: string[],
+    allowMissingOverview = false
   ): SmartDocument | undefined {
-    if (!item.overview?.trim() || ('adult' in item && item.adult))
+    if (
+      (!allowMissingOverview && !item.overview?.trim()) ||
+      ('adult' in item && item.adult)
+    )
       return undefined;
     const movie = mediaType === 'movie' ? (item as TmdbMovieResult) : undefined;
     const tv = mediaType === 'tv' ? (item as TmdbTvResult) : undefined;
@@ -63,7 +68,7 @@ export class TmdbMetadataSource implements MetadataSource {
       sourceId: String(item.id),
       mediaType,
       title: movie?.title ?? tv?.name ?? '',
-      overview: item.overview,
+      overview: item.overview ?? '',
       originalLanguage: item.original_language ?? '',
       year:
         Number.parseInt(
@@ -159,7 +164,7 @@ export class TmdbMetadataSource implements MetadataSource {
     mediaType: SmartMediaType,
     id: string,
     language = 'en-US'
-  ): Promise<SmartDocument[]> {
+  ): Promise<RelatedDocument[]> {
     const num = Number(id);
     const results = await Promise.allSettled(
       mediaType === 'movie'
@@ -175,18 +180,22 @@ export class TmdbMetadataSource implements MetadataSource {
             this.tmdb.getTvRecommendations({ tvId: num, language }),
           ]
     );
-    const lists = results.map((result) =>
-      result.status === 'fulfilled' ? result.value.results : []
-    );
-    const documents = new Map<string, SmartDocument>();
-    const [similar, recommendations] = lists;
-    for (let i = 0; i < 20; i++)
-      for (const list of [recommendations, similar]) {
-        const item = list[i];
-        if (!item || documents.has(String(item.id))) continue;
-        const doc = this.document(item, mediaType);
-        if (doc) documents.set(doc.sourceId, doc);
+    const documents = new Map<string, RelatedDocument>();
+    for (const [index, result] of results.entries()) {
+      if (result.status !== 'fulfilled') continue;
+      const method = index === 0 ? 'similar' : 'recommendation';
+      for (const [rank, item] of result.value.results.slice(0, 20).entries()) {
+        const id = String(item.id);
+        const existing = documents.get(id);
+        if (existing?.providerRanks) {
+          existing.providerRanks[method] ??= rank;
+          continue;
+        }
+        const document = this.document(item, mediaType, undefined, true);
+        if (document)
+          documents.set(id, { ...document, providerRanks: { [method]: rank } });
       }
+    }
     return [...documents.values()];
   }
 

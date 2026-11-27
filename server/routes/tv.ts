@@ -11,6 +11,7 @@ import logger from '@server/logger';
 import { mapTvResult } from '@server/models/Search';
 import { mapSeasonWithEpisodes, mapTvDetails } from '@server/models/Tv';
 import { Router } from 'express';
+import { rankedTitlePage } from './titleRecommendations';
 
 const tvRoutes = Router();
 
@@ -103,6 +104,16 @@ tvRoutes.get('/:id/recommendations', async (req, res, next) => {
   const tmdb = new TheMovieDb();
 
   try {
+    const ranked = await rankedTitlePage(
+      'tv',
+      String(req.params.id),
+      Number(req.query.page ?? 1),
+      (req.query.language as string) ?? req.locale,
+      'related',
+      req.user
+    );
+    if (ranked) return res.status(200).json(ranked);
+
     const results = await tmdb.getTvRecommendations({
       tvId: Number(req.params.id),
       page: Number(req.query.page),
@@ -148,6 +159,16 @@ tvRoutes.get('/:id/similar', async (req, res, next) => {
   const tmdb = new TheMovieDb();
 
   try {
+    const ranked = await rankedTitlePage(
+      'tv',
+      String(req.params.id),
+      Number(req.query.page ?? 1),
+      (req.query.language as string) ?? req.locale,
+      'similar',
+      req.user
+    );
+    if (ranked) return res.status(200).json(ranked);
+
     const results = await tmdb.getTvSimilar({
       tvId: Number(req.params.id),
       page: Number(req.query.page),

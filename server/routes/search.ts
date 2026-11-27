@@ -6,6 +6,7 @@ import Media from '@server/entity/Media';
 import { MediaRequest } from '@server/entity/MediaRequest';
 import { RecommendationFeedback } from '@server/entity/RecommendationFeedback';
 import type { User } from '@server/entity/User';
+import { Watchlist } from '@server/entity/Watchlist';
 import plexWatchHistory from '@server/lib/plexWatchHistory';
 import { findSearchProvider } from '@server/lib/search';
 import searchIndex from '@server/lib/searchIndex/service';
@@ -14,6 +15,7 @@ import {
   explanationTerms,
 } from '@server/lib/smartSearch/explanation';
 import {
+  recommendationKey,
   recommendationLimit,
   recommendationPageSize,
   recommendationPreviewLimit,
@@ -187,34 +189,71 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
     );
     const depth = preview ? { preview, limit } : { limit };
 
+    const userId = req.user.id;
+    const timestamp = (date: Date | undefined) => {
+      const seconds = date?.getTime();
+      return seconds && Number.isFinite(seconds) ? seconds / 1000 : undefined;
+    };
     const requestedTitles = async () => {
       const requests = await getRepository(MediaRequest).find({
-        where: { requestedBy: { id: req.user!.id } },
+        where: { requestedBy: { id: userId } },
         order: { createdAt: 'DESC', id: 'DESC' },
         take: recommendationSeedLookback,
       });
       const seeds = new Map<string, RecommendationSeed>();
-      for (const { media } of requests) {
+      for (const { media, createdAt } of requests) {
         if (
           !media?.tmdbId ||
           (media.mediaType !== 'movie' && media.mediaType !== 'tv')
         )
           continue;
-        const key = `${media.mediaType}:${media.tmdbId}`;
+        const type = media.mediaType;
+        const id = String(media.tmdbId);
+        const key = recommendationKey(type, id);
+        const recordedAt = timestamp(createdAt);
         if (!seeds.has(key))
-          seeds.set(key, { type: media.mediaType, id: String(media.tmdbId) });
+          seeds.set(key, {
+            type,
+            id,
+            basis: 'requests',
+            ...(recordedAt && { recordedAt }),
+          });
       }
       return [...seeds.values()];
     };
-    const [watched, feedback, requested] = await Promise.all([
+    const [watched, feedback, requested, saved] = await Promise.all([
       plexWatchHistory.titles(req.user),
       getRepository(RecommendationFeedback).find({
         where: { userId: req.user.id },
         select: { mediaType: true, tmdbId: true, preference: true },
-        order: { updated: 'DESC' },
+        order: { updated: 'DESC', mediaType: 'ASC', tmdbId: 'ASC' },
       }),
       requestedTitles(),
+      getRepository(Watchlist).find({
+        where: { requestedBy: { id: userId } },
+        select: { mediaType: true, tmdbId: true, createdAt: true },
+        loadEagerRelations: false,
+        order: { createdAt: 'DESC', id: 'DESC' },
+        take: recommendationSeedLookback,
+      }),
     ]);
+    const interests = new Map(
+      requested.map((entry) => [recommendationKey(entry.type, entry.id), entry])
+    );
+    for (const { mediaType: type, tmdbId, createdAt } of saved) {
+      if (!tmdbId || (type !== 'movie' && type !== 'tv')) continue;
+      const id = String(tmdbId);
+      const key = recommendationKey(type, id);
+      const recordedAt = timestamp(createdAt);
+      if (!interests.has(key))
+        interests.set(key, {
+          type,
+          id,
+          basis: 'watchlist',
+          ...(recordedAt && { recordedAt }),
+        });
+    }
+    const intended = [...interests.values()];
     const liked: RecommendationSeed[] = [];
     const dismissed: RecommendationSeed[] = [];
     for (const { mediaType, tmdbId, preference } of feedback) {
@@ -224,7 +263,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
     }
     const personal: RecommendationSeed[] = [
       ...liked
-        .slice(0, 3)
+        .slice(0, 6)
         .map((title) => ({ ...title, basis: 'feedback' as const })),
       ...watched.map(({ type, id, viewedAt }) => ({
         type,
@@ -233,39 +272,32 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
         basis: 'history' as const,
       })),
     ];
+    const known = [...liked, ...watched, ...intended];
     const fallbackOptions =
-      watched.length || feedback.length
-        ? {
-            ...depth,
-            localOnly: true,
-            dismissed,
-            exclude: [...liked, ...watched],
-          }
-        : depth;
+      watched.length || feedback.length || saved.length
+        ? { ...depth, localOnly: true, dismissed, exclude: known }
+        : { ...depth, ...(known.length && { exclude: known }) };
     let matches = personal.length
       ? await smartSearch.recommendations(personal, filters, req.locale, {
           ...depth,
           localOnly: true,
           dismissed,
           exclude: liked,
-          ...(requested.length ? { requested } : {}),
+          ...(intended.length ? { supplemental: intended } : {}),
         })
       : [];
-    const personalBasis =
-      matches[0]?.seedBasis ?? (liked.length ? 'feedback' : 'history');
     let basis: NonNullable<MatchExplanation['basis']> | 'none' = matches.length
-      ? personalBasis
+      ? (matches[0].seedBasis ?? (liked.length ? 'feedback' : 'history'))
       : 'none';
-    if (!matches.length) {
-      if (requested.length) {
-        basis = 'requests';
-        matches = await smartSearch.recommendations(
-          requested,
-          filters,
-          req.locale,
-          fallbackOptions
-        );
-      }
+    if (!matches.length && intended.length) {
+      matches = await smartSearch.recommendations(
+        intended,
+        filters,
+        req.locale,
+        fallbackOptions
+      );
+      if (matches.length)
+        basis = matches[0].seedBasis ?? intended[0].basis ?? 'requests';
     }
     if (!matches.length) {
       const available = In([
@@ -287,6 +319,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
         .map((media) => ({
           type: media.mediaType as SmartMediaType,
           id: String(media.tmdbId),
+          basis: 'library' as const,
         }));
       matches = librarySeeds.length
         ? await smartSearch.recommendations(
@@ -296,7 +329,17 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
             fallbackOptions
           )
         : [];
-      basis = matches.length ? 'library' : 'none';
+      if (matches.length) basis = 'library';
+      else {
+        matches = await smartSearch.catalogDiscovery(
+          filters,
+          req.locale,
+          [...known, ...librarySeeds],
+          limit,
+          dismissed
+        );
+        if (matches.length) basis = 'catalog';
+      }
     }
     const results = await smartCards(
       matches.slice(offset, offset + size),

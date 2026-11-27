@@ -5753,7 +5753,7 @@ paths:
   /search/smart/recommendations:
     get:
       summary: Recommend media for the current user
-      description: Uses the current user's feedback, opted-in Plex playback history, and requests, with recently available library titles as a fallback. Returns up to 90 results in pages of 30.
+      description: Uses the current user's feedback, opted-in Plex playback, requests, and watchlist. The shared library and local catalog provide fallbacks. Returns up to 90 results in pages of 30.
       tags: [search]
       parameters:
         - in: query
@@ -5817,7 +5817,7 @@ paths:
           description: Sign in to provide recommendation feedback
   /search/smart/similar:
     get:
-      summary: Find similar media in the local index
+      summary: Find similar media using local and provider signals
       tags: [search]
       parameters:
         - in: query
@@ -7188,7 +7188,7 @@ paths:
   /movie/{movieId}/recommendations:
     get:
       summary: Get recommended movies
-      description: Returns list of recommended movies based on provided movie ID in a JSON object.
+      description: Returns list of recommended movies based on provided movie ID. Uses the locally ranked list when available and TMDB pagination otherwise.
       tags:
         - movies
       parameters:
@@ -7233,7 +7233,7 @@ paths:
   /movie/{movieId}/similar:
     get:
       summary: Get similar movies
-      description: Returns list of similar movies based on the provided movieId in a JSON object.
+      description: Returns list of similar movies based on the provided movieId. Uses the locally ranked list when available and TMDB pagination otherwise.
       tags:
         - movies
       parameters:
@@ -7433,7 +7433,7 @@ paths:
   /tv/{tvId}/recommendations:
     get:
       summary: Get recommended TV series
-      description: Returns list of recommended TV series based on the provided tvId in a JSON object.
+      description: Returns recommended TV series for the provided title. Uses the locally ranked list when available and TMDB pagination otherwise.
       tags:
         - tv
       parameters:
@@ -7478,7 +7478,7 @@ paths:
   /tv/{tvId}/similar:
     get:
       summary: Get similar TV series
-      description: Returns list of similar TV series based on the provided tvId in a JSON object.
+      description: Returns similar TV series for the provided title. Uses the locally ranked list when available and TMDB pagination otherwise.
       tags:
         - tv
       parameters:
