@@ -1,4 +1,4 @@
-import BlocklistModal from '@app/components/BlocklistModal';
+import BlocklistModal from '@app/components/BlocklistModal/Deferred';
 import Button from '@app/components/Common/Button';
 import ButtonWithDropdown from '@app/components/Common/ButtonWithDropdown';
 import CachedImage from '@app/components/Common/CachedImage';
@@ -429,6 +429,7 @@ const CollectionDetails = ({ collection }: CollectionDetailsProps) => {
                   buttonType="ghost"
                   className="z-40 mr-2"
                   buttonSize="md"
+                  aria-label={intl.formatMessage(globalMessages.addToBlocklist)}
                   onClick={() => setShowBlocklistModal(true)}
                   disabled={isBlocklistUpdating}
                 >

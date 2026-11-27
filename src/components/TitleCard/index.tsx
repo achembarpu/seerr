@@ -1,5 +1,5 @@
 import Spinner from '@app/assets/spinner.svg';
-import BlocklistModal from '@app/components/BlocklistModal';
+import BlocklistModal from '@app/components/BlocklistModal/Deferred';
 import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
 import StatusBadgeMini from '@app/components/Common/StatusBadgeMini';
@@ -448,6 +448,9 @@ const TitleCard = ({
                         buttonType={'ghost'}
                         className="z-40"
                         buttonSize={'sm'}
+                        aria-label={intl.formatMessage(
+                          globalMessages.addToBlocklist
+                        )}
                         onClick={() => setShowBlocklistModal(true)}
                       >
                         <EyeSlashIcon className={'h-3'} />
