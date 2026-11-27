@@ -4,7 +4,7 @@ import RTFresh from '@app/assets/rt_fresh.svg';
 import RTRotten from '@app/assets/rt_rotten.svg';
 import Spinner from '@app/assets/spinner.svg';
 import TmdbLogo from '@app/assets/tmdb_logo.svg';
-import BlocklistModal from '@app/components/BlocklistModal';
+import BlocklistModal from '@app/components/BlocklistModal/Deferred';
 import Badge from '@app/components/Common/Badge';
 import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
@@ -18,7 +18,7 @@ import Tag from '@app/components/Common/Tag';
 import Tooltip from '@app/components/Common/Tooltip';
 import ExternalLinkBlock from '@app/components/ExternalLinkBlock';
 import IssueModal from '@app/components/IssueModal';
-import ManageSlideOver from '@app/components/ManageSlideOver';
+import ManageSlideOver from '@app/components/ManageSlideOver/Deferred';
 import MediaSlider from '@app/components/MediaSlider';
 import PersonCard from '@app/components/PersonCard';
 import RequestButton from '@app/components/RequestButton';
@@ -661,6 +661,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
               >
                 <Button
                   buttonType={'ghost'}
+                  aria-label={intl.formatMessage(globalMessages.addToBlocklist)}
                   className="z-40 mr-2"
                   buttonSize={'md'}
                   onClick={() => setShowBlocklistModal(true)}
@@ -733,6 +734,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
               <Tooltip content={intl.formatMessage(messages.reportissue)}>
                 <Button
                   buttonType="warning"
+                  aria-label={intl.formatMessage(messages.reportissue)}
                   onClick={() => setShowIssueModal(true)}
                   className="ml-2 first:ml-0"
                 >
