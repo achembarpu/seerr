@@ -151,7 +151,14 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
     if (!req.user)
       return res.status(401).json({ message: 'User missing from request.' });
     const requests = await getRepository(MediaRequest).find({
+      select: {
+        id: true,
+        createdAt: true,
+        media: { tmdbId: true, mediaType: true },
+      },
       where: { requestedBy: { id: req.user.id } },
+      relations: { media: true },
+      loadEagerRelations: false,
       order: { createdAt: 'DESC' },
       take: 10,
     });
@@ -178,10 +185,12 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       : [];
     if (!matches.length) {
       const library = await getRepository(Media).find({
+        select: { tmdbId: true, mediaType: true },
         where: [
           { status: MediaStatus.AVAILABLE },
           { status: MediaStatus.PARTIALLY_AVAILABLE },
         ],
+        loadEagerRelations: false,
         order: { mediaAddedAt: 'DESC' },
         take: 10,
       });
