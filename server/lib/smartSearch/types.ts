@@ -19,6 +19,11 @@ export interface SmartDocument {
   card: Record<string, unknown>;
 }
 
+/** Original zero-based provider ranks, before deduplication or filtering. */
+export interface RelatedDocument extends SmartDocument {
+  providerRanks?: { recommendation?: number; similar?: number };
+}
+
 export interface SmartFilters {
   mediaType?: SmartMediaType;
   language?: string;
@@ -54,7 +59,7 @@ export interface MetadataSource {
     mediaType: SmartMediaType,
     id: string,
     language?: string
-  ): Promise<SmartDocument[]>;
+  ): Promise<RelatedDocument[]>;
   /** Ordered IDs from the provider's public title recommendations. */
   fetchRecommendations?(
     mediaType: SmartMediaType,

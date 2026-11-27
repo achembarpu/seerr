@@ -3,6 +3,7 @@ import * as datasource from '@server/datasource';
 import Media from '@server/entity/Media';
 import MediaRequest from '@server/entity/MediaRequest';
 import { RecommendationFeedback } from '@server/entity/RecommendationFeedback';
+import { Watchlist } from '@server/entity/Watchlist';
 import plexWatchHistory from '@server/lib/plexWatchHistory';
 import smartSearch from '@server/lib/smartSearch/service';
 import type { SmartMatch } from '@server/lib/smartSearch/store';
@@ -11,7 +12,9 @@ import assert from 'node:assert/strict';
 import { after, it, mock } from 'node:test';
 import request from 'supertest';
 import { In } from 'typeorm';
+import movieRoutes from './movie';
 import searchRoutes from './search';
+import tvRoutes from './tv';
 
 const app = express();
 app.use(express.json());
@@ -21,10 +24,14 @@ app.use((req, _res, next) => {
   next();
 });
 app.use('/search', searchRoutes);
+app.use('/movie', movieRoutes);
+app.use('/tv', tvRoutes);
 let options: unknown;
 let libraryOptions: unknown;
 let requestRows: unknown[] = [];
 let libraryRows: unknown[] = [];
+let watchlistRows: unknown[] = [];
+let watchlistQuery: unknown;
 let feedbackRows: unknown[] = [];
 let feedbackQuery: unknown;
 let feedbackWrite: unknown;
@@ -41,6 +48,10 @@ const repository = mock.method(datasource, 'getRepository', ((
       feedbackQuery = value;
       return feedbackRows;
     }
+    if (entity === Watchlist) {
+      watchlistQuery = value;
+      return watchlistRows;
+    }
     libraryOptions = value;
     return libraryRows;
   },
@@ -56,11 +67,13 @@ const recommendations = mock.method(
   'recommendations',
   async () => []
 );
+const catalog = mock.method(smartSearch, 'catalogDiscovery', async () => []);
 const related = mock.method(Media, 'getRelatedMedia', async () => []);
 after(() => {
   repository.mock.restore();
   recommendations.mock.restore();
   related.mock.restore();
+  catalog.mock.restore();
 });
 it('only uses the current user’s request history for recommendations', async () => {
   requestRows = [{ media: { mediaType: 'movie', tmdbId: 15 } }];
@@ -72,7 +85,7 @@ it('only uses the current user’s request history for recommendations', async (
     take: 24,
   });
   assert.deepEqual(recommendations.mock.calls[0].arguments[0], [
-    { type: 'movie', id: '15' },
+    { type: 'movie', id: '15', basis: 'requests' },
   ]);
 });
 
@@ -94,7 +107,7 @@ it('uses the shared library and user locale when there is no request history', a
     take: 24,
   });
   assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[0], [
-    { type: 'movie', id: '25' },
+    { type: 'movie', id: '25', basis: 'library' },
   ]);
   assert.equal(recommendations.mock.calls.at(-1)?.arguments[2], 'fr');
 });
@@ -250,7 +263,7 @@ it('slices the shared personalized list into ordered, disjoint browse pages', as
       localOnly: true,
       dismissed: [],
       exclude: [],
-      requested: [{ type: 'movie', id: '91' }],
+      supplemental: [{ type: 'movie', id: '91', basis: 'requests' }],
     });
   } finally {
     requestRows = [];
@@ -315,5 +328,94 @@ it('only ranks a preview or enough to fill the requested More Like This page', a
     });
   } finally {
     similar.mock.restore();
+  }
+});
+
+it('uses saved titles only for their owner and keeps their recommendation work local', async () => {
+  watchlistRows = [
+    { mediaType: 'tv', tmdbId: 77 },
+    {
+      mediaType: 'movie',
+      tmdbId: 91,
+      createdAt: new Date('2025-10-07T00:00:00Z'),
+    },
+  ];
+  requestRows = [{ media: { mediaType: 'movie', tmdbId: 91 } }];
+  try {
+    const previous = recommendations.mock.calls.length;
+    await request(app)
+      .get('/search/smart/recommendations?preview=true')
+      .expect(200);
+    assert.deepEqual((watchlistQuery as { where: object }).where, {
+      requestedBy: { id: 42 },
+    });
+    const [call] = recommendations.mock.calls.slice(previous);
+    assert.deepEqual(call.arguments[0], [
+      { type: 'movie', id: '91', basis: 'requests' },
+      { type: 'tv', id: '77', basis: 'watchlist' },
+    ]);
+    assert.ok(call.arguments[3]?.localOnly);
+    const fallback = catalog.mock.calls.at(-1);
+    assert.deepEqual(fallback?.arguments[2], call.arguments[0]);
+    assert.equal(fallback?.arguments[3], 12);
+  } finally {
+    watchlistRows = [];
+    requestRows = [];
+  }
+});
+
+it('serves one ranked movie or TV list across the related title routes', async (t) => {
+  t.mock.method(smartSearch, 'status', () => ({ enabled: true }));
+  const ranked = t.mock.method(
+    smartSearch,
+    'similar',
+    async (type: 'movie' | 'tv'): Promise<SmartMatch[]> =>
+      Array.from({ length: 23 }, (_, index) => ({
+        score: 1,
+        seedTitle: 'Original',
+        methods: ['semantic'],
+        document: {
+          source: 'tmdb',
+          sourceId: String(index + 101),
+          mediaType: type,
+          title: 'Pick',
+          overview: 'Story',
+          originalLanguage: 'ja',
+          year: 2020,
+          genreIds: [],
+          voteAverage: 8,
+          voteCount: 25,
+          popularity: 2,
+          card: { id: index + 101, mediaType: type },
+        },
+      }))
+  );
+  for (const [type, path, mode] of [
+    ['movie', 'recommendations', 'related'],
+    ['tv', 'recommendations', 'related'],
+    ['movie', 'similar', 'similar'],
+    ['tv', 'similar', 'similar'],
+  ]) {
+    const { body } = await request(app)
+      .get(`/${type}/99/${path}?page=2`)
+      .expect(200);
+    assert.deepEqual(
+      body.results.map(({ id }: { id: number }) => id),
+      [121, 122, 123]
+    );
+    assert.equal(body.totalPages, 2);
+    assert.equal(body.totalResults, 23);
+    assert.equal(body.results[0].matchExplanation.seedTitle, 'Original');
+    assert.deepEqual(ranked.mock.calls.at(-1)?.arguments, [
+      type,
+      '99',
+      {},
+      'fr',
+      { mode, indexedOnly: true, limit: 90 },
+    ]);
+    const end = await request(app)
+      .get(`/${type}/99/${path}?page=3`)
+      .expect(200);
+    assert.deepEqual(end.body.results, []);
   }
 });

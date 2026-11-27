@@ -18,7 +18,13 @@ export interface MatchExplanation {
   tmdb?: 'keywords' | 'related';
   terms?: string[];
   seedTitle?: string;
-  basis?: 'feedback' | 'history' | 'requests' | 'library';
+  basis?:
+    | 'feedback'
+    | 'history'
+    | 'requests'
+    | 'watchlist'
+    | 'library'
+    | 'catalog';
   sharedGenreIds?: number[];
   topics?: string[];
 }

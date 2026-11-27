@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import {
+  catalogRelevance,
   createRecommendationRanker,
   rankRecommendationPools,
   selectRecommendationSeeds,
@@ -165,7 +166,11 @@ it('recovers a related but midrange plot and prefers evidence from compatible ge
   );
   assert.equal(ranked[0].document.sourceId, 'investigators');
   assert.equal(ranked[0].seedBasis, 'feedback');
-  assert.deepEqual(ranked[0].methods, ['lexical', 'tmdb-recommendation']);
+  assert.deepEqual(ranked[0].methods, [
+    'semantic',
+    'lexical',
+    'tmdb-recommendation',
+  ]);
 });
 
 it('negative feedback demotes near duplicates without penalizing other strong plots', () => {
@@ -393,4 +398,127 @@ it('prefers a distinct established story ahead of a derivative title in More Lik
     'similar'
   );
   assert.equal(ranked[0].document.sourceId, '3');
+});
+
+it('keeps agreement from both provider lists when synopsis evidence is missing', () => {
+  const remote = [
+    {
+      ...document('from-similar', { overview: '' }),
+      providerRanks: { similar: 0 },
+    },
+    {
+      ...document('from-recommended', { overview: '' }),
+      providerRanks: { recommendation: 0 },
+    },
+    {
+      ...document('consensus', { overview: '' }),
+      providerRanks: { recommendation: 1, similar: 1 },
+    },
+  ];
+  const [first, second] = rankRecommendationPools(
+    [{ recency: 0, local: [], remote }],
+    new Map(),
+    3,
+    [],
+    'related'
+  );
+  assert.equal(first.document.sourceId, 'consensus');
+  assert.deepEqual(first.methods, ['tmdb-recommendation', 'tmdb-similar']);
+  assert.equal(second.document.sourceId, 'from-recommended');
+});
+
+it('deduplicates translated title families and preserves a relevance gap', () => {
+  const local = [
+    {
+      document: document('original', {
+        title: 'Spirited Away',
+        card: { originalTitle: '千と千尋の神隠し' },
+      }),
+      score: 0.9,
+    },
+    {
+      document: document('duplicate', {
+        title: '千と千尋の神隠し: Anniversary Cut',
+      }),
+      score: 0.86,
+    },
+    {
+      document: document('alternative', { title: 'Princess Mononoke' }),
+      score: 0.82,
+    },
+    {
+      document: document('long-shot', {
+        title: 'A documentary',
+        originalLanguage: 'en',
+        genreIds: [99],
+      }),
+      score: 0.3,
+    },
+  ];
+  const [first, second, third, fourth] = rankRecommendationPools(
+    [{ recency: 1, local, remote: [] }],
+    new Map(),
+    4,
+    [],
+    'similar'
+  );
+  assert.deepEqual(
+    [first, second, third, fourth].map(({ document }) => document.sourceId),
+    ['original', 'alternative', 'duplicate', 'long-shot']
+  );
+  assert.ok(third.relevanceScore! > second.relevanceScore!);
+});
+
+it('shrinks sparse ratings and gives the cold catalog a soft locale preference', () => {
+  const noisy = document('noisy', { voteAverage: 10, voteCount: 1 });
+  const english = document('english', {
+    originalLanguage: 'en',
+    voteCount: 500,
+  });
+  const korean = document('korean', { voteCount: 480 });
+  const local = [noisy, english, korean].map((document) => ({
+    document,
+    score: catalogRelevance(document, 'ko'),
+  }));
+  const matches = rankRecommendationPools(
+    [{ recency: 0, local, remote: [], basis: 'catalog' }],
+    new Map(),
+    3,
+    [],
+    'catalog'
+  );
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['korean', 'english', 'noisy']
+  );
+  assert.ok(
+    matches.every(
+      ({ methods, seedBasis }) => !methods?.length && seedBasis === 'catalog'
+    )
+  );
+});
+
+it('boosts a close match to a second independent taste without counting copies of a seed', () => {
+  const make = (title: string, vector: Buffer, score: number) => ({
+    basis: 'history' as const,
+    recency: 1,
+    seed: { document: document(title), vector },
+    remote: [],
+    local: [
+      { document: document('one-interest'), score },
+      { document: document('both-interests'), score: score - 0.03 },
+    ],
+  });
+  const first = make('first', quantize([1, 0]), 0.8);
+  const copy = make('copy', quantize([1, 0]), 0.8);
+  const second = make('second', quantize([0, 1]), 0.79);
+  second.local.shift();
+  assert.equal(
+    rankRecommendationPools([first, copy], new Map(), 1)[0].document.sourceId,
+    'one-interest'
+  );
+  assert.equal(
+    rankRecommendationPools([first, second], new Map(), 1)[0].document.sourceId,
+    'both-interests'
+  );
 });

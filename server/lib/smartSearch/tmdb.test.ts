@@ -279,3 +279,43 @@ it('propagates cancellation from an outstanding keyword-based discover request',
   controller.abort(reason);
   await assert.rejects(lookup, (error) => error === reason);
 });
+
+it('preserves the original provider ranks and titles without localized synopses', async (t) => {
+  const tmdb = new TheMovieDb();
+  const movie = {
+    id: 12,
+    title: 'Example',
+    original_title: 'Example',
+    original_language: 'ja',
+    overview: '',
+    genre_ids: [18],
+    adult: false,
+    video: false,
+    release_date: '2020-01-01',
+    popularity: 3,
+    vote_average: 7,
+    vote_count: 20,
+  };
+  const response = { page: 1, total_pages: 1, total_results: 2 };
+  t.mock.method(tmdb, 'getMovieSimilar', async () => ({
+    ...response,
+    results: [{ ...movie, id: 13, adult: true }, movie],
+  }));
+  t.mock.method(tmdb, 'getMovieRecommendations', async () => ({
+    ...response,
+    results: [movie, { ...movie, id: 14 }],
+  }));
+  const source = new TmdbMetadataSource(tmdb);
+  const matches = await source.fetchRelated('movie', '99', 'ja');
+  assert.deepEqual(
+    matches.map(({ sourceId, overview, providerRanks }) => [
+      sourceId,
+      overview,
+      providerRanks,
+    ]),
+    [
+      ['12', '', { similar: 1, recommendation: 0 }],
+      ['14', '', { recommendation: 1 }],
+    ]
+  );
+});

@@ -1,3 +1,4 @@
+import type { MatchExplanation } from '@server/models/Search';
 import { createHash, randomUUID } from 'crypto';
 import { LRUCache } from 'lru-cache';
 import { endianness } from 'node:os';
@@ -16,7 +17,7 @@ export interface SmartMatch {
   reranked?: boolean;
   relevanceScore?: number;
   seedTitle?: string;
-  seedBasis?: 'feedback' | 'history' | 'requests';
+  seedBasis?: MatchExplanation['basis'];
   sharedGenreIds?: number[];
   topics?: string[];
   methods?: (
@@ -700,7 +701,6 @@ export class SmartStore {
     const terms = frequencies.map(({ term }) => term);
     const { clauses, values } = metadataConditions({
       ...filters,
-      mediaType: filters.mediaType ?? seed.mediaType,
       minVotes: Math.max(10, filters.minVotes ?? 0),
     });
     const rows = await this.readSearchRows<{ document: string }>(
@@ -709,8 +709,8 @@ export class SmartStore {
          FROM smart_fts WHERE smart_fts MATCH ? ORDER BY rank, id LIMIT 320
        )
        SELECT d.document FROM ranked r JOIN smart_documents d ON d.id = r.id
-       WHERE ${clauses.join(' AND ')} ORDER BY r.rank, r.id LIMIT 72`,
-      [`overview : (${ftsTerms(terms)})`, ...values],
+       WHERE d.source = ? AND ${clauses.join(' AND ')} ORDER BY r.rank, r.id LIMIT 72`,
+      [`overview : (${ftsTerms(terms)})`, seed.source, ...values],
       signal
     );
     return rows
@@ -974,6 +974,28 @@ export class SmartStore {
       WHERE smart_state.value != excluded.value`,
       entries.flat()
     );
+  }
+
+  async catalogDiscoveryCandidates(source: string, filters: SmartFilters) {
+    const { clauses, values } = metadataConditions(filters);
+    // Bound the audience-ranked pool before applying the cold-start score in
+    // the ranker. Sampling each format and locale prevents a global vote
+    // cutoff from excluding smaller markets before ranking begins.
+    return this.read(async (connection) => {
+      const limit = 120;
+      const candidates = (minimumVotes: number) =>
+        this.all<{ document: string }>(
+          `SELECT d.document FROM smart_documents d
+         WHERE d.source = ? AND d.voteCount >= ${minimumVotes}
+           ${clauses.map((clause) => `AND ${clause}`).join(' ')}
+         ORDER BY d.voteCount DESC, d.id LIMIT ?`,
+          [source, ...values, limit],
+          connection
+        );
+      const established = await candidates(minKeywordEnrichmentVotes);
+      const rows = established.length >= 20 ? established : await candidates(0);
+      return rows.map(({ document }) => JSON.parse(document) as SmartDocument);
+    });
   }
 
   async catalogRecommendationLists(prefix: string, refreshedAfter: number) {
