@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import { IssueType } from '@server/constants/issue';
+import {
+  MediaRequestStatus,
+  MediaStatus,
+  MediaType,
+} from '@server/constants/media';
+import { getRepository } from '@server/datasource';
+import Issue from '@server/entity/Issue';
+import IssueComment from '@server/entity/IssueComment';
+import Media from '@server/entity/Media';
+import { MediaRequest } from '@server/entity/MediaRequest';
+import Season from '@server/entity/Season';
+import SeasonRequest from '@server/entity/SeasonRequest';
+import { User } from '@server/entity/User';
+import { setupTestDb } from '@server/test/db';
+
+setupTestDb();
+
+describe('Media.getMedia', () => {
+  it('loads title seasons, requests and issues without loading issue comments', async () => {
+    const user = await getRepository(User).findOneByOrFail({ id: 1 });
+    const media = await getRepository(Media).save(
+      new Media({
+        mediaType: MediaType.TV,
+        tmdbId: 345678,
+        status: MediaStatus.AVAILABLE,
+      }),
+      { listeners: false }
+    );
+    for (const seasonNumber of [1, 2]) {
+      await getRepository(Season).save(
+        new Season({ media: Promise.resolve(media), seasonNumber }),
+        { listeners: false }
+      );
+      const request = await getRepository(MediaRequest).save(
+        new MediaRequest({
+          type: MediaType.TV,
+          media,
+          requestedBy: user,
+          modifiedBy: user,
+          status: MediaRequestStatus.APPROVED,
+        }),
+        { listeners: false }
+      );
+      await getRepository(SeasonRequest).save(
+        new SeasonRequest({ request, seasonNumber }),
+        { listeners: false }
+      );
+      const issue = await getRepository(Issue).save(
+        new Issue({ media, createdBy: user, issueType: IssueType.VIDEO }),
+        { listeners: false }
+      );
+      await getRepository(IssueComment).save(
+        new IssueComment({ issue, user, message: 'Private issue comment' }),
+        { listeners: false }
+      );
+    }
+
+    const result = await Media.getMedia(media.tmdbId, MediaType.TV);
+    assert.ok(result);
+    assert.deepStrictEqual(
+      result.seasons.map((season) => season.seasonNumber).sort(),
+      [1, 2]
+    );
+    assert.deepStrictEqual(
+      result.requests.map((request) => request.seasons[0].seasonNumber).sort(),
+      [1, 2]
+    );
+    for (const request of result.requests) {
+      assert.strictEqual(request.requestedBy.id, user.id);
+      assert.strictEqual(request.modifiedBy?.id, user.id);
+      assert.strictEqual(request.media.id, media.id);
+      assert.strictEqual(request.seasonCount, 1);
+    }
+    assert.strictEqual(result.issues.length, 2);
+    for (const issue of result.issues) {
+      assert.strictEqual(issue.createdBy.id, user.id);
+      assert.strictEqual(issue.media.id, media.id);
+      assert.strictEqual(issue.comments, undefined);
+    }
+    assert.ok(
+      !JSON.stringify(result.filter(user)).includes('Private issue comment')
+    );
+  });
+
+  it('returns undefined for an unknown title', async () => {
+    assert.strictEqual(await Media.getMedia(123, MediaType.MOVIE), undefined);
+  });
+});
