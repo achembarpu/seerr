@@ -213,15 +213,33 @@ function interestGroups(pools: RecommendationPool[]): number[] {
   });
 }
 
-function titleFamilies(doc: SmartDocument): string[] {
+function titleAliases(doc: SmartDocument): string[] {
   return [
     ...new Set(
       [doc.title, doc.card.originalTitle, doc.card.originalName]
         .filter((title): title is string => typeof title === 'string')
-        .map((title) => titleFamily(normalizeTitle(title)))
-        .filter((title) => title.length >= 4)
+        .map(normalizeTitle)
+        .filter(Boolean)
     ),
   ];
+}
+
+const companionTitle =
+  /\b(?:reunion|anniversary special|making of|behind the scenes|stage show|featurette)\b|\bspecial$/u;
+
+function isCompanionTitle(aliases: string[], seedTitles: string[]): boolean {
+  // Look outside the seed title so that an ordinary name such as "Special
+  // Ops" cannot make its sequels look like bonus features.
+  return aliases.some((title) => {
+    const words = titleWords(title);
+    return seedTitles.some((seedTitle) => {
+      const start = words.indexOf(seedTitle);
+      if (start < 0) return false;
+      const outside =
+        words.slice(0, start) + ' ' + words.slice(start + seedTitle.length);
+      return companionTitle.test(outside.trim());
+    });
+  });
 }
 
 /** Weighted reciprocal ranks preserve agreement between the two provider lists. */
@@ -265,6 +283,16 @@ function plotSupport(
   return termEvidence >= 0.85 && source.some((id) => genres.includes(id))
     ? 0.9
     : 0.4;
+}
+
+const adaptationTopic = (topic: string) => /^based on /iu.test(topic);
+
+function topicFrequency(matches: SmartMatch[]): Map<string, number> {
+  const frequency = new Map<string, number>();
+  for (const { topics } of matches)
+    for (const topic of new Set(topics))
+      frequency.set(topic, (frequency.get(topic) ?? 0) + 1);
+  return frequency;
 }
 
 type Evidence = {
@@ -340,11 +368,31 @@ function scoreRecommendationPools(
       const extended = new Map(
         wider.map((match) => [documentKey(match.document), match])
       );
+      const topicCounts = topicFrequency(keywords);
+      const topicSpecificity = (label: string) => {
+        const repeated = Math.max(0, (topicCounts.get(label) ?? 0) - 3);
+        return 1 / (1 + repeated / 6);
+      };
+      const seedTopics = (seed?.document.keywords ?? []).flatMap((label) => {
+        if (adaptationTopic(label) || label.includes(',')) return [];
+        const terms = [
+          ...new Set(titleWords(normalizeTitle(label)).trim().split(' ')),
+        ];
+        return terms.length >= 2
+          ? [{ terms, specificity: topicSpecificity(label) }]
+          : [];
+      });
       const similarity = seed && prepareCosine(seed.vector);
       const seedTitle = titleWords(normalizeTitle(seed?.document.title ?? ''));
       const seedTitleLength = seedTitle.trim().length;
       const exactSeedTitle = titleKey(seedTitle);
-      const seedFamilies = seed ? titleFamilies(seed.document) : [];
+      const seedAliases = seed ? titleAliases(seed.document) : [];
+      const seedFamilies = seedAliases
+        .map(titleFamily)
+        .filter((title) => title.length >= 4);
+      const seedTitleWords = seedAliases
+        .map(titleWords)
+        .filter((title) => title.trim().length >= 6);
       // Cosines from different seeds have different baselines. Keep some of
       // the absolute confidence while comparing each match to its neighborhood.
       const neighborhood = local
@@ -435,25 +483,82 @@ function scoreRecommendationPools(
         const publicAffinity =
           Math.max(graphBonus, providerBonus) +
           0.25 * Math.min(graphBonus, providerBonus);
-        const plotBonus = (plot >= 0.8 ? 0.28 : 0.15) * plot;
-        const topicBonus = (tagSupport >= 0.63 ? 0.23 : 0.17) * tagSupport;
+        // Shared synopsis words supply limited evidence. Give compound tags
+        // more credit when they distinguish a candidate within this seed's
+        // neighborhood. Adaptation metadata describes provenance.
+        // A high lexical score requires at least three shared terms in the
+        // local retrieval lane. Preserve those matches when tags are sparse.
+        const strongPlot = unit((plot - 0.62) / 0.35);
+        const labels = theme?.topics ?? [];
+        // Sparse candidates can corroborate an annotated premise in their
+        // synopsis. Require a strong lexical match and multiple distinct
+        // topic terms, and give verified tags priority.
+        let synopsisSupport = 0;
+        if (
+          strongPlot &&
+          fit >= -0.045 &&
+          !labels.length &&
+          seedTopics.length
+        ) {
+          const synopsis = new Set(
+            titleWords(normalizeTitle(document.overview)).trim().split(' ')
+          );
+          for (const { terms, specificity } of seedTopics)
+            if (terms.every((term) => synopsis.has(term)))
+              synopsisSupport = Math.max(synopsisSupport, specificity);
+        }
+        const plotBonus =
+          0.105 * plot + strongPlot * (0.065 + 0.075 * synopsisSupport);
+        const specificity =
+          fit >= -0.045 && tagSupport > 0
+            ? labels.reduce((best, label) => {
+                if (adaptationTopic(label)) return best;
+                return Math.max(best, topicSpecificity(label));
+              }, 0)
+            : 0;
+        const adaptationOnly =
+          labels.length > 0 && labels.every(adaptationTopic);
+        const topicBonus = Math.min(
+          0.28,
+          (adaptationOnly ? 0.06 : 0.18) * tagSupport +
+            0.2 * Math.sqrt(tagSupport) * specificity
+        );
         const detail =
           Math.max(plotBonus, topicBonus) +
-          0.35 * Math.min(plotBonus, topicBonus);
+          0.25 * Math.min(plotBonus, topicBonus);
+        // In a story-similarity list, broad synopsis overlap and a public
+        // recommendation should not add up to a verified premise by themselves.
+        const contextualOverlap =
+          mode === 'similar'
+            ? 0.9 *
+              Math.min(plotBonus, publicAffinity) *
+              (1 - Math.max(specificity, strongPlot))
+            : 0;
         const affinity =
           (semantic === undefined ? 0.42 : semantic - offset) +
           fit +
           detail +
-          publicAffinity;
+          publicAffinity -
+          contextualOverlap;
         const titleOverlap =
           seedTitleLength >= 9 &&
           (semantic ?? 0) >= 0.6 &&
           titleWords(title).includes(seedTitle);
-        const families = titleFamilies(document);
+        const aliases = titleAliases(document);
+        const families = aliases
+          .map(titleFamily)
+          .filter((family) => family.length >= 4);
+        const companion =
+          seedTitleWords.length > 0 &&
+          isCompanionTitle(aliases, seedTitleWords);
         const derivative =
           titleOverlap ||
           (exactSeedTitle.length >= 4 && titleKey(title) === exactSeedTitle) ||
           families.some((family) => seedFamilies.includes(family));
+        const derivativePenalty = titleRelated ? 0.19 : 0.13;
+        const titlePenalty = companion
+          ? 0.29
+          : Number(derivative) * derivativePenalty;
         // A high rating is weak evidence when the story conflicts with the
         // seed. Missing vectors leave room for a strong provider consensus.
         const quality = qualityPrior(document, mode);
@@ -464,7 +569,7 @@ function scoreRecommendationPools(
               (semantic !== undefined && semantic < threshold
                 ? Math.min(0, quality)
                 : quality) -
-              (derivative ? (titleRelated ? 0.19 : 0.13) : 0) +
+              titlePenalty +
               (mode === 'discover'
                 ? 0.17 * sourceConfidence(basis) * (0.5 + 0.5 * recency)
                 : 0);
@@ -489,6 +594,7 @@ function scoreRecommendationPools(
           affinity,
           discoveryOnly:
             discoveryOnly ||
+            (mode === 'discover' && companion) ||
             (!!extra &&
               !match &&
               !trustedLink &&

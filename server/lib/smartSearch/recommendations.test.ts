@@ -522,3 +522,226 @@ it('boosts a close match to a second independent taste without counting copies o
     'both-interests'
   );
 });
+
+it('prefers an exact premise tag over a high-scoring synopsis overlap', () => {
+  const seed = {
+    document: document('detective series'),
+    vector: quantize([1, 0]),
+  };
+  const generic = document('generic procedural', {
+    genreIds: [80, 9648, 35],
+    voteCount: 16,
+  });
+  const related = document('unconventional consultant', { voteCount: 500 });
+  const pool = {
+    seed,
+    recency: 1,
+    remote: [],
+    local: [
+      { document: generic, score: 0.57 },
+      { document: related, score: 0.56 },
+    ],
+    lexical: [{ document: generic, score: 0.97 }],
+    keywords: [
+      { document: related, score: 0.27, topics: ['criminal consultant'] },
+    ],
+  };
+  const withoutTag = rankRecommendationPools(
+    [{ ...pool, keywords: [] }],
+    new Map(),
+    1,
+    [],
+    'similar'
+  );
+  assert.equal(withoutTag[0].document.sourceId, 'generic procedural');
+  const matches = rankRecommendationPools([pool], new Map(), 2, [], 'similar');
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['unconventional consultant', 'generic procedural']
+  );
+  assert.deepEqual(matches[0].topics, ['criminal consultant']);
+});
+
+it('limits the boost for widely shared and adaptation-only compound tags', () => {
+  const seed = {
+    document: document('superhero series'),
+    vector: quantize([1, 0]),
+  };
+  const topical = { document: document('specific match'), score: 0.6 };
+  const adaptations = Array.from({ length: 12 }, (_, index) => ({
+    document: document(`another adaptation ${index}`),
+    score: 0.54,
+  }));
+  const general = { document: document('shared generic tag'), score: 0.6 };
+  const genericTags = Array.from({ length: 14 }, (_, index) => ({
+    document: document(`other broad match ${index}`),
+    score: 0.51,
+  }));
+  const matches = rankRecommendationPools(
+    [
+      {
+        seed,
+        recency: 1,
+        remote: [],
+        local: [topical, general, ...adaptations, ...genericTags],
+        keywords: [
+          { ...topical, score: 0.3, topics: ['masked vigilante'] },
+          { ...general, score: 0.55, topics: ['dysfunctional family'] },
+          ...adaptations.map((match) => ({
+            ...match,
+            score: 0.7,
+            topics: ['based on graphic novel'],
+          })),
+          ...genericTags.map((match) => ({
+            ...match,
+            score: 0.4,
+            topics: ['dysfunctional family'],
+          })),
+        ],
+      },
+    ],
+    new Map(),
+    2,
+    [],
+    'similar'
+  );
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['specific match', 'shared generic tag']
+  );
+});
+
+it('keeps companion features below distinct Discover picks but browsable', () => {
+  const seed = {
+    document: document('workplace show', { title: 'Life in City Hall' }),
+    vector: quantize([1, 0]),
+  };
+  const extras = [
+    {
+      document: document('special', { title: 'A Life in City Hall Special' }),
+      score: 1,
+    },
+    {
+      document: document('ordinary sequel', {
+        title: 'Life in City Hall: Next Term',
+      }),
+      score: 0.93,
+    },
+  ];
+  const alternatives = Array.from({ length: 12 }, (_, index) => ({
+    document: document(`Another comedy ${index}`),
+    score: 0.62 - index * 0.002,
+  }));
+  const take = createRecommendationRanker(
+    [{ seed, recency: 1, local: [...extras, ...alternatives], remote: [] }],
+    new Map()
+  );
+  const preview = take(12);
+  assert.ok(
+    preview.some(({ document }) => document.sourceId === 'ordinary sequel')
+  );
+  assert.ok(preview.every(({ document }) => document.sourceId !== 'special'));
+  assert.ok(take(14).some(({ document }) => document.sourceId === 'special'));
+  assert.deepEqual(preview, take(14).slice(0, 12));
+});
+
+it('limits combined weak context in More Like This while retaining co-interest in Recommendations', () => {
+  const seed = {
+    document: document('sports comedy'),
+    vector: quantize([1, 0]),
+  };
+  const popular = document('another sport');
+  const closer = document('same sport', { originalLanguage: 'fr' });
+  const pool = {
+    seed,
+    recency: 1,
+    remote: [],
+    local: [
+      { document: popular, score: 0.48 },
+      { document: closer, score: 0.56 },
+    ],
+    lexical: [
+      { document: popular, score: 0.61 },
+      { document: closer, score: 0.55 },
+    ],
+    catalog: [{ document: popular, strength: 0.68, direct: true }],
+  };
+  assert.equal(
+    rankRecommendationPools([pool], new Map(), 1, [], 'similar')[0].document
+      .sourceId,
+    'same sport'
+  );
+  assert.equal(
+    rankRecommendationPools([pool], new Map(), 1, [], 'related')[0].document
+      .sourceId,
+    'another sport'
+  );
+});
+
+it('preserves highly corroborated synopsis matches when exact tags are sparse', () => {
+  const seed = {
+    document: document('fantasy adventure'),
+    vector: quantize([1, 0]),
+  };
+  const lexical = document('parallel-world quest');
+  const dense = document('general fantasy');
+  const matches = rankRecommendationPools(
+    [
+      {
+        seed,
+        recency: 1,
+        remote: [],
+        local: [
+          { document: lexical, score: 0.5 },
+          { document: dense, score: 0.64 },
+        ],
+        lexical: [{ document: lexical, score: 0.91 }],
+      },
+    ],
+    new Map(),
+    1,
+    [],
+    'similar'
+  );
+  assert.equal(matches[0].document.sourceId, 'parallel-world quest');
+});
+
+it('recovers a sparse title whose synopsis expresses the seed’s distinctive compound theme', () => {
+  const seed = {
+    document: document('dynasty', {
+      keywords: ['media empire', 'based on a comic'],
+    }),
+    vector: quantize([1, 0]),
+  };
+  const themed = document('media dynasty', {
+    overview:
+      'A family owns several media outlets. A succession dispute threatens its empire.',
+  });
+  const incidental = document('other dynasty', {
+    overview:
+      'A family nearly loses its empire and its inheritance after a succession dispute.',
+  });
+  const matches = rankRecommendationPools(
+    [
+      {
+        seed,
+        recency: 1,
+        remote: [],
+        local: [
+          { document: themed, score: 0.51 },
+          { document: incidental, score: 0.55 },
+        ],
+        lexical: [
+          { document: themed, score: 0.93 },
+          { document: incidental, score: 0.93 },
+        ],
+      },
+    ],
+    new Map(),
+    2,
+    [],
+    'similar'
+  );
+  assert.equal(matches[0].document.sourceId, 'media dynasty');
+  assert.equal(matches[0].topics, undefined);
+});
