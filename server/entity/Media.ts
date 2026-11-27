@@ -107,10 +107,38 @@ class Media {
     try {
       const media = await mediaRepository.findOne({
         where: { tmdbId: id, mediaType: mediaType },
-        relations: { requests: true, issues: true },
+        relations: { seasons: true },
+        loadEagerRelations: false,
       });
 
-      return media ?? undefined;
+      if (!media) {
+        return undefined;
+      }
+
+      // Loading all of these collections in one join multiplies their rows.
+      // Issue comments are not included in the title response, so leave them
+      // out rather than loading the Issue entity's eager relations.
+      const [requests, issues] = await Promise.all([
+        getRepository(MediaRequest)
+          .createQueryBuilder('request')
+          .leftJoinAndSelect('request.media', 'requestMedia')
+          .leftJoinAndSelect('request.requestedBy', 'requestedBy')
+          .leftJoinAndSelect('request.modifiedBy', 'requestModifiedBy')
+          .leftJoinAndSelect('request.seasons', 'requestSeasons')
+          .where('request.media = :mediaId', { mediaId: media.id })
+          .getMany(),
+        getRepository(Issue)
+          .createQueryBuilder('issue')
+          .leftJoinAndSelect('issue.media', 'issueMedia')
+          .leftJoinAndSelect('issue.createdBy', 'createdBy')
+          .leftJoinAndSelect('issue.modifiedBy', 'issueModifiedBy')
+          .where('issue.media = :mediaId', { mediaId: media.id })
+          .getMany(),
+      ]);
+
+      media.requests = requests;
+      media.issues = issues;
+      return media;
     } catch (e) {
       logger.error(e.message);
       return undefined;
