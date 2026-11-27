@@ -330,11 +330,11 @@ mediaRoutes.get<{ id: string }, MediaWatchDataResponse>(
       const tautulli = new TautulliAPI(settings);
       const userRepository = getRepository(User);
 
-      const response: MediaWatchDataResponse = {};
-
-      if (media.ratingKey) {
-        const watchStats = await tautulli.getMediaWatchStats(media.ratingKey);
-        const watchUsers = await tautulli.getMediaWatchUsers(media.ratingKey);
+      const getWatchData = async (ratingKey: string) => {
+        const [watchStats, watchUsers] = await Promise.all([
+          tautulli.getMediaWatchStats(ratingKey),
+          tautulli.getMediaWatchUsers(ratingKey),
+        ]);
         const plexIds = watchUsers.map((u) => u.user_id);
         if (!plexIds.length) plexIds.push(-1);
 
@@ -343,54 +343,25 @@ mediaRoutes.get<{ id: string }, MediaWatchDataResponse>(
           .where('user.plexId IN (:...plexIds)', { plexIds })
           .getMany();
 
-        const playCount =
-          watchStats.find((i) => i.query_days == 0)?.total_plays ?? 0;
-
-        const playCount7Days =
-          watchStats.find((i) => i.query_days == 7)?.total_plays ?? 0;
-
-        const playCount30Days =
-          watchStats.find((i) => i.query_days == 30)?.total_plays ?? 0;
-
-        response.data = {
-          users: users,
-          playCount,
-          playCount7Days,
-          playCount30Days,
-        };
-      }
-
-      if (media.ratingKey4k) {
-        const watchStats4k = await tautulli.getMediaWatchStats(
-          media.ratingKey4k
-        );
-        const watchUsers4k = await tautulli.getMediaWatchUsers(
-          media.ratingKey4k
-        );
-        const plexIds4k = watchUsers4k.map((u) => u.user_id);
-        if (!plexIds4k.length) plexIds4k.push(-1);
-
-        const users = await userRepository
-          .createQueryBuilder('user')
-          .where('user.plexId IN (:...plexIds)', { plexIds: plexIds4k })
-          .getMany();
-
-        const playCount =
-          watchStats4k.find((i) => i.query_days == 0)?.total_plays ?? 0;
-
-        const playCount7Days =
-          watchStats4k.find((i) => i.query_days == 7)?.total_plays ?? 0;
-
-        const playCount30Days =
-          watchStats4k.find((i) => i.query_days == 30)?.total_plays ?? 0;
-
-        response.data4k = {
+        return {
           users,
-          playCount,
-          playCount7Days,
-          playCount30Days,
+          playCount:
+            watchStats.find((i) => i.query_days == 0)?.total_plays ?? 0,
+          playCount7Days:
+            watchStats.find((i) => i.query_days == 7)?.total_plays ?? 0,
+          playCount30Days:
+            watchStats.find((i) => i.query_days == 30)?.total_plays ?? 0,
         };
-      }
+      };
+
+      const [data, data4k] = await Promise.all([
+        media.ratingKey ? getWatchData(media.ratingKey) : undefined,
+        media.ratingKey4k ? getWatchData(media.ratingKey4k) : undefined,
+      ]);
+      const response: MediaWatchDataResponse = {
+        ...(data ? { data } : {}),
+        ...(data4k ? { data4k } : {}),
+      };
 
       return res.status(200).json(response);
     } catch (e) {
