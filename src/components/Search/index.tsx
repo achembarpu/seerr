@@ -16,7 +16,7 @@ import {
 import { MediaStatus } from '@server/constants/media';
 import axios from 'axios';
 import { useRouter } from 'next/router';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import SmartSearch, {
   emptySearchFilters,
@@ -173,18 +173,25 @@ const SearchResults = ({
     [Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST],
     { type: 'or' }
   );
-  const visible = (items: SearchItem[]) =>
-    items.filter(
-      (item) =>
-        canViewBlocklisted ||
-        item.mediaType === 'person' ||
-        item.mediaInfo?.status !== MediaStatus.BLOCKLISTED
-    );
-  const ranked = rankTitleResults(
-    query,
-    visible(titles),
-    visible(fuzzy?.results ?? []),
-    filters
+  const visible = useCallback(
+    (items: SearchItem[]) =>
+      items.filter(
+        (item) =>
+          canViewBlocklisted ||
+          item.mediaType === 'person' ||
+          item.mediaInfo?.status !== MediaStatus.BLOCKLISTED
+      ),
+    [canViewBlocklisted]
+  );
+  const ranked = useMemo(
+    () =>
+      rankTitleResults(
+        query,
+        visible(titles),
+        visible(fuzzy?.results ?? []),
+        filters
+      ),
+    [query, titles, fuzzy?.results, filters, visible]
   );
   const titlesLoading =
     (isLoadingInitialData && !firstResultData) || fuzzyLoading;
@@ -207,10 +214,17 @@ const SearchResults = ({
   const smartError = latest?.error;
   const smartLoading = smartEnabled && !latest;
 
-  const descriptions = visible(smart?.results ?? []);
-  const matches = descriptions.length
-    ? mergeSearchResults(ranked, descriptions, filters)
-    : ranked.map(({ item }) => item);
+  const descriptions = useMemo(
+    () => visible(smart?.results ?? []),
+    [smart?.results, visible]
+  );
+  const matches = useMemo(
+    () =>
+      descriptions.length
+        ? mergeSearchResults(ranked, descriptions, filters)
+        : ranked.map(({ item }) => item),
+    [ranked, descriptions, filters]
+  );
   const shownTitles = matches.slice(
     0,
     smartEnabled ? smartResultLimit : matchLimit
