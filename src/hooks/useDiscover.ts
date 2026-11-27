@@ -1,7 +1,7 @@
 import useToasts from '@app/hooks/useToasts';
 import globalMessages from '@app/i18n/globalMessages';
 import { MediaStatus } from '@server/constants/media';
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useIntl } from 'react-intl';
 import useSWRInfinite from 'swr/infinite';
 import useSettings from './useSettings';
@@ -100,7 +100,6 @@ const useDiscover = <
     }
   );
 
-  const resultIds = new Set<string>();
   const fetchingMore = useRef(false);
 
   const isLoadingFirstPage = !data && !error;
@@ -111,50 +110,41 @@ const useDiscover = <
       size > data.length &&
       (data[data.length - 1]?.totalPages ?? 0) > data.length);
 
-  let titles = (data ?? []).reduce((a, v) => {
-    const results: T[] = [];
-
-    for (const result of v.results) {
-      const key = `${result.mediaType}:${result.id}`;
-      if (!resultIds.has(key)) {
-        resultIds.add(key);
-        results.push(result);
-      }
-    }
-
-    return [...a, ...results];
-  }, [] as T[]);
-
-  if (settings.currentSettings.hideAvailable && hideAvailable) {
-    titles = titles.filter(
-      (i) =>
-        !(i.mediaType === 'movie' || i.mediaType === 'tv') ||
-        (i.mediaInfo?.status !== MediaStatus.AVAILABLE &&
-          i.mediaInfo?.status !== MediaStatus.PARTIALLY_AVAILABLE)
-    );
-  }
-
-  if (
+  const shouldHideAvailable =
+    settings.currentSettings.hideAvailable && hideAvailable;
+  const shouldHideBlocklisted =
     settings.currentSettings.hideBlocklisted &&
     hideBlocklisted &&
-    hasPermission(Permission.MANAGE_BLOCKLIST)
-  ) {
-    titles = titles.filter(
-      (i) =>
-        !(i.mediaType === 'movie' || i.mediaType === 'tv') ||
-        i.mediaInfo?.status !== MediaStatus.BLOCKLISTED
-    );
-  }
-
-  if (settings.currentSettings.hideRequested && hideRequested) {
-    titles = titles.filter((i) => {
-      if (i.mediaType !== 'movie' && i.mediaType !== 'tv') {
-        return true;
+    hasPermission(Permission.MANAGE_BLOCKLIST);
+  const shouldHideRequested =
+    settings.currentSettings.hideRequested && hideRequested;
+  const titles = useMemo(() => {
+    const resultIds = new Set<string>();
+    const results: T[] = [];
+    for (const page of data ?? []) {
+      for (const item of page.results) {
+        const key = `${item.mediaType}:${item.id}`;
+        if (resultIds.has(key)) continue;
+        resultIds.add(key);
+        if (item.mediaType === 'movie' || item.mediaType === 'tv') {
+          if (
+            shouldHideAvailable &&
+            (item.mediaInfo?.status === MediaStatus.AVAILABLE ||
+              item.mediaInfo?.status === MediaStatus.PARTIALLY_AVAILABLE)
+          )
+            continue;
+          if (
+            shouldHideBlocklisted &&
+            item.mediaInfo?.status === MediaStatus.BLOCKLISTED
+          )
+            continue;
+          if (shouldHideRequested && item.mediaInfo?.hasActiveRequest) continue;
+        }
+        results.push(item);
       }
-
-      return !i.mediaInfo?.hasActiveRequest;
-    });
-  }
+    }
+    return results;
+  }, [data, shouldHideAvailable, shouldHideBlocklisted, shouldHideRequested]);
 
   const isReachingEnd =
     (!!data && (data[data?.length - 1]?.results.length ?? 0) < 20) ||
