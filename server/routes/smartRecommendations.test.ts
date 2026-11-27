@@ -45,7 +45,14 @@ it('only uses the current user’s request history for recommendations', async (
   libraryRows = [];
   await request(app).get('/search/smart/recommendations').expect(200);
   assert.deepEqual(options, {
+    select: {
+      id: true,
+      createdAt: true,
+      media: { tmdbId: true, mediaType: true },
+    },
     where: { requestedBy: { id: 42 } },
+    relations: { media: true },
+    loadEagerRelations: false,
     order: { createdAt: 'DESC' },
     take: 10,
   });
