@@ -6,11 +6,11 @@ import UserDropdown from '@app/components/Layout/UserDropdown';
 import UserWarnings from '@app/components/Layout/UserWarnings';
 import useLocale from '@app/hooks/useLocale';
 import useSettings from '@app/hooks/useSettings';
-import { useUser } from '@app/hooks/useUser';
+import { Permission, useUser } from '@app/hooks/useUser';
 import { ArrowLeftIcon, Bars3BottomLeftIcon } from '@heroicons/react/24/solid';
 import type { AvailableLocale } from '@server/types/languages';
 import { useRouter } from 'next/router';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import useSWR from 'swr';
 
 type LayoutProps = {
@@ -20,8 +20,9 @@ type LayoutProps = {
 const Layout = ({ children }: LayoutProps) => {
   const [isSidebarOpen, setSidebarOpen] = useState(false);
   const [isScrolled, setIsScrolled] = useState(false);
-  const { user } = useUser();
+  const { user, hasPermission } = useUser();
   const router = useRouter();
+  const previousPath = useRef(router.pathname);
   const { currentSettings } = useSettings();
   const { setLocale } = useLocale();
   const { data: requestResponse, mutate: revalidateRequestsCount } = useSWR(
@@ -35,6 +36,41 @@ const Layout = ({ children }: LayoutProps) => {
     {
       revalidateOnMount: true,
     }
+  );
+
+  useEffect(() => {
+    if (previousPath.current !== router.pathname) {
+      previousPath.current = router.pathname;
+      void revalidateRequestsCount();
+      void revalidateIssueCount();
+    }
+  }, [router.pathname, revalidateRequestsCount, revalidateIssueCount]);
+
+  useEffect(() => {
+    const badgeNavigator = navigator as Navigator & {
+      setAppBadge?: (count: number) => Promise<void>;
+      clearAppBadge?: () => Promise<void>;
+    };
+    if (!badgeNavigator.setAppBadge) return;
+    if (!hasPermission(Permission.ADMIN)) {
+      void badgeNavigator.clearAppBadge?.();
+    } else if (requestResponse) {
+      if (requestResponse.pending > 0) {
+        void badgeNavigator.setAppBadge(requestResponse.pending);
+      } else {
+        void badgeNavigator.clearAppBadge?.();
+      }
+    }
+  }, [hasPermission, requestResponse]);
+
+  useEffect(
+    () => () => {
+      const badgeNavigator = navigator as Navigator & {
+        clearAppBadge?: () => Promise<void>;
+      };
+      void badgeNavigator.clearAppBadge?.();
+    },
+    []
   );
 
   useEffect(() => {
@@ -74,15 +110,11 @@ const Layout = ({ children }: LayoutProps) => {
         setClosed={() => setSidebarOpen(false)}
         pendingRequestsCount={requestResponse?.pending ?? 0}
         openIssuesCount={issueResponse?.open ?? 0}
-        revalidateIssueCount={() => revalidateIssueCount()}
-        revalidateRequestsCount={() => revalidateRequestsCount()}
       />
       <div className="sm:hidden">
         <MobileMenu
           pendingRequestsCount={requestResponse?.pending ?? 0}
           openIssuesCount={issueResponse?.open ?? 0}
-          revalidateIssueCount={() => revalidateIssueCount()}
-          revalidateRequestsCount={() => revalidateRequestsCount()}
         />
       </div>
 
