@@ -35,6 +35,17 @@ const searchPage = (page: number) => ({
 });
 
 describe('Search results', () => {
+  it('shows results for a direct TMDB ID', () => {
+    cy.loginAsAdmin();
+    cy.intercept('GET', '/api/v1/search?*').as('directSearch');
+    cy.visit('/search?query=tmdb%3A66732');
+    cy.wait('@directSearch').its('response.statusCode').should('eq', 200);
+    cy.get('[data-testid=title-card]').first().trigger('mouseover');
+    cy.contains('[data-testid=title-card-title]', 'Stranger Things').should(
+      'exist'
+    );
+  });
+
   it('updates ranked results when more pages load and filters change', () => {
     cy.loginAsAdmin();
     cy.intercept('GET', '/api/v1/search?*', (req) => {
