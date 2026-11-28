@@ -786,6 +786,60 @@ it('boosts a close match to a second independent taste without counting copies o
   );
 });
 
+it('limits a lone weakly supported theme without suppressing multiple shared themes', () => {
+  const seed = {
+    document: document('seed'),
+    vector: quantize([1, 0]),
+  };
+  const incidental = document('incidental');
+  const corroborated = document('corroborated');
+  const hiddenTheme = document('hidden theme');
+  const closer = document('closer');
+  const fillers = Array.from({ length: 19 }, (_, index) => ({
+    document: document(`filler ${index}`),
+    score: 0.65,
+  }));
+  const matches = rankRecommendationPools(
+    [
+      {
+        seed,
+        recency: 1,
+        remote: [],
+        local: [
+          ...fillers,
+          { document: closer, score: 0.67 },
+          { document: incidental, score: 0.46 },
+          { document: corroborated, score: 0.46 },
+          { document: hiddenTheme, score: 0.46 },
+        ],
+        keywords: [
+          { document: incidental, score: 0.7, topics: ['american abroad'] },
+          {
+            document: corroborated,
+            score: 0.7,
+            topics: ['family business', 'media empire'],
+          },
+          {
+            document: hiddenTheme,
+            score: 0.7,
+            topics: ['workplace comedy'],
+            sharedThemeCount: 2,
+          },
+        ],
+      },
+    ],
+    new Map(),
+    30,
+    [],
+    'similar'
+  );
+  const score = (id: string) =>
+    matches.find(({ document }) => document.sourceId === id)!.relevanceScore!;
+  assert.ok(score('corroborated') > score('closer'));
+  assert.ok(score('hidden theme') > score('closer'));
+  assert.ok(score('closer') > score('incidental'));
+});
+
 it('prefers an exact premise tag over a high-scoring synopsis overlap', () => {
   const seed = {
     document: document('detective series'),

@@ -19,6 +19,7 @@ export interface SmartMatch {
   seedTitle?: string;
   seedBasis?: MatchExplanation['basis'];
   sharedGenreIds?: number[];
+  sharedThemeCount?: number;
   topics?: string[];
   methods?: (
     | 'semantic'
@@ -776,6 +777,15 @@ export class SmartStore {
   ): Promise<SmartMatch[]> {
     const words = relatedPlotTerms(seed);
     if (words.length < 2) return [];
+    const seedWords = new Set(words);
+    const concept = (word: string) => {
+      const singular = word.slice(0, -1);
+      return /^[a-z]{4,}s$/u.test(word) &&
+        !singular.endsWith('s') &&
+        seedWords.has(singular)
+        ? singular
+        : word;
+    };
     const metadataIndex = this.relatedMetadataIndex;
     return this.readSearch(
       async (connection) => {
@@ -784,20 +794,23 @@ export class SmartStore {
           Math.max(2, Math.floor(this.lexicalCount / 20000))
         );
         const maximum = Math.max(100, Math.floor(this.lexicalCount * 0.035));
-        let terms: string[];
-        let splitTerms = false;
+        let candidates: string[];
+        let tokens:
+          | Map<string, { stems: string[]; queryTerms: string[] }>
+          | undefined;
         if (words.some((word) => /[^\p{ASCII}]/u.test(word))) {
           // unicode61 may split a single written word into multiple tokens.
           // Use the index tokenizer for frequency lookup, but keep the whole
           // original word for the phrase query and verification below.
-          const tokens = await this.tokenizeKeywordTerms(
+          const tokenized = await this.tokenizeKeywordTerms(
             words,
             connection,
             signal
           );
+          tokens = tokenized;
           const indexed = [
             ...new Set(
-              words.flatMap((word) => tokens.get(word)?.queryTerms ?? [])
+              words.flatMap((word) => tokenized.get(word)?.queryTerms ?? [])
             ),
           ].slice(0, 900);
           if (!indexed.length) return [];
@@ -808,9 +821,9 @@ export class SmartStore {
             connection
           );
           const counts = new Map(rows.map(({ term, doc }) => [term, doc]));
-          terms = words
+          candidates = words
             .flatMap((word) => {
-              const parts = tokens.get(word)?.queryTerms ?? [];
+              const parts = tokenized.get(word)?.queryTerms ?? [];
               if (!parts.length || parts.some((part) => !counts.has(part)))
                 return [];
               const count = Math.min(...parts.map((part) => counts.get(part)!));
@@ -820,23 +833,31 @@ export class SmartStore {
                 : [];
             })
             .sort((a, b) => a.count - b.count || (a.word < b.word ? -1 : 1))
-            .slice(0, 9)
             .map(({ word }) => word);
-          splitTerms = terms.some(
-            (word) => (tokens.get(word)?.queryTerms.length ?? 0) > 1
-          );
         } else {
           const frequencies = await this.all<{ term: string }>(
             `SELECT term FROM smart_plot_terms
        WHERE col = 'overview' AND term IN (${words.map(() => '?').join(',')})
          AND doc BETWEEN ? AND ?
-       ORDER BY doc, term LIMIT 9`,
+       ORDER BY doc, term`,
             [...words, minimum, maximum],
             connection
           );
-          terms = frequencies.map(({ term }) => term);
+          candidates = frequencies.map(({ term }) => term);
         }
-        if (terms.length < 2) return [];
+        // Plural variants remain searchable, but do not consume separate
+        // premise slots or count twice as independent shared concepts.
+        const concepts = new Set<string>();
+        const terms = candidates.filter((word) => {
+          const key = concept(word);
+          if (!concepts.has(key) && concepts.size >= 9) return false;
+          concepts.add(key);
+          return true;
+        });
+        if (concepts.size < 2) return [];
+        const splitTerms = terms.some(
+          (word) => (tokens?.get(word)?.queryTerms.length ?? 0) > 1
+        );
         signal?.throwIfAborted();
         const { clauses, values } = metadataConditions(filters);
         const filtered = Object.values(filters).some(
@@ -867,7 +888,19 @@ export class SmartStore {
            )
            SELECT d.document FROM ranked r CROSS JOIN smart_documents d ON d.id = r.id
            ORDER BY r.rank, r.id`
-              : `WITH ranked AS MATERIALIZED (
+              : metadataIndex
+                ? `WITH ranked AS MATERIALIZED (
+             SELECT rowid AS id, bm25(smart_fts, 0.0, 1.0) AS rank
+             FROM smart_fts WHERE smart_fts MATCH ? ORDER BY rank, id LIMIT ? OFFSET ?
+           ), shortlist AS MATERIALIZED (
+             SELECT r.id, r.rank FROM ranked r CROSS JOIN smart_documents d ${metadataIndex}
+               ON d.id = r.id
+             WHERE ${metadata} AND d.voteCount >= ${minRelatedKeywordVotes}
+             ORDER BY r.rank, r.id LIMIT ?
+           )
+           SELECT d.document FROM shortlist r CROSS JOIN smart_documents d ON d.id = r.id
+           ORDER BY r.rank, r.id`
+                : `WITH ranked AS MATERIALIZED (
              SELECT rowid AS id, bm25(smart_fts, 0.0, 1.0) AS rank
              FROM smart_fts WHERE smart_fts MATCH ? ORDER BY rank, id LIMIT ? OFFSET ?
            )
@@ -893,7 +926,9 @@ export class SmartStore {
             )
               continue;
             const synopsis = new Set(wordsIn(foldText(item.overview)));
-            const shared = terms.filter((term) => synopsis.has(term)).length;
+            const shared = new Set(
+              terms.filter((term) => synopsis.has(term)).map(concept)
+            ).size;
             if (shared >= 2)
               matches.push({
                 document: item,
@@ -1146,6 +1181,7 @@ export class SmartStore {
           voteCount: number;
           score: number;
           topics: string[];
+          sharedThemeCount: number;
         }[] = [];
         const batchSize = 1024;
         for (let offset = 0; offset < 8192; ) {
@@ -1201,6 +1237,10 @@ export class SmartStore {
                     )
                     .slice(0, 3)
                     .map(({ label }) => label),
+                  sharedThemeCount: shared.filter(
+                    ({ label }) =>
+                      !/^based on /iu.test(label) && !label.includes(',')
+                  ).length,
                 },
               ];
             })
@@ -1227,10 +1267,14 @@ export class SmartStore {
             JSON.parse(document) as SmartDocument,
           ])
         );
-        return matches.flatMap(({ id, score, topics }): SmartMatch[] => {
-          const document = documents.get(id);
-          return document ? [{ document, score, topics }] : [];
-        });
+        return matches.flatMap(
+          ({ id, score, topics, sharedThemeCount }): SmartMatch[] => {
+            const document = documents.get(id);
+            return document
+              ? [{ document, score, topics, sharedThemeCount }]
+              : [];
+          }
+        );
       },
       signal,
       true
