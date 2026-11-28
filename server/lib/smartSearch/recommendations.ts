@@ -534,12 +534,26 @@ function scoreRecommendationPools(
               Math.min(plotBonus, publicAffinity) *
               (1 - Math.max(specificity, strongPlot))
             : 0;
+        // Genre mismatch is weak evidence on its own. Apply a modest tone
+        // penalty only when the synopsis is also below this seed's usual
+        // neighborhood and no specific theme corroborates the match.
+        const comedyMismatch =
+          seed &&
+          seed.document.genreIds.includes(35) &&
+          document.genreIds.length > 0 &&
+          !document.genreIds.includes(35) &&
+          semantic !== undefined &&
+          neighborhood !== undefined &&
+          semantic < neighborhood - 0.02 &&
+          !synopsisSupport &&
+          !specificity;
         const affinity =
           (semantic === undefined ? 0.42 : semantic - offset) +
           fit +
           detail +
           publicAffinity -
-          contextualOverlap;
+          contextualOverlap -
+          (comedyMismatch ? 0.04 : 0);
         const titleOverlap =
           seedTitleLength >= 9 &&
           (semantic ?? 0) >= 0.6 &&
