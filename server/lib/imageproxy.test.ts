@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { promises as fs, type Dirent } from 'node:fs';
+import { promises as fs, type Dirent, type Stats } from 'node:fs';
 import {
   mkdir,
   mkdtemp,
@@ -272,5 +272,120 @@ describe('ImageProxy cleanup', () => {
     }
     assert.equal(maximum, 2);
     assert.equal((await readdir(root)).length, 8);
+  });
+});
+
+describe('ImageProxy statistics', () => {
+  it('counts cache entries and sums nested files without following symlinks', async () => {
+    const root = join(configDirectory, 'cache/images/statistics');
+    const outside = join(configDirectory, 'stats-outside');
+    await mkdir(join(root, 'entry', 'nested'), { recursive: true });
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(root, 'root-file'), 'abcd');
+    await writeFile(join(root, 'entry', 'image'), '123456');
+    await writeFile(join(root, 'entry', 'nested', 'image'), '123456789');
+    await writeFile(join(outside, 'ignored'), 'not counted');
+    await symlink(outside, join(root, 'link'), 'junction');
+
+    assert.deepEqual(await ImageProxy.getImageStats('statistics'), {
+      size: 19,
+      imageCount: 3,
+    });
+    assert.deepEqual(await ImageProxy.getImageStats('absent-statistics'), {
+      size: 0,
+      imageCount: 0,
+    });
+  });
+
+  it('shares simultaneous scans and bounds filesystem operations', async () => {
+    const root = join(configDirectory, 'cache/images/statistics-concurrency');
+    for (let index = 0; index < 8; index++) {
+      const directory = join(root, String(index));
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, 'image'), Buffer.alloc(index + 1));
+    }
+    const filesystem = fs as unknown as {
+      readdir: (
+        directory: string,
+        options?: { withFileTypes: boolean }
+      ) => Promise<(string | Dirent)[]>;
+      stat: (path: string) => Promise<Stats>;
+    };
+    const realReaddir = filesystem.readdir.bind(filesystem);
+    const realStat = filesystem.stat.bind(filesystem);
+    let rootReads = 0;
+    let active = 0;
+    let maximum = 0;
+    const track = async <T>(work: () => Promise<T>) => {
+      active++;
+      maximum = Math.max(maximum, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return await work();
+      } finally {
+        active--;
+      }
+    };
+    const readdirMock = mock.method(
+      filesystem,
+      'readdir',
+      async (directory: string, options?: { withFileTypes: boolean }) => {
+        if (directory === root) rootReads++;
+        return track(() => realReaddir(directory, options));
+      }
+    );
+    const statMock = mock.method(filesystem, 'stat', async (path: string) =>
+      track(() => realStat(path))
+    );
+    try {
+      const [first, second] = await Promise.all([
+        ImageProxy.getImageStats('statistics-concurrency'),
+        ImageProxy.getImageStats('statistics-concurrency'),
+      ]);
+      assert.deepEqual(first, { size: 36, imageCount: 8 });
+      assert.deepEqual(second, first);
+      assert.notStrictEqual(first, second);
+      assert.equal(rootReads, 1);
+      assert.ok(
+        maximum <= 2,
+        `expected at most two active filesystem operations, saw ${maximum}`
+      );
+    } finally {
+      readdirMock.mock.restore();
+      statMock.mock.restore();
+    }
+  });
+
+  it('continues counting other files when an entry disappears', async () => {
+    const root = join(configDirectory, 'cache/images/statistics-race');
+    await mkdir(root, { recursive: true });
+    const missing = join(root, 'missing');
+    await writeFile(missing, 'gone');
+    await writeFile(join(root, 'present'), 'present');
+    const filesystem = fs as unknown as {
+      stat: (path: string) => Promise<Stats>;
+    };
+    const realStat = filesystem.stat.bind(filesystem);
+    const statMock = mock.method(
+      filesystem,
+      'stat',
+      async (filePath: string) => {
+        if (filePath === missing) {
+          await rm(missing);
+          throw Object.assign(new Error('entry disappeared'), {
+            code: 'ENOENT',
+          });
+        }
+        return realStat(filePath);
+      }
+    );
+    try {
+      assert.deepEqual(await ImageProxy.getImageStats('statistics-race'), {
+        size: 7,
+        imageCount: 2,
+      });
+    } finally {
+      statMock.mock.restore();
+    }
   });
 });
