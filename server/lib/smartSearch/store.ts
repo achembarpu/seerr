@@ -450,6 +450,18 @@ export class SmartStore {
         () => true,
         () => false
       );
+      if (
+        this.denseCoverAvailable &&
+        process.platform === 'darwin' &&
+        !isTransientDatabase(this.filename)
+      ) {
+        // Overlap the bounded read with startup on a reader of its own. The
+        // first broad scan can share it without repeating the disk work.
+        this.denseReadAhead ??= this.read(async (reader) => {
+          if (await this.loadNativeReader(reader))
+            await this.readAheadDensePages(reader);
+        }).catch(() => undefined);
+      }
     }
     await this.run(
       'CREATE TABLE IF NOT EXISTS smart_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)'
@@ -1395,25 +1407,9 @@ export class SmartStore {
     );
     return rows.map(({ document }) => JSON.parse(document) as SmartDocument);
   }
-  private async nativeSearch(
-    snapshot: sqlite3.Database,
-    vectors: readonly Buffer[],
-    scanIndex: string,
-    conditions: string[],
-    filters: (string | number)[],
-    limit: number,
-    signal?: AbortSignal,
-    readAhead = false
-  ): Promise<DenseHit[][] | undefined> {
+  private async loadNativeReader(snapshot: sqlite3.Database): Promise<boolean> {
     const extension = this.vectorExtension;
-    if (
-      !extension ||
-      !this.canLoadVectorExtension ||
-      limit > 1024 ||
-      vectors.length > 8 ||
-      vectors.some((vector) => !vector.length || vector.length > 4096)
-    )
-      return undefined;
+    if (!extension || !this.canLoadVectorExtension) return false;
     if (!this.nativeReaders.has(snapshot)) {
       try {
         await new Promise<void>((resolve, reject) =>
@@ -1424,11 +1420,41 @@ export class SmartStore {
       } catch {
         // Keep the portable path available on builds without extension support.
         this.canLoadVectorExtension = false;
-        return undefined;
+        return false;
       }
       this.nativeReaders.add(snapshot);
     }
     this.vectorExtensionLoaded = true;
+    return true;
+  }
+
+  private async readAheadDensePages(reader: sqlite3.Database): Promise<void> {
+    // A large catalog's covering vector index can sit past the mmap window.
+    // Warm that tail sequentially before SQLite seeks through the B-tree.
+    await this.all(
+      'SELECT seerr_read_ahead(?, ?)',
+      [readMmapBytes, maxDenseReadAheadBytes],
+      reader
+    ).catch(() => undefined);
+  }
+
+  private async nativeSearch(
+    snapshot: sqlite3.Database,
+    vectors: readonly Buffer[],
+    scanIndex: string,
+    conditions: string[],
+    filters: (string | number)[],
+    limit: number,
+    signal?: AbortSignal,
+    readAhead = false
+  ): Promise<DenseHit[][] | undefined> {
+    if (
+      limit > 1024 ||
+      vectors.length > 8 ||
+      vectors.some((vector) => !vector.length || vector.length > 4096) ||
+      !(await this.loadNativeReader(snapshot))
+    )
+      return undefined;
     if (this.nativeVoteRanking === undefined) {
       const functions = await this.all<{ name: string }>(
         "SELECT name FROM pragma_function_list WHERE name IN ('seerr_top_votes','seerr_top_batch')",
@@ -1443,18 +1469,7 @@ export class SmartStore {
       );
     }
     if (readAhead && process.platform === 'darwin') {
-      // Most of a large catalog's vector index can sit beyond the mmap
-      // window. One sequential read of that tail warms the OS page cache
-      // before SQLite starts seeking through the B-tree.
-      this.denseReadAhead ??= this.all(
-        'SELECT seerr_read_ahead(?, ?)',
-        [readMmapBytes, maxDenseReadAheadBytes],
-        snapshot
-      ).then(
-        () => undefined,
-        () => undefined
-      );
-      await this.denseReadAhead;
+      await (this.denseReadAhead ??= this.readAheadDensePages(snapshot));
     }
     signal?.throwIfAborted();
     const interrupt = () => snapshot.interrupt();
