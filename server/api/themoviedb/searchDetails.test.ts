@@ -3,6 +3,63 @@ import assert from 'node:assert/strict';
 import { describe, it, mock } from 'node:test';
 
 describe('TMDB search card lookups', () => {
+  it('uses basic details and keywords for cold TV ratings and provider lookups', async (t) => {
+    const tmdb = new TheMovieDb();
+    const internal = tmdb as unknown as {
+      axios: { get: (url: string, config: unknown) => Promise<unknown> };
+    };
+    const get = t.mock.method(internal.axios, 'get', async (url: string) => ({
+      data: url.endsWith('/keywords')
+        ? { results: [{ id: 210024, name: 'anime' }] }
+        : { name: 'Test', first_air_date: '2020-01-01' },
+    }));
+    const show = await tmdb.getTvRatingsDetails({
+      tvId: 9823411,
+      language: 'en',
+    });
+    const keywords = await tmdb.getTvProviderKeywords({
+      tvId: 9823411,
+      language: 'en',
+    });
+    assert.equal(show.name, 'Test');
+    assert.equal(keywords[0].id, 210024);
+    await tmdb.getTvProviderKeywords({ tvId: 9823411, language: 'en' });
+    assert.deepEqual(
+      get.mock.calls.map(({ arguments: args }) => args),
+      [
+        ['/tv/9823411', { params: { language: 'en' } }],
+        ['/tv/9823411/keywords', {}],
+      ]
+    );
+  });
+
+  it('reuses cached full TV details for ratings and provider selection', async (t) => {
+    const tmdb = new TheMovieDb();
+    const internal = tmdb as unknown as {
+      axios: { get: (url: string, config: unknown) => Promise<unknown> };
+    };
+    const get = t.mock.method(internal.axios, 'get', async () => ({
+      data: {
+        name: 'Test',
+        first_air_date: '2020-01-01',
+        videos: { results: [] },
+        keywords: { results: [{ id: 210024, name: 'anime' }] },
+      },
+    }));
+    await tmdb.getTvShow({ tvId: 9823412, language: 'en' });
+    const show = await tmdb.getTvRatingsDetails({
+      tvId: 9823412,
+      language: 'en',
+    });
+    const keywords = await tmdb.getTvProviderKeywords({
+      tvId: 9823412,
+      language: 'en',
+    });
+    assert.equal(show.name, 'Test');
+    assert.equal(keywords[0].id, 210024);
+    assert.equal(get.mock.callCount(), 1);
+  });
+
   it('uses a basic movie response for a cold ratings lookup', async (t) => {
     const tmdb = new TheMovieDb();
     const internal = tmdb as unknown as {

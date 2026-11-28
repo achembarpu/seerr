@@ -163,6 +163,20 @@ const TV_DETAILS_APPEND_TO_RESPONSE =
 
 const TV_SCAN_APPEND_TO_RESPONSE = 'keywords,external_ids';
 
+const tvDetailsConfig = (
+  language: string | undefined,
+  appendToResponse: string,
+  includeVideoLanguage?: string
+) => ({
+  params: {
+    language,
+    append_to_response: appendToResponse,
+    ...(includeVideoLanguage
+      ? { include_video_language: includeVideoLanguage }
+      : {}),
+  },
+});
+
 type ExternalIdLookup =
   | {
       externalId: string;
@@ -391,6 +405,43 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     );
   }
 
+  /** Reuse full details when available, otherwise fetch the smaller response. */
+  public async getTvRatingsDetails({
+    tvId,
+    language = this.locale,
+  }: {
+    tvId: number;
+    language?: string;
+  }): Promise<TmdbTvSearchDetails> {
+    return (
+      this.getCached<TmdbTvDetails>(
+        `/tv/${tvId}`,
+        tvDetailsConfig(language, TV_DETAILS_APPEND_TO_RESPONSE, language)
+      ) ?? this.getTvSearchDetails({ tvId, language })
+    );
+  }
+
+  /** Keywords determine whether to use the anime or TV metadata provider. */
+  public async getTvProviderKeywords({
+    tvId,
+    language = this.locale,
+  }: {
+    tvId: number;
+    language?: string;
+  }): Promise<TmdbKeyword[]> {
+    const cached = this.getCached<TmdbTvDetails>(
+      `/tv/${tvId}`,
+      tvDetailsConfig(language, TV_DETAILS_APPEND_TO_RESPONSE, language)
+    );
+    if (cached) return cached.keywords.results;
+    const keywords = await this.get<{ results: TmdbKeyword[] }>(
+      `/tv/${tvId}/keywords`,
+      {},
+      TV_DETAILS_TTL
+    );
+    return keywords.results;
+  }
+
   public getMovie = async ({
     movieId,
     language = this.locale,
@@ -469,15 +520,7 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
   }): Promise<T> =>
     this.get<T>(
       `/tv/${tvId}`,
-      {
-        params: {
-          language,
-          append_to_response: appendToResponse,
-          ...(includeVideoLanguage
-            ? { include_video_language: includeVideoLanguage }
-            : {}),
-        },
-      },
+      tvDetailsConfig(language, appendToResponse, includeVideoLanguage),
       ttl,
       { cache, transform: stripUnreadTvCredits }
     );
