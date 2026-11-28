@@ -29,7 +29,7 @@ import type { MovieDetails } from '@server/models/Movie';
 import type { TvDetails } from '@server/models/Tv';
 import axios from 'axios';
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useInView } from 'react-intersection-observer';
 import { useIntl } from 'react-intl';
 import useSWR, { mutate } from 'swr';
@@ -218,9 +218,13 @@ interface RequestCardProps {
 }
 
 const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
-  const { ref, inView } = useInView({
-    triggerOnce: true,
-  });
+  const { ref, inView } = useInView();
+  const [hasBeenVisible, setHasBeenVisible] = useState(false);
+  const wasVisible = useRef(false);
+  const hasEntered = useRef(false);
+  useEffect(() => {
+    if (inView) setHasBeenVisible(true);
+  }, [inView]);
   const intl = useIntl();
   const { user, hasPermission } = useUser();
   const { addToast } = useToasts();
@@ -235,7 +239,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
       : `/api/v1/tv/${request.media.tmdbId}`;
 
   const { data: title, error } = useSWR<MovieDetails | TvDetails>(
-    inView ? `${url}` : null
+    inView || hasBeenVisible ? `${url}` : null
   );
   const {
     data: requestData,
@@ -249,15 +253,34 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
       revalidateOnFocus: false,
       revalidateOnReconnect: false,
       refreshInterval: (latest) =>
-        refreshIntervalHelper(
-          {
-            downloadStatus: (latest ?? request).media.downloadStatus,
-            downloadStatus4k: (latest ?? request).media.downloadStatus4k,
-          },
-          15000
-        ),
+        inView
+          ? refreshIntervalHelper(
+              {
+                downloadStatus: (latest ?? request).media.downloadStatus,
+                downloadStatus4k: (latest ?? request).media.downloadStatus4k,
+              },
+              15000
+            )
+          : 0,
     }
   );
+
+  const isDownloading = !!refreshIntervalHelper(
+    {
+      downloadStatus: (requestData ?? request).media.downloadStatus,
+      downloadStatus4k: (requestData ?? request).media.downloadStatus4k,
+    },
+    15000
+  );
+
+  useEffect(() => {
+    if (inView && !wasVisible.current) {
+      // A download may have finished while this card was offscreen.
+      if (hasEntered.current && isDownloading) void revalidate();
+      hasEntered.current = true;
+    }
+    wasVisible.current = inView;
+  }, [inView, isDownloading, revalidate]);
 
   useEffect(() => {
     revalidate(request, false);
@@ -326,11 +349,19 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
   }
 
   if (!requestData && !requestError) {
-    return <RequestCardError />;
+    return (
+      <div ref={ref}>
+        <RequestCardError />
+      </div>
+    );
   }
 
   if (!title || !requestData) {
-    return <RequestCardError requestData={requestData} />;
+    return (
+      <div ref={ref}>
+        <RequestCardError requestData={requestData} />
+      </div>
+    );
   }
 
   const requestDownloadStatus = getRequestDownloadStatus(
@@ -341,7 +372,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
   );
 
   return (
-    <>
+    <div ref={ref}>
       <RequestModal
         show={showEditModal}
         tmdbId={request.media.tmdbId}
@@ -647,7 +678,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
           />
         </Link>
       </div>
-    </>
+    </div>
   );
 };
 
