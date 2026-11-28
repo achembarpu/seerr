@@ -170,6 +170,78 @@ describe('local title suggestions', () => {
     }
   });
 
+  it('does not wait for unused TV cards when movies fill the results', async () => {
+    let releaseTv!: () => void;
+    const tvReady = new Promise<void>((resolve) => {
+      releaseTv = resolve;
+    });
+    const indexedCards = mock.method(
+      smartSearch,
+      'indexedTitleCards',
+      async (type: 'movie' | 'tv', ids: string[]) => {
+        if (type === 'tv') {
+          await tvReady;
+          return [];
+        }
+        return ids.map((sourceId) => ({
+          sourceId,
+          card: { id: Number(sourceId), mediaType: 'movie', title: sourceId },
+        }));
+      }
+    );
+    const remoteTv = mock.method(
+      TheMovieDb.prototype,
+      'getTvSearchDetails',
+      async () => {
+        throw new Error('unexpected remote lookup');
+      }
+    );
+    indexMock.mock.mockImplementationOnce(
+      async () => [
+        ...Array.from({ length: 15 }, (_, index) => ({
+          source: 'tmdb-movie' as const,
+          sourceId: String(700000 + index),
+          mediaType: 'movie' as const,
+          title: `Movie ${index}`,
+          originalTitle: `Movie ${index}`,
+          popularity: 1,
+          score: 0.9,
+        })),
+        {
+          source: 'tmdb-tv' as const,
+          sourceId: '800000',
+          mediaType: 'tv' as const,
+          title: 'Series',
+          originalTitle: 'Series',
+          popularity: 1,
+          score: 0.8,
+        },
+      ],
+      indexMock.mock.callCount()
+    );
+    const response = request(app)
+      .get('/search/suggestions')
+      .query({ query: 'independent lookup', language: 'en' })
+      .then((result) => result);
+    try {
+      const completed = await Promise.race([
+        response.then(() => true),
+        delay(1000).then(() => false),
+      ]);
+      assert.equal(completed, true, 'movie results waited for TV lookup');
+      const result = await response;
+      assert.equal(result.status, 200);
+      assert.equal(result.body.results.length, 15);
+    } finally {
+      releaseTv();
+      await response.catch(() => undefined);
+      await delay(0);
+      indexedCards.mock.restore();
+      remoteTv.mock.restore();
+    }
+    assert.equal(remoteTv.mock.callCount(), 0);
+  });
+
   it('accepts two-character titles in scripts that use short words', async () => {
     const calls = indexMock.mock.callCount();
     await request(app)
