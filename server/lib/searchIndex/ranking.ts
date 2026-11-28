@@ -93,12 +93,17 @@ export const prepareTitleSimilarity = (
           score = Math.max(score, Math.min(prefixScore, 0.99));
       }
     }
-    if (wordCount === 1) {
+    // A one-word title was already compared above; comparing it to itself
+    // again with a lower weight cannot increase the score.
+    if (wordCount === 1 && foldedTitle.includes(' ')) {
       for (const word of foldedTitle.split(' ')) {
         if (Array.from(word).length < queryLength * 0.6) continue;
+        if (word === foldedQuery) {
+          score = Math.max(score, 0.94);
+          continue;
+        }
         const wordScore = jaro(foldedQuery, word).similarity;
-        // Exact words in longer titles are stronger evidence than fuzzy words.
-        score = Math.max(score, word === foldedQuery ? 0.94 : wordScore * 0.88);
+        score = Math.max(score, wordScore * 0.88);
       }
     }
     return score;
