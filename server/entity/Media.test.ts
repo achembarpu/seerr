@@ -129,6 +129,17 @@ describe('Media.getRelatedMedia', () => {
     const settings = getSettings();
     const previous = settings.main.hideRequested;
     settings.main.hideRequested = true;
+    const runner = dataSource.createQueryRunner();
+    const originalQuery = runner.query.bind(runner);
+    const queries: string[] = [];
+    const queryMock = mock.method(
+      runner,
+      'query',
+      async (...args: Parameters<typeof runner.query>) => {
+        queries.push(args[0]);
+        return originalQuery(...args);
+      }
+    );
     try {
       const related = await Media.getRelatedMedia(
         user,
@@ -141,7 +152,33 @@ describe('Media.getRelatedMedia', () => {
           .map(({ hasActiveRequest }) => hasActiveRequest),
         [true, true, false, false]
       );
+      assert.strictEqual(queries.length, 1);
+
+      queries.length = 0;
+      const withoutRequestedCheck = await Media.getRelatedMedia(
+        user,
+        media.map(({ tmdbId, mediaType }) => ({ tmdbId, mediaType }))
+      );
+      assert.ok(
+        withoutRequestedCheck.every(
+          (item) => item.hasActiveRequest === undefined
+        )
+      );
+      assert.strictEqual(queries.length, 1);
+
+      settings.main.hideRequested = false;
+      queries.length = 0;
+      const withoutActive = await Media.getRelatedMedia(
+        user,
+        media.map(({ tmdbId, mediaType }) => ({ tmdbId, mediaType })),
+        { includeActiveRequest: true }
+      );
+      assert.ok(
+        withoutActive.every((item) => item.hasActiveRequest === undefined)
+      );
+      assert.strictEqual(queries.length, 1);
     } finally {
+      queryMock.mock.restore();
       settings.main.hideRequested = previous;
     }
   });

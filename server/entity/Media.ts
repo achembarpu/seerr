@@ -64,7 +64,9 @@ class Media {
       const mediaRepository = getRepository(Media);
       const finalIds = [...new Set(titles.map((i) => i.tmdbId))];
 
-      const media = await mediaRepository
+      const includeActive =
+        includeActiveRequest && getSettings().main.hideRequested;
+      const query = mediaRepository
         .createQueryBuilder('media')
         .leftJoinAndSelect(
           'media.watchlists',
@@ -72,8 +74,28 @@ class Media {
           'media.id= watchlist.media and watchlist.requestedBy = :userId',
           { userId: user?.id }
         )
-        .where(' media.tmdbId in (:...finalIds)', { finalIds })
-        .getMany();
+        .where(' media.tmdbId in (:...finalIds)', { finalIds });
+
+      if (includeActive) {
+        const activeRequest = query
+          .subQuery()
+          .select('1')
+          .from(MediaRequest, 'request')
+          .where('request.media = media.id')
+          .andWhere('request.status IN (:...statuses)')
+          .getQuery();
+        query
+          .addSelect(`EXISTS ${activeRequest}`, 'has_active_request')
+          .setParameter('statuses', [
+            MediaRequestStatus.PENDING,
+            MediaRequestStatus.APPROVED,
+          ]);
+      }
+
+      const { entities: media, raw } = await query.getRawAndEntities<{
+        media_id: number;
+        has_active_request?: boolean | number;
+      }>();
 
       const identities = new Set(
         titles.map(({ tmdbId, mediaType }) => `${mediaType}:${tmdbId}`)
@@ -82,36 +104,10 @@ class Media {
         identities.has(`${mediaType}:${tmdbId}`)
       );
 
-      if (
-        includeActiveRequest &&
-        getSettings().main.hideRequested &&
-        relatedMedia.length > 0
-      ) {
-        const activeRequestMediaIds = await mediaRepository
-          .createQueryBuilder('media')
-          .select('media.id', 'id')
-          .where('media.id IN (:...mediaIds)', {
-            mediaIds: relatedMedia.map((m) => m.id),
-          })
-          .andWhere(
-            (query) =>
-              `EXISTS ${query
-                .subQuery()
-                .select('1')
-                .from(MediaRequest, 'request')
-                .where('request.media = media.id')
-                .andWhere('request.status IN (:...statuses)')
-                .getQuery()}`,
-            {
-              statuses: [
-                MediaRequestStatus.PENDING,
-                MediaRequestStatus.APPROVED,
-              ],
-            }
-          )
-          .getRawMany<{ id: number }>();
-
-        const activeIds = new Set(activeRequestMediaIds.map((row) => row.id));
+      if (includeActive) {
+        const activeIds = new Set(
+          raw.filter((row) => row.has_active_request).map((row) => row.media_id)
+        );
 
         relatedMedia.forEach((m) => {
           m.hasActiveRequest = activeIds.has(m.id);
