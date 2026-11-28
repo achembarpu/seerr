@@ -250,14 +250,17 @@ CoreApp.getInitialProps = async (initialProps) => {
 
   if (ctx.res) {
     const { getHostAndPort } = await import('@app/utils/urlHelper');
+    const { loadServerBootstrap } =
+      await import('@app/utils/loadServerBootstrap');
     // Check if app is initialized and redirect if necessary
-    const response = await axios.get<PublicSettingsResponse>(
-      `http://${getHostAndPort()}/api/v1/settings/public`
+    const bootstrap = await loadServerBootstrap<User>(
+      `http://${getHostAndPort()}`,
+      ctx.req?.headers?.cookie
     );
 
-    currentSettings = response.data;
+    currentSettings = bootstrap.settings;
 
-    const initialized = response.data.initialized;
+    const initialized = bootstrap.settings.initialized;
 
     if (!initialized) {
       if (!router.pathname.match(/(setup|login\/plex)/)) {
@@ -267,26 +270,15 @@ CoreApp.getInitialProps = async (initialProps) => {
         ctx.res.end();
       }
     } else {
-      try {
-        // Attempt to get the user by running a request to the local api
-        const response = await axios.get<User>(
-          `http://${getHostAndPort()}/api/v1/auth/me`,
-          {
-            headers:
-              ctx.req && ctx.req.headers.cookie
-                ? { cookie: ctx.req.headers.cookie }
-                : undefined,
-          }
-        );
-        user = response.data;
-
+      user = bootstrap.user;
+      if (user) {
         if (router.pathname.match(/(setup|login)/)) {
           ctx.res.writeHead(307, {
             Location: '/',
           });
           ctx.res.end();
         }
-      } catch {
+      } else {
         // If there is no user, and ctx.res is set (to check if we are on the server side)
         // _AND_ we are not already on the login or setup route, redirect to /login with a 307
         // before anything actually renders
