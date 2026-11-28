@@ -4,6 +4,7 @@ import Slider from '@app/components/Slider';
 import TitleCard from '@app/components/TitleCard';
 import useSettings from '@app/hooks/useSettings';
 import { useUser } from '@app/hooks/useUser';
+import { isMediaAvailable } from '@app/utils/mediaAvailability';
 import {
   ArrowPathIcon,
   ArrowRightCircleIcon,
@@ -87,8 +88,7 @@ const MediaSlider = ({
     titles = titles.filter(
       (i) =>
         !(i.mediaType === 'movie' || i.mediaType === 'tv') ||
-        (i.mediaInfo?.status !== MediaStatus.AVAILABLE &&
-          i.mediaInfo?.status !== MediaStatus.PARTIALLY_AVAILABLE)
+        !isMediaAvailable(i.mediaInfo)
     );
   }
 

@@ -1,5 +1,6 @@
 import useToasts from '@app/hooks/useToasts';
 import globalMessages from '@app/i18n/globalMessages';
+import { isMediaAvailable } from '@app/utils/mediaAvailability';
 import { MediaStatus } from '@server/constants/media';
 import { useEffect } from 'react';
 import { useIntl } from 'react-intl';
@@ -19,6 +20,7 @@ interface BaseMedia {
   mediaType: string;
   mediaInfo?: {
     status: MediaStatus;
+    status4k?: MediaStatus;
     hasActiveRequest?: boolean;
   };
 }
@@ -133,8 +135,7 @@ const useDiscover = <
     titles = titles.filter(
       (i) =>
         !(i.mediaType === 'movie' || i.mediaType === 'tv') ||
-        (i.mediaInfo?.status !== MediaStatus.AVAILABLE &&
-          i.mediaInfo?.status !== MediaStatus.PARTIALLY_AVAILABLE)
+        !isMediaAvailable(i.mediaInfo)
     );
   }
 
