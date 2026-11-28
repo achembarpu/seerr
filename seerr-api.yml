@@ -5317,10 +5317,11 @@ paths:
             application/json:
               schema: &plexWatchHistoryStatus
                 type: object
-                required: [available, enabled, state, count]
+                required: [available, enabled, indexWithTmdb, state, count]
                 properties:
                   available: { type: boolean }
                   enabled: { type: boolean }
+                  indexWithTmdb: { type: boolean }
                   state:
                     {
                       type: string,
@@ -5353,6 +5354,35 @@ paths:
           description: This setting is private to the account owner
         '409':
           description: A Plex account must be linked to enable sync
+  /user/{userId}/settings/plex-watch-history/tmdb-indexing:
+    parameters:
+      - in: path
+        name: userId
+        required: true
+        schema: { type: integer, minimum: 1 }
+    put:
+      summary: Enable or disable TMDB lookup for missing watched titles
+      description: When enabled, missing watched-title IDs may be sent to TMDB to index their synopses.
+      tags: [users]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        '200':
+          description: Updated watch history sync status
+          content:
+            application/json:
+              schema: *plexWatchHistoryStatus
+        '403':
+          description: This setting is private to the account owner
+        '409':
+          description: Watch history must be enabled for the linked Plex account
   /user/{userId}/settings/password:
     get:
       summary: Get password page informatiom
