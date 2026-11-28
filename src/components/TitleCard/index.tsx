@@ -27,7 +27,14 @@ import type { Watchlist } from '@server/entity/Watchlist';
 import type { MatchExplanation, MediaType } from '@server/models/Search';
 import axios from 'axios';
 import Link from 'next/link';
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { useIntl } from 'react-intl';
 import { mutate } from 'swr';
 
@@ -604,4 +611,4 @@ const TitleCard = ({
   );
 };
 
-export default withProperties(TitleCard, { Placeholder, ErrorCard });
+export default withProperties(memo(TitleCard), { Placeholder, ErrorCard });
