@@ -13,7 +13,6 @@ import type {
 } from '@server/api/themoviedb/interfaces';
 import { DiscoverSliderType } from '@server/constants/discover';
 import type DiscoverSlider from '@server/entity/DiscoverSlider';
-import type { GenreSliderItem } from '@server/interfaces/api/discoverInterfaces';
 import type { Keyword, ProductionCompany } from '@server/models/common';
 import axios from 'axios';
 import { Field, Form, Formik } from 'formik';
@@ -206,26 +205,12 @@ const CreateSlider = ({ onCreate, slider }: CreateSliderProps) => {
     }));
   };
 
-  const loadMovieGenreOptions = async () => {
-    const results = await axios.get<GenreSliderItem[]>(
-      '/api/v1/discover/genreslider/movie'
-    );
+  const loadGenreOptions = async (type: 'movie' | 'tv') => {
+    const results = await axios.get<TmdbGenre[]>(`/api/v1/genres/${type}`);
 
-    return results.data.map((result) => ({
-      label: result.name,
-      value: result.id,
-    }));
-  };
-
-  const loadTvGenreOptions = async () => {
-    const results = await axios.get<GenreSliderItem[]>(
-      '/api/v1/discover/genreslider/tv'
-    );
-
-    return results.data.map((result) => ({
-      label: result.name,
-      value: result.id,
-    }));
+    return results.data
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .map((result) => ({ label: result.name, value: result.id }));
   };
 
   const options: CreateOption[] = [
@@ -394,7 +379,7 @@ const CreateSlider = ({ onCreate, slider }: CreateSliderProps) => {
                 defaultValue={defaultDataValue?.[0]}
                 defaultOptions
                 cacheOptions
-                loadOptions={loadMovieGenreOptions}
+                loadOptions={() => loadGenreOptions('movie')}
                 placeholder={intl.formatMessage(messages.searchGenres)}
                 onChange={(value) => {
                   setFieldValue('data', value?.value.toString());
@@ -411,7 +396,7 @@ const CreateSlider = ({ onCreate, slider }: CreateSliderProps) => {
                 defaultValue={defaultDataValue?.[0]}
                 defaultOptions
                 cacheOptions
-                loadOptions={loadTvGenreOptions}
+                loadOptions={() => loadGenreOptions('tv')}
                 placeholder={intl.formatMessage(messages.searchGenres)}
                 onChange={(value) => {
                   setFieldValue('data', value?.value.toString());
