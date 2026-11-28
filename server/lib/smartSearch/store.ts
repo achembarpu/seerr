@@ -101,7 +101,6 @@ type DenseHit = { id: number; score: number; document?: string };
 type NeighborPool = {
   revision: number;
   hits: DenseHit[];
-  matches?: SmartMatch[];
   exhaustive: boolean;
 };
 const neighborReserve = 24;
@@ -477,7 +476,6 @@ export class SmartStore {
     )`);
     for (const [action, row] of [
       ['INSERT', 'new'],
-      ['UPDATE', 'new'],
       ['DELETE', 'old'],
     ]) {
       // The log starts empty on an existing index. Each mutation publishes
@@ -485,13 +483,13 @@ export class SmartStore {
       await this
         .run(`CREATE TRIGGER IF NOT EXISTS smart_neighbors_${action.toLowerCase()}
         AFTER ${action} ON smart_documents BEGIN
-        ${action === 'UPDATE' ? 'INSERT INTO smart_neighbor_changes(id) SELECT old.id WHERE old.id != new.id;' : ''}
         INSERT INTO smart_neighbor_changes(id) VALUES (${row}.id);
         DELETE FROM smart_neighbor_changes
         WHERE seq <= last_insert_rowid() - ${neighborChangeRetention}
         AND last_insert_rowid() % 256 = 0;
         END`);
     }
+    await this.installNeighborUpdateTrigger();
     await this.run(
       `CREATE VIRTUAL TABLE IF NOT EXISTS smart_fts USING fts5(title, overview, columnsize=1, tokenize='unicode61 remove_diacritics 2')`
     );
@@ -574,6 +572,40 @@ export class SmartStore {
       this.relatedMetadataAvailable = true;
     } finally {
       if (separate) await this.closeConnection(writer);
+    }
+  }
+
+  private async installNeighborUpdateTrigger(): Promise<void> {
+    // A description or keyword update can change the returned document, but
+    // it cannot change the vector shortlist. Record only changes that affect
+    // the scan's score or filters; cached hits are hydrated on every read.
+    const sql = `CREATE TRIGGER smart_neighbors_update AFTER UPDATE ON smart_documents
+      WHEN old.id IS NOT new.id OR old.source IS NOT new.source
+        OR old.sourceId IS NOT new.sourceId OR old.mediaType IS NOT new.mediaType
+        OR old.language IS NOT new.language OR old.year IS NOT new.year
+        OR old.voteAverage IS NOT new.voteAverage OR old.voteCount IS NOT new.voteCount
+        OR old.genres IS NOT new.genres OR old.vector IS NOT new.vector
+      BEGIN
+        INSERT INTO smart_neighbor_changes(id) SELECT old.id WHERE old.id != new.id;
+        INSERT INTO smart_neighbor_changes(id) VALUES (new.id);
+        DELETE FROM smart_neighbor_changes
+        WHERE seq <= last_insert_rowid() - ${neighborChangeRetention}
+        AND last_insert_rowid() % 256 = 0;
+      END`;
+    const [existing] = await this.all<{ sql: string }>(
+      "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'smart_neighbors_update'"
+    );
+    if (existing?.sql === sql) return;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.db.exec(
+          `BEGIN IMMEDIATE; DROP TRIGGER IF EXISTS smart_neighbors_update; ${sql}; COMMIT;`,
+          (error) => (error ? reject(error) : resolve())
+        );
+      });
+    } catch (error) {
+      await this.run('ROLLBACK').catch(() => undefined);
+      throw error;
     }
   }
 
@@ -2252,7 +2284,6 @@ export class SmartStore {
       matches?: SmartMatch[];
       safeCount: number;
       canBeExhaustive: boolean;
-      changed?: Set<number>;
     };
     const queries: Query[] = vectors.map((vector) => {
       const key = JSON.stringify([vector.toString('base64'), retained, scope]);
@@ -2329,11 +2360,6 @@ export class SmartStore {
     for (const query of queries) {
       const previous = query.previous;
       if (previous?.revision === history.latest) {
-        if (
-          (previous.matches?.length ?? -1) >=
-          Math.min(limit, previous.hits.length)
-        )
-          query.matches = previous.matches;
         query.hits = previous.hits;
         query.canBeExhaustive = previous.exhaustive;
         continue;
@@ -2357,7 +2383,6 @@ export class SmartStore {
         if (safeCount >= retained && changed.size <= maxNeighborDelta) {
           query.safeCount = safeCount;
           query.canBeExhaustive = previous.exhaustive;
-          query.changed = changed;
           refresh.push(query);
           for (const { id } of previous.hits) refreshIds.add(id);
           for (const id of changed) refreshIds.add(id);
@@ -2389,37 +2414,22 @@ export class SmartStore {
       );
       refresh.forEach((query, index) => {
         query.hits = groups[index].slice(0, query.safeCount);
-        const previous = query.previous!;
-        if (
-          query.hits
-            .slice(0, limit)
-            .every(
-              ({ id, score }, position) =>
-                previous.hits[position]?.id === id &&
-                previous.hits[position].score === score &&
-                !query.changed!.has(id)
-            ) &&
-          query.hits.slice(0, limit).length === previous.matches?.length
-        )
-          query.matches = previous.matches;
       });
     }
-    const toLoad = queries.filter((query) => !query.matches);
     const loaded = await this.loadDenseDocuments(
-      toLoad.map(({ hits }) => hits!.slice(0, limit)),
+      queries.map(({ hits }) => hits!.slice(0, limit)),
       snapshot,
       true
     );
-    toLoad.forEach((query, i) => {
+    queries.forEach((query, i) => {
       query.matches = loaded[i];
     });
-    for (const { key, hits, matches, canBeExhaustive } of queries) {
+    for (const { key, hits, canBeExhaustive } of queries) {
       if (!hits || (this.neighbors.peek(key)?.revision ?? -1) > history.latest)
         continue;
       this.neighbors.set(key, {
         revision: history.latest,
         hits,
-        matches: matches!,
         exhaustive: canBeExhaustive && hits.length < capacity,
       });
     }

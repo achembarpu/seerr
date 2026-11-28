@@ -472,6 +472,111 @@ it('reuses saved exact neighbors after restart and reconciles newer catalog chan
   }
 });
 
+it('keeps exact neighbor scores across metadata-only updates while returning fresh documents', async () => {
+  const { directory, filename, store } = await versionTestStore();
+  const other = new SmartStore(filename);
+  const vector = quantize([1, 0]);
+  let scans = 0;
+  const options = {
+    fullScan: async (
+      scan: () => Promise<{ id: number; score: number }[][]>
+    ) => {
+      scans++;
+      return scan();
+    },
+  };
+  try {
+    const items = Array.from({ length: 60 }, (_, index) => ({
+      document: doc(String(index + 1)),
+      vector: quantize([1, index / 60]),
+    }));
+    await store.upsertBatch(items);
+    const before = await store.searchNeighbors([vector], {}, 8, options);
+    assert.equal(scans, 1);
+    await other.upsertBatch(
+      items.map(({ document, vector: embedding }) => ({
+        document: { ...document, title: `Updated ${document.sourceId}` },
+        vector: embedding,
+      }))
+    );
+    const after = await store.searchNeighbors([vector], {}, 8, options);
+    assert.equal(scans, 1);
+    assert.deepEqual(
+      after[0].map(({ document, score }) => [document.sourceId, score]),
+      before[0].map(({ document, score }) => [document.sourceId, score])
+    );
+    assert.equal(after[0][0].document.title, 'Updated 1');
+    assert.deepEqual(after, await store.searchMany([vector], {}, 8));
+
+    // A scoring or filter change still invalidates the relevant shortlist.
+    await other.upsert(doc('60', { voteCount: 1000 }), quantize([1, 0]));
+    assert.deepEqual(
+      await store.searchNeighbors([vector], {}, 8, options),
+      await store.searchMany([vector], {}, 8)
+    );
+
+    const filters = {
+      mediaType: 'movie' as const,
+      language: 'en',
+      yearFrom: 2020,
+      minRating: 7,
+      minVotes: 20,
+      genre: 12,
+    };
+    await store.searchNeighbors([vector], filters, 8, options);
+    for (const changes of [
+      { originalLanguage: 'fr' },
+      { year: 1990 },
+      { voteAverage: 2 },
+      { voteCount: 1 },
+      { genreIds: [18] },
+    ]) {
+      await other.upsert(doc('1', changes), vector);
+      assert.deepEqual(
+        await store.searchNeighbors([vector], filters, 8, options),
+        await store.searchMany([vector], filters, 8)
+      );
+    }
+  } finally {
+    await other.close();
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('upgrades an existing neighbor trigger without rebuilding the index', async () => {
+  const { directory, filename, store } = await versionTestStore();
+  const resumed = new SmartStore(filename);
+  const vector = quantize([1, 0]);
+  let closed = false;
+  try {
+    await store.upsert(doc('1'), vector);
+    await store.searchNeighbors([vector], {}, 1);
+    const internal = store as unknown as VersionTestInternals;
+    await internal.run('DROP TRIGGER smart_neighbors_update');
+    await internal.run(`CREATE TRIGGER smart_neighbors_update AFTER UPDATE ON smart_documents
+      BEGIN INSERT INTO smart_neighbor_changes(id) VALUES (new.id); END`);
+    await store.close();
+    closed = true;
+
+    await resumed.initialize();
+    await resumed.upsert(doc('1', { title: 'Fresh metadata' }), vector);
+    let scans = 0;
+    const results = await resumed.searchNeighbors([vector], {}, 1, {
+      fullScan: async (scan) => {
+        scans++;
+        return scan();
+      },
+    });
+    assert.equal(scans, 0);
+    assert.equal(results[0][0].document.title, 'Fresh metadata');
+  } finally {
+    if (!closed) await store.close();
+    await resumed.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it('shares one retained scan between a concurrent shelf and expanded browse list', async () => {
   const { directory, store } = await versionTestStore();
   let scans = 0;
