@@ -4,7 +4,7 @@ import { userAgentRequestInterceptor } from '@server/utils/userAgent';
 import axios, { type AxiosInstance } from 'axios';
 import rateLimit, { type rateLimitOptions } from 'axios-rate-limit';
 import { createHash } from 'crypto';
-import { promises } from 'fs';
+import { promises, type Dirent } from 'fs';
 import mime from 'mime';
 import path, { join } from 'path';
 
@@ -62,6 +62,10 @@ class CacheIndex {
 
 class ImageProxy {
   private static cacheIndexes = new Map<string, Promise<CacheIndex>>();
+  private static pendingStats = new Map<
+    string,
+    Promise<{ size: number; imageCount: number }>
+  >();
 
   public static async clearCache(key: string) {
     let deletedImages = 0;
@@ -121,61 +125,65 @@ class ImageProxy {
   public static async getImageStats(
     key: string
   ): Promise<{ size: number; imageCount: number }> {
-    const cacheDirectory = path.join(baseCacheDirectory, key);
-
-    const imageTotalSize = await ImageProxy.getDirectorySize(cacheDirectory);
-    const imageCount = await ImageProxy.getImageCount(cacheDirectory);
-
-    return {
-      size: imageTotalSize,
-      imageCount,
-    };
+    let pending = ImageProxy.pendingStats.get(key);
+    if (!pending) {
+      pending = ImageProxy.scanImageStats(key);
+      ImageProxy.pendingStats.set(key, pending);
+    }
+    try {
+      return { ...(await pending) };
+    } finally {
+      if (ImageProxy.pendingStats.get(key) === pending) {
+        ImageProxy.pendingStats.delete(key);
+      }
+    }
   }
 
-  private static async getDirectorySize(dir: string): Promise<number> {
+  private static async scanImageStats(
+    key: string
+  ): Promise<{ size: number; imageCount: number }> {
+    const directory = path.join(baseCacheDirectory, key);
+    let entries: Dirent[];
     try {
-      const files = await promises.readdir(dir, {
+      entries = await promises.readdir(directory, {
         withFileTypes: true,
       });
+    } catch {
+      return { size: 0, imageCount: 0 };
+    }
 
-      const paths = files.map(async (file) => {
-        const path = join(dir, file.name);
-
-        if (file.isDirectory()) return await ImageProxy.getDirectorySize(path);
-
-        if (file.isFile()) {
-          const { size } = await promises.stat(path);
-
-          return size;
+    const pending = entries.map((entry) => ({
+      entry,
+      filePath: join(directory, entry.name),
+    }));
+    let size = 0;
+    const walk = async () => {
+      let item: (typeof pending)[number] | undefined;
+      while ((item = pending.pop())) {
+        try {
+          if (item.entry.isDirectory()) {
+            const children = await promises.readdir(item.filePath, {
+              withFileTypes: true,
+            });
+            for (const entry of children) {
+              pending.push({
+                entry,
+                filePath: join(item.filePath, entry.name),
+              });
+            }
+          } else if (item.entry.isFile()) {
+            const stat = await promises.stat(item.filePath);
+            size += stat.size;
+          }
+        } catch {
+          // Ignore individual files or directories removed during the scan.
         }
-
-        return 0;
-      });
-
-      return (await Promise.all(paths))
-        .flat(Infinity)
-        .reduce((i, size) => i + size, 0);
-    } catch (e) {
-      if (e.code === 'ENOENT') {
-        return 0;
       }
-    }
-
-    return 0;
-  }
-
-  private static async getImageCount(dir: string) {
-    try {
-      const files = await promises.readdir(dir);
-
-      return files.length;
-    } catch (e) {
-      if (e.code === 'ENOENT') {
-        return 0;
-      }
-    }
-
-    return 0;
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(2, pending.length) }, walk)
+    );
+    return { size, imageCount: entries.length };
   }
 
   private axios: AxiosInstance;
