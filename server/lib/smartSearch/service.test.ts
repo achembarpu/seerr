@@ -2550,9 +2550,47 @@ it('starts the required related-title provider while indexed retrieval is pendin
   assert.equal(providerCalled, false);
   const matches = await service.similar('movie', '1', {}, undefined, {
     mode: 'related',
-    indexedOnly: true,
   });
   assert.equal(matches[0]?.document.sourceId, '2');
+});
+
+it('never fetches provider recommendations for indexed-only title lists', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const anchor = { ...document, sourceId: '1' };
+  const peer = { ...document, sourceId: '2' };
+  await store.upsertBatch([
+    { document: anchor, vector: quantize([1, 0]) },
+    { document: peer, vector: quantize([1, 0]) },
+  ]);
+  let requests = 0;
+  const source: MetadataSource = {
+    id: 'tmdb',
+    fetchOne: async () => {
+      requests++;
+      return undefined;
+    },
+    fetchPage: async () => ({ documents: [], totalPages: 0 }),
+    fetchRelated: async () => {
+      requests++;
+      return [];
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    undefined,
+    source,
+    () => store
+  );
+  t.after(() => service.close());
+  for (const mode of ['similar', 'related'] as const) {
+    const matches = await service.similar('movie', '1', {}, undefined, {
+      mode,
+      indexedOnly: true,
+    });
+    assert.equal(matches[0]?.document.sourceId, '2');
+  }
+  assert.equal(requests, 0);
 });
 
 it('recommends from local reverse links for a watched title missing from the index', async (t) => {
