@@ -340,9 +340,13 @@ class ImageProxy {
   ): Promise<ImageResponse | null> {
     try {
       const directory = join(this.getCacheDirectory(), cacheKey);
-      const response = await this.axios.get(path, {
-        responseType: 'arraybuffer',
-      });
+      // Build the existing index before writing any new entries, but overlap
+      // the scan with the upstream download. Otherwise the scan can include
+      // concurrent writes that are then counted a second time during eviction.
+      const [response] = await Promise.all([
+        this.axios.get(path, { responseType: 'arraybuffer' }),
+        this.maxCacheSize ? this.getCacheIndex() : undefined,
+      ]);
 
       const buffer = Buffer.from(response.data, 'binary');
 
@@ -451,28 +455,30 @@ class ImageProxy {
       .catch((): string[] => []);
     const entries: { cacheKey: string; size: number; writtenAt: number }[] = [];
 
-    await Promise.all(
-      cacheKeys.map(async (cacheKey) => {
+    let next = 0;
+    const scanEntries = async () => {
+      while (next < cacheKeys.length) {
+        const cacheKey = cacheKeys[next++];
         const directory = join(cacheDirectory, cacheKey);
 
         try {
           const files = await promises.readdir(directory);
-          const stats = await Promise.all(
-            files.map((file) => promises.stat(join(directory, file)))
-          );
+          let size = ENTRY_OVERHEAD;
+          let writtenAt = 0;
+          for (const file of files) {
+            const stat = await promises.stat(join(directory, file));
+            size += stat.size;
+            writtenAt = Math.max(writtenAt, stat.mtimeMs);
+          }
 
-          entries.push({
-            cacheKey,
-            size: stats.reduce(
-              (total, stat) => total + stat.size,
-              ENTRY_OVERHEAD
-            ),
-            writtenAt: Math.max(0, ...stats.map((stat) => stat.mtimeMs)),
-          });
+          entries.push({ cacheKey, size, writtenAt });
         } catch {
           // Removed mid-scan, so there is nothing to count
         }
-      })
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(4, cacheKeys.length) }, scanEntries)
     );
 
     const cacheIndex = new CacheIndex();

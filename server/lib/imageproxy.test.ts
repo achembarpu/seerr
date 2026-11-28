@@ -111,6 +111,93 @@ describe('ImageProxy cache size limit', () => {
     );
   });
 
+  it('keeps concurrent cold writes consistent while the cache index loads', async () => {
+    const proxy = new ImageProxy('cold-index-race', baseUrl, {
+      maxCacheSize: MAX_CACHE_SIZE,
+    });
+    const loadIndex = proxy['loadCacheIndex'].bind(proxy);
+    let releaseIndex!: () => void;
+    const indexReady = new Promise<void>((resolve) => {
+      releaseIndex = resolve;
+    });
+    proxy['loadCacheIndex'] = async () => {
+      await indexReady;
+      return loadIndex();
+    };
+    const paths = ['a', 'b', 'c', 'd'].map((name) => `/cold-index-${name}.jpg`);
+    const requests = Promise.all(paths.map((path) => proxy.getImage(path)));
+    try {
+      for (let attempts = 0; attempts < 100; attempts++) {
+        if (paths.every((path) => upstreamRequests.includes(path))) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.ok(paths.every((path) => upstreamRequests.includes(path)));
+      // Give concurrent writes a chance to reach the gated index on old code.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    } finally {
+      releaseIndex();
+      await requests;
+    }
+
+    const { imageCount, size } =
+      await ImageProxy.getImageStats('cold-index-race');
+    const index = await ImageProxy['cacheIndexes'].get('cold-index-race');
+    assert.equal(imageCount, 2);
+    assert.equal(size, 2 * IMAGE_SIZE);
+    assert.equal(index?.totalSize, 2 * (IMAGE_SIZE + 8192));
+  });
+
+  it('bounds filesystem operations while rebuilding an existing cache index', async () => {
+    const root = join(configDirectory, 'cache/images/cold-index-bounded');
+    for (let index = 0; index < 8; index++) {
+      const directory = join(root, String(index));
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, 'first'), 'a');
+      await writeFile(join(directory, 'second'), 'bc');
+    }
+    const filesystem = fs as unknown as {
+      readdir: (
+        directory: string,
+        options?: { withFileTypes: boolean }
+      ) => Promise<(string | Dirent)[]>;
+      stat: (path: string) => Promise<Stats>;
+    };
+    const realReaddir = filesystem.readdir.bind(filesystem);
+    const realStat = filesystem.stat.bind(filesystem);
+    let active = 0;
+    let maximum = 0;
+    const track = async <T>(work: () => Promise<T>) => {
+      active++;
+      maximum = Math.max(maximum, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return await work();
+      } finally {
+        active--;
+      }
+    };
+    const readdirMock = mock.method(
+      filesystem,
+      'readdir',
+      async (directory: string, options?: { withFileTypes: boolean }) =>
+        track(() => realReaddir(directory, options))
+    );
+    const statMock = mock.method(filesystem, 'stat', async (filePath: string) =>
+      track(() => realStat(filePath))
+    );
+    try {
+      const proxy = new ImageProxy('cold-index-bounded', baseUrl, {
+        maxCacheSize: MAX_CACHE_SIZE,
+      });
+      const index = await proxy['getCacheIndex']();
+      assert.equal(index.totalSize, 8 * (8192 + 3));
+      assert.equal(maximum, 4);
+    } finally {
+      readdirMock.mock.restore();
+      statMock.mock.restore();
+    }
+  });
+
   it('retries an image after a failed fetch', async () => {
     const proxy = new ImageProxy('retry', baseUrl, {
       maxCacheSize: MAX_CACHE_SIZE,
