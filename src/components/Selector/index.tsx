@@ -145,6 +145,8 @@ export const CompanySelector = ({
 
 type GenreSelectorProps = (BaseSelectorMultiProps | BaseSelectorSingleProps) & {
   type: 'movie' | 'tv';
+  sortByName?: boolean;
+  placeholder?: string;
 };
 
 export const GenreSelector = ({
@@ -153,14 +155,22 @@ export const GenreSelector = ({
   isDisabled,
   onChange,
   type,
+  sortByName = false,
+  placeholder,
 }: GenreSelectorProps) => {
   const intl = useIntl();
   const { data: genres, error } = useSWR<TmdbGenre[]>(`/api/v1/genres/${type}`);
-  const options = useMemo(
-    () =>
-      (genres ?? []).map((genre) => ({ label: genre.name, value: genre.id })),
-    [genres]
-  );
+  const options = useMemo(() => {
+    const items = (genres ?? []).map((genre) => ({
+      label: genre.name,
+      value: genre.id,
+    }));
+    return sortByName
+      ? items.sort((a, b) =>
+          a.label < b.label ? -1 : a.label > b.label ? 1 : 0
+        )
+      : items;
+  }, [genres, sortByName]);
   const selected = useMemo(() => {
     const byId = new Map(options.map((option) => [option.value, option]));
     return (defaultValue?.split(',') ?? [])
@@ -180,7 +190,7 @@ export const GenreSelector = ({
       }
       isMulti={isMulti}
       isDisabled={isDisabled}
-      placeholder={intl.formatMessage(messages.searchGenres)}
+      placeholder={placeholder ?? intl.formatMessage(messages.searchGenres)}
       onChange={(value) => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         onChange(value as any);
