@@ -2515,6 +2515,137 @@ it('shares one indexed plan across consecutive More Like This shelf and browse r
   assert.deepEqual(preview, browse.slice(0, 12));
 });
 
+it('retries partial personalized content after the short cache period', async (t) => {
+  let now = performance.now();
+  const clock = mock.method(performance, 'now', () => now);
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const seed = { ...document, sourceId: '1', title: 'Seed' };
+  const dense = { ...document, sourceId: '2', title: 'Dense' };
+  const recovered = { ...document, sourceId: '3', title: 'Recovered' };
+  const vector = quantize([1, 0]);
+  await store.upsertBatch(
+    [seed, dense, recovered].map((item) => ({ document: item, vector }))
+  );
+  let keywords = 0;
+  let providerCalls = 0;
+  const neighbors = t.mock.method(store, 'searchNeighbors', async () => [
+    [{ document: dense, score: 0.6 }],
+  ]);
+  t.mock.method(store, 'searchRelatedPlots', async () => []);
+  t.mock.method(store, 'searchRelatedKeywords', async () => {
+    if (++keywords === 1) throw new Error('temporary keyword timeout');
+    return [{ document: recovered, score: 0.9 }];
+  });
+  const source: MetadataSource = {
+    id: 'tmdb',
+    fetchOne: async () => undefined,
+    fetchPage: async () => ({ documents: [], totalPages: 0 }),
+    fetchRelated: async () => {
+      providerCalls++;
+      return [];
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    undefined,
+    source,
+    () => store
+  );
+  t.after(async () => {
+    clock.mock.restore();
+    await service.close();
+  });
+  const seeds = [
+    { type: 'movie' as const, id: '1', basis: 'history' as const },
+  ];
+  const preview = await service.recommendations(seeds, {}, undefined, {
+    localOnly: true,
+    limit: 1,
+  });
+  const browse = await service.recommendations(seeds, {}, undefined, {
+    localOnly: true,
+    limit: 10,
+  });
+  assert.deepEqual(preview, browse.slice(0, 1));
+  assert.equal(keywords, 1);
+  assert.equal(neighbors.mock.callCount(), 1);
+  assert.ok(browse.every(({ document }) => document.sourceId !== '3'));
+  now += 30_001;
+  await delay(5);
+  const retried = await service.recommendations(seeds, {}, undefined, {
+    localOnly: true,
+    limit: 10,
+  });
+  assert.equal(keywords, 2);
+  assert.ok(retried.some(({ document }) => document.sourceId === '3'));
+  assert.equal(providerCalls, 0);
+});
+
+it('reuses partial title pages briefly, then retries without extra early provider calls', async (t) => {
+  let now = performance.now();
+  const clock = mock.method(performance, 'now', () => now);
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const seed = { ...document, sourceId: '1', title: 'Seed' };
+  const dense = { ...document, sourceId: '2', title: 'Dense' };
+  const recovered = { ...document, sourceId: '3', title: 'Recovered' };
+  const vector = quantize([1, 0]);
+  await store.upsertBatch(
+    [seed, dense, recovered].map((item) => ({ document: item, vector }))
+  );
+  let plots = 0;
+  let providerCalls = 0;
+  const neighbors = t.mock.method(store, 'searchNeighbors', async () => [
+    [{ document: dense, score: 0.6 }],
+  ]);
+  t.mock.method(store, 'searchRelatedPlots', async () => {
+    if (++plots === 1) throw new Error('temporary plot timeout');
+    return [{ document: recovered, score: 0.9 }];
+  });
+  t.mock.method(store, 'searchRelatedKeywords', async () => []);
+  const source: MetadataSource = {
+    id: 'tmdb',
+    fetchOne: async () => undefined,
+    fetchPage: async () => ({ documents: [], totalPages: 0 }),
+    fetchRelated: async () => {
+      providerCalls++;
+      return [];
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    undefined,
+    source,
+    () => store
+  );
+  t.after(async () => {
+    clock.mock.restore();
+    await service.close();
+  });
+  const preview = await service.similar('movie', '1', {}, undefined, {
+    mode: 'related',
+    limit: 1,
+  });
+  const browse = await service.similar('movie', '1', {}, undefined, {
+    mode: 'related',
+    limit: 10,
+  });
+  assert.deepEqual(preview, browse.slice(0, 1));
+  assert.equal(plots, 1);
+  assert.equal(neighbors.mock.callCount(), 1);
+  assert.equal(providerCalls, 1);
+  now += 30_001;
+  await delay(5);
+  const retried = await service.similar('movie', '1', {}, undefined, {
+    mode: 'related',
+    limit: 10,
+  });
+  assert.equal(plots, 2);
+  assert.equal(providerCalls, 2);
+  assert.ok(retried.some(({ document }) => document.sourceId === '3'));
+});
+
 it('starts the required related-title provider while indexed retrieval is pending', async (t) => {
   const store = new SmartStore(':memory:');
   const anchor = { ...document, sourceId: '1' };
