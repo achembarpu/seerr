@@ -90,14 +90,25 @@ class Media {
         const activeRequestMediaIds = await mediaRepository
           .createQueryBuilder('media')
           .select('media.id', 'id')
-          .distinct(true)
-          .innerJoin('media.requests', 'request')
           .where('media.id IN (:...mediaIds)', {
             mediaIds: relatedMedia.map((m) => m.id),
           })
-          .andWhere('request.status IN (:...statuses)', {
-            statuses: [MediaRequestStatus.PENDING, MediaRequestStatus.APPROVED],
-          })
+          .andWhere(
+            (query) =>
+              `EXISTS ${query
+                .subQuery()
+                .select('1')
+                .from(MediaRequest, 'request')
+                .where('request.media = media.id')
+                .andWhere('request.status IN (:...statuses)')
+                .getQuery()}`,
+            {
+              statuses: [
+                MediaRequestStatus.PENDING,
+                MediaRequestStatus.APPROVED,
+              ],
+            }
+          )
           .getRawMany<{ id: number }>();
 
         const activeIds = new Set(activeRequestMediaIds.map((row) => row.id));
