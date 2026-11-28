@@ -1,3 +1,5 @@
+import ExternalAPI from '@server/api/externalapi';
+import SonarrAPI, { type SonarrSeries } from '@server/api/servarr/sonarr';
 import {
   getSettings,
   type RadarrSettings,
@@ -104,3 +106,47 @@ for (const [service, version] of [
     }
   });
 }
+
+it('uses basic English series metadata for Sonarr title lookup', async (t) => {
+  const settings = getSettings();
+  const previous = settings.sonarr;
+  settings.sonarr = [
+    {
+      id: 1,
+      hostname: '127.0.0.1',
+      port: 8989,
+      apiKey: 'test',
+    } as unknown as SonarrSettings,
+  ];
+  t.after(() => {
+    settings.sonarr = previous;
+  });
+  const lookup = t.mock.method(
+    ExternalAPI.prototype as unknown as {
+      get: (
+        url: string,
+        config: { params: Record<string, unknown> }
+      ) => Promise<unknown>;
+    },
+    'get',
+    async () => ({ name: 'English Series' })
+  );
+  const sonarr = t.mock.method(
+    SonarrAPI.prototype,
+    'getSeriesByTitle',
+    async () => [{ tvdbId: 123 }] as unknown as SonarrSeries[]
+  );
+  const app = express();
+  app.use('/service', serviceRoutes);
+  const response = await request(app)
+    .get('/service/sonarr/lookup/9823700')
+    .expect(200);
+  assert.equal(response.body[0].tvdbId, 123);
+  assert.deepEqual(sonarr.mock.calls[0].arguments, ['English Series']);
+  const [url, config] = lookup.mock.calls[0].arguments as unknown as [
+    string,
+    { params: Record<string, unknown> },
+  ];
+  assert.equal(url, '/tv/9823700');
+  assert.deepEqual(config.params, { language: 'en' });
+});

@@ -12,6 +12,8 @@ describe('TMDB search card lookups', () => {
       const get = t.mock.method(internal.axios, 'get', async () => ({
         data: {
           id: 9823421,
+          title: 'Test Movie',
+          name: 'Test Series',
           external_ids: { tvdb_id: 123 },
           genres: [{ id: 1, name: 'Drama' }],
           original_language: 'en',
@@ -37,6 +39,22 @@ describe('TMDB search card lookups', () => {
       ]);
       await loadRequest(9823421);
       assert.equal(get.mock.callCount(), 1);
+      const basic =
+        type === 'movie'
+          ? await tmdb.getMovieBasicDetails({
+              movieId: 9823421,
+              language: 'en',
+            })
+          : await tmdb.getTvBasicDetails({ tvId: 9823421, language: 'en' });
+      assert.equal(
+        type === 'movie'
+          ? 'title' in basic && basic.title
+          : 'name' in basic && basic.name,
+        type === 'movie' ? 'Test Movie' : 'Test Series'
+      );
+      if (type === 'tv')
+        await tmdb.getTvProviderKeywords({ tvId: 9823421, language: 'en' });
+      assert.equal(get.mock.callCount(), 1);
 
       if (type === 'movie')
         await tmdb.getMovie({ movieId: 9823422, language: 'en' });
@@ -56,7 +74,7 @@ describe('TMDB search card lookups', () => {
         ? { results: [{ id: 210024, name: 'anime' }] }
         : { name: 'Test', first_air_date: '2020-01-01' },
     }));
-    const show = await tmdb.getTvRatingsDetails({
+    const show = await tmdb.getTvBasicDetails({
       tvId: 9823411,
       language: 'en',
     });
@@ -90,7 +108,7 @@ describe('TMDB search card lookups', () => {
       },
     }));
     await tmdb.getTvShow({ tvId: 9823412, language: 'en' });
-    const show = await tmdb.getTvRatingsDetails({
+    const show = await tmdb.getTvBasicDetails({
       tvId: 9823412,
       language: 'en',
     });
@@ -111,7 +129,7 @@ describe('TMDB search card lookups', () => {
     const get = t.mock.method(internal.axios, 'get', async () => ({
       data: { title: 'Test', release_date: '2020-01-01', imdb_id: 'tt123' },
     }));
-    const movie = await tmdb.getMovieRatingsDetails({
+    const movie = await tmdb.getMovieBasicDetails({
       movieId: 9823401,
       language: 'en',
     });
@@ -120,7 +138,7 @@ describe('TMDB search card lookups', () => {
       '/movie/9823401',
       { params: { language: 'en' } },
     ]);
-    await tmdb.getMovieRatingsDetails({ movieId: 9823401, language: 'en' });
+    await tmdb.getMovieBasicDetails({ movieId: 9823401, language: 'en' });
     assert.equal(get.mock.callCount(), 1);
   });
 
@@ -138,14 +156,14 @@ describe('TMDB search card lookups', () => {
       },
     }));
     await tmdb.getMovie({ movieId: 9823402, language: 'en' });
-    const movie = await tmdb.getMovieRatingsDetails({
+    const movie = await tmdb.getMovieBasicDetails({
       movieId: 9823402,
       language: 'en',
     });
     assert.equal(movie.imdb_id, 'tt123');
     assert.equal(get.mock.callCount(), 1);
 
-    await tmdb.getMovieRatingsDetails({ movieId: 9823402, language: 'fr' });
+    await tmdb.getMovieBasicDetails({ movieId: 9823402, language: 'fr' });
     assert.equal(get.mock.callCount(), 2);
     assert.deepEqual(get.mock.calls[1].arguments, [
       '/movie/9823402',

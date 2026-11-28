@@ -67,6 +67,11 @@ Object.defineProperty(TheMovieDb.prototype, 'getMovieRequestDetails', {
   writable: true,
   configurable: true,
 });
+Object.defineProperty(TheMovieDb.prototype, 'getMovieBasicDetails', {
+  value: getMovieImpl,
+  writable: true,
+  configurable: true,
+});
 
 const getTvShowImpl: (args: {
   tvId: number;
@@ -82,6 +87,11 @@ Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
   configurable: true,
 });
 Object.defineProperty(TheMovieDb.prototype, 'getTvRequestDetails', {
+  value: getTvShowImpl,
+  writable: true,
+  configurable: true,
+});
+Object.defineProperty(TheMovieDb.prototype, 'getTvBasicDetails', {
   value: getTvShowImpl,
   writable: true,
   configurable: true,
