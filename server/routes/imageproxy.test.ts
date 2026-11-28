@@ -123,6 +123,7 @@ describe('GET /imageproxy/:type/*path', () => {
 
   it('serves duotone filter sizes', async () => {
     for (const path of [
+      '/imageproxy/tmdb/t/p/w500_filter(duotone,ffffff,bababa)/x.png',
       '/imageproxy/tmdb/t/p/w780_filter(duotone,ffffff,bababa)/x.png',
       '/imageproxy/tmdb/t/p/w1280_filter(duotone,991B1B,FCA5A5)/x.jpg',
     ]) {
