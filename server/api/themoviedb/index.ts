@@ -793,6 +793,23 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     signal?: AbortSignal
   ): Promise<TmdbKeyword[] | undefined> {
     const { data } = await this.axios.get<{
+  public async getSmartTranslations(
+    mediaType: 'movie' | 'tv',
+    id: number,
+    signal?: AbortSignal
+  ): Promise<
+    { iso_639_1: string; iso_3166_1: string; data: { overview?: string } }[]
+  > {
+    const { data } = await this.axios.get<{
+      translations: {
+        iso_639_1: string;
+        iso_3166_1: string;
+        data: { overview?: string };
+      }[];
+    }>(`/${mediaType}/${id}/translations`, { signal, timeout: 30000 });
+    return data.translations;
+  }
+
       keywords?: TmdbKeyword[];
       results?: TmdbKeyword[];
     }>(`/${mediaType}/${id}/keywords`, { signal, timeout: 30000 });
