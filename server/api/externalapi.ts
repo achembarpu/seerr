@@ -27,7 +27,10 @@ const rollingRefreshes = new WeakMap<CacheStore, Set<string>>();
 const canShareRequest = (config?: AxiosRequestConfig): boolean =>
   Object.entries(config ?? {}).every(
     ([key, value]) =>
-      key === 'params' || key === 'headers' || value === undefined
+      key === 'params' ||
+      key === 'headers' ||
+      (key === 'baseURL' && typeof value === 'string') ||
+      value === undefined
   );
 
 export interface ExternalAPIOptions {
@@ -82,10 +85,11 @@ class ExternalAPI {
     options?: { cache?: CacheStore; transform?: (data: T) => T }
   ): Promise<T> {
     const cache = options?.cache ?? this.cache;
-    const cacheKey = this.serializeCacheKey(endpoint, {
-      ...config?.params,
-      headers: config?.headers,
-    });
+    const cacheKey = this.serializeCacheKey(
+      endpoint,
+      { ...config?.params, headers: config?.headers },
+      config?.baseURL
+    );
     const cachedItem = cache?.get<T>(cacheKey);
     if (cachedItem !== undefined) {
       return cachedItem;
@@ -141,10 +145,11 @@ class ExternalAPI {
     config?: AxiosRequestConfig,
     ttl?: number
   ): Promise<T> {
-    const cacheKey = this.serializeCacheKey(endpoint, {
-      config: config?.params,
-      ...(data ? { data } : {}),
-    });
+    const cacheKey = this.serializeCacheKey(
+      endpoint,
+      { config: config?.params, ...(data ? { data } : {}) },
+      config?.baseURL
+    );
 
     const cachedItem = this.cache?.get<T>(cacheKey);
     if (cachedItem !== undefined) {
@@ -165,10 +170,11 @@ class ExternalAPI {
     config?: AxiosRequestConfig,
     ttl?: number
   ): Promise<T> {
-    const cacheKey = this.serializeCacheKey(endpoint, {
-      ...config?.params,
-      headers: config?.headers,
-    });
+    const cacheKey = this.serializeCacheKey(
+      endpoint,
+      { ...config?.params, headers: config?.headers },
+      config?.baseURL
+    );
     const cachedItem = this.cache?.get<T>(cacheKey);
 
     if (cachedItem !== undefined) {
@@ -226,7 +232,8 @@ class ExternalAPI {
 
   private serializeCacheKey(
     endpoint: string,
-    options?: Record<string, unknown>
+    options?: Record<string, unknown>,
+    baseUrl?: string
   ) {
     const scope = createHash('sha256')
       .update(
@@ -237,7 +244,7 @@ class ExternalAPI {
         ])
       )
       .digest('hex');
-    return `${this.baseUrl}${endpoint}:${scope}`;
+    return `${baseUrl ?? this.baseUrl}${endpoint}:${scope}`;
   }
 }
 

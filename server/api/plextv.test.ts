@@ -264,6 +264,66 @@ describe('PlexTvAPI.getWatchlist', () => {
     );
   });
 
+  it('shares cold metadata lookups across concurrent watchlist loads', async () => {
+    const metadataCalls: string[] = [];
+    const adapter: AxiosAdapter = async (config) => {
+      if (isWatchlistRequest(config.url)) {
+        return axiosResponse(config, watchlistResponse(3), {
+          etag: 'test-etag',
+        });
+      }
+      if (isMetadataRequest(config.url)) {
+        const ratingKey = config.url?.split('/library/metadata/')[1] ?? '';
+        metadataCalls.push(ratingKey);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return axiosResponse(config, metadataResponse(ratingKey));
+      }
+      throw new Error(`Unexpected request: ${config.url}`);
+    };
+    const first = new TestPlexTvAPI('shared-token');
+    const second = new TestPlexTvAPI('shared-token');
+    first.installAdapter(adapter);
+    second.installAdapter(adapter);
+
+    const [a, b] = await Promise.all([
+      first.getWatchlist(),
+      second.getWatchlist(),
+    ]);
+    assert.equal(a.items.length, 3);
+    assert.deepEqual(a.items, b.items);
+    assert.deepEqual(metadataCalls.sort(), ['rk-1', 'rk-2', 'rk-3']);
+  });
+
+  it('keeps watchlist metadata separate across Plex credentials', async () => {
+    const metadataTokens: string[] = [];
+    const adapter: AxiosAdapter = async (config) => {
+      if (isWatchlistRequest(config.url)) {
+        return axiosResponse(config, watchlistResponse(1));
+      }
+      if (isMetadataRequest(config.url)) {
+        const token = String(config.headers['X-Plex-Token']);
+        metadataTokens.push(token);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const response = metadataResponse('rk-1');
+        response.MediaContainer.Metadata[0].title = token;
+        return axiosResponse(config, response);
+      }
+      throw new Error(`Unexpected request: ${config.url}`);
+    };
+    const first = new TestPlexTvAPI('first-token');
+    const second = new TestPlexTvAPI('second-token');
+    first.installAdapter(adapter);
+    second.installAdapter(adapter);
+
+    const [a, b] = await Promise.all([
+      first.getWatchlist(),
+      second.getWatchlist(),
+    ]);
+    assert.equal(a.items[0].title, 'first-token');
+    assert.equal(b.items[0].title, 'second-token');
+    assert.deepEqual(metadataTokens.sort(), ['first-token', 'second-token']);
+  });
+
   it('returns partial results when individual metadata requests fail', async () => {
     const itemCount = 8;
 
