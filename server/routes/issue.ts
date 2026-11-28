@@ -58,7 +58,6 @@ issueRoutes.get<Record<string, string>, IssueResultsResponse>(
       .leftJoinAndSelect('issue.createdBy', 'createdBy')
       .leftJoinAndSelect('issue.media', 'media')
       .leftJoinAndSelect('issue.modifiedBy', 'modifiedBy')
-      .leftJoinAndSelect('issue.comments', 'comments')
       .where('issue.status IN (:...issueStatus)', {
         issueStatus: statusFilter,
       });
@@ -86,6 +85,26 @@ issueRoutes.get<Record<string, string>, IssueResultsResponse>(
       .take(pageSize)
       .skip(skip)
       .getManyAndCount();
+
+    if (issues.length) {
+      // Joining comments before pagination also makes the count scan every
+      // comment in the matching issue set. Fetch only this page's comments.
+      const byId = new Map(issues.map((issue) => [issue.id, issue]));
+      issues.forEach((issue) => {
+        issue.comments = [];
+      });
+      const comments = await getRepository(IssueComment)
+        .createQueryBuilder('comment')
+        .addSelect('comment.issueId', 'issueId')
+        .where('comment.issueId IN (:...issueIds)', {
+          issueIds: issues.map((issue) => issue.id),
+        })
+        .orderBy('comment.id', 'ASC')
+        .getRawAndEntities<{ issueId: number }>();
+      comments.entities.forEach((comment, index) => {
+        byId.get(Number(comments.raw[index].issueId))?.comments.push(comment);
+      });
+    }
 
     return res.status(200).json({
       pageInfo: {

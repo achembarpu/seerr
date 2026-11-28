@@ -5,6 +5,7 @@ import { IssueStatus, IssueType } from '@server/constants/issue';
 import { MediaStatus, MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Issue from '@server/entity/Issue';
+import IssueComment from '@server/entity/IssueComment';
 import Media from '@server/entity/Media';
 import { User } from '@server/entity/User';
 import { Permission } from '@server/lib/permissions';
@@ -108,6 +109,116 @@ async function seedMedia() {
     })
   );
 }
+
+describe('GET /issue', () => {
+  it('returns all comments in order for each paginated issue', async () => {
+    const media = await seedMedia();
+    const createdBy = await getRepository(User).findOneOrFail({
+      where: { email: 'demo@seerr.dev' },
+    });
+    const issueRepo = getRepository(Issue);
+    const issues = await issueRepo.save(
+      [1, 2, 3].map(
+        (number) =>
+          new Issue({
+            issueType: IssueType.VIDEO,
+            media,
+            createdBy,
+            createdAt: new Date(`2025-01-0${number}T00:00:00.000Z`),
+          })
+      ),
+      { listeners: false }
+    );
+    await getRepository(IssueComment).save(
+      [
+        new IssueComment({
+          issue: issues[0],
+          user: createdBy,
+          message: 'older',
+        }),
+        new IssueComment({
+          issue: issues[1],
+          user: createdBy,
+          message: 'first',
+        }),
+        new IssueComment({
+          issue: issues[1],
+          user: createdBy,
+          message: 'second',
+        }),
+      ],
+      { listeners: false }
+    );
+
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const firstPage = await agent.get('/issue?take=2');
+    assert.equal(firstPage.status, 200);
+    assert.equal(firstPage.body.pageInfo.results, 3);
+    assert.deepEqual(
+      firstPage.body.results.map((issue: Issue) => issue.id),
+      [issues[2].id, issues[1].id]
+    );
+    assert.deepEqual(firstPage.body.results[0].comments, []);
+    assert.deepEqual(
+      firstPage.body.results[1].comments.map(
+        (comment: IssueComment) => comment.message
+      ),
+      ['first', 'second']
+    );
+    assert.equal('issue' in firstPage.body.results[1].comments[0], false);
+    assert.equal('user' in firstPage.body.results[1].comments[0], false);
+
+    const secondPage = await agent.get('/issue?take=2&skip=2');
+    assert.equal(secondPage.status, 200);
+    assert.equal(secondPage.body.results[0].id, issues[0].id);
+    assert.deepEqual(
+      secondPage.body.results[0].comments.map(
+        (comment: IssueComment) => comment.message
+      ),
+      ['older']
+    );
+  });
+
+  it('only returns comments from issues visible to the caller', async () => {
+    const media = await seedMedia();
+    const userRepo = getRepository(User);
+    const demo = await userRepo.findOneOrFail({
+      where: { email: 'demo@seerr.dev' },
+    });
+    const admin = await userRepo.findOneOrFail({
+      where: { email: 'admin@seerr.dev' },
+    });
+    demo.permissions = Permission.CREATE_ISSUES;
+    await userRepo.save(demo);
+    const issues = await getRepository(Issue).save(
+      [demo, admin].map(
+        (createdBy) =>
+          new Issue({ issueType: IssueType.VIDEO, media, createdBy })
+      ),
+      { listeners: false }
+    );
+    await getRepository(IssueComment).save(
+      issues.map(
+        (issue, index) =>
+          new IssueComment({ issue, user: demo, message: `comment ${index}` })
+      ),
+      { listeners: false }
+    );
+
+    const agent = await loginAs('demo@seerr.dev', 'test1234');
+    const res = await agent.get('/issue');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.pageInfo.results, 1);
+    assert.equal(res.body.results[0].id, issues[0].id);
+    assert.deepEqual(
+      res.body.results[0].comments.map(
+        (comment: IssueComment) => comment.message
+      ),
+      ['comment 0']
+    );
+    assert.equal((await agent.get(`/issue?createdBy=${admin.id}`)).status, 403);
+  });
+});
 
 describe('GET /issue/count', () => {
   it('returns zeros when there are no issues', async () => {
