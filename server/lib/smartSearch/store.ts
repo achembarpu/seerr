@@ -703,13 +703,26 @@ export class SmartStore {
       ...filters,
       minVotes: Math.max(10, filters.minVotes ?? 0),
     });
+    const filtered =
+      filters.mediaType !== undefined ||
+      filters.language !== undefined ||
+      filters.yearFrom !== undefined ||
+      filters.yearTo !== undefined ||
+      filters.genre !== undefined ||
+      filters.minRating !== undefined ||
+      filters.minVotes !== undefined;
     const rows = await this.readSearchRows<{ document: string }>(
-      `WITH ranked AS MATERIALIZED (
-         SELECT rowid AS id, bm25(smart_fts, 0.0, 1.0) AS rank
-         FROM smart_fts WHERE smart_fts MATCH ? ORDER BY rank, id LIMIT 320
-       )
-       SELECT d.document FROM ranked r JOIN smart_documents d ON d.id = r.id
-       WHERE d.source = ? AND ${clauses.join(' AND ')} ORDER BY r.rank, r.id LIMIT 72`,
+      filtered
+        ? `SELECT d.document FROM smart_fts
+           CROSS JOIN smart_documents d ON d.id = smart_fts.rowid
+           WHERE smart_fts MATCH ? AND d.source = ? AND ${clauses.join(' AND ')}
+           ORDER BY bm25(smart_fts, 0.0, 1.0), smart_fts.rowid LIMIT 72`
+        : `WITH ranked AS MATERIALIZED (
+             SELECT rowid AS id, bm25(smart_fts, 0.0, 1.0) AS rank
+             FROM smart_fts WHERE smart_fts MATCH ? ORDER BY rank, id LIMIT 320
+           )
+           SELECT d.document FROM ranked r JOIN smart_documents d ON d.id = r.id
+           WHERE d.source = ? AND ${clauses.join(' AND ')} ORDER BY r.rank, r.id LIMIT 72`,
       [`overview : (${ftsTerms(terms)})`, seed.source, ...values],
       signal
     );

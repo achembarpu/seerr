@@ -1327,3 +1327,44 @@ it(
     }
   }
 );
+
+it('applies plot filters before limiting the ranked candidate pool', async () => {
+  const store = new SmartStore(':memory:');
+  try {
+    await store.initialize();
+    const seed = doc('seed', {
+      overview: 'A conglomerate wrestles with succession.',
+    });
+    const vector = quantize([1, 0]);
+    await store.upsertBatch([
+      { document: seed, vector },
+      ...Array.from({ length: 350 }, (_, index) => ({
+        document: doc(`distractor-${index}`, {
+          overview: 'A conglomerate faces a succession crisis.',
+          originalLanguage: 'en',
+        }),
+        vector,
+      })),
+      {
+        document: doc('filtered-match', {
+          overview: 'A conglomerate manages its succession.',
+          originalLanguage: 'ko',
+        }),
+        vector,
+      },
+    ]);
+    // Model the vocabulary thresholds of a populated catalog while keeping
+    // this regression fixture small enough to run quickly.
+    (store as unknown as { lexicalCount: number }).lexicalCount = 20_000;
+    const matches = await store.searchRelatedPlots(seed, {
+      mediaType: 'movie',
+      language: 'ko',
+    });
+    assert.deepEqual(
+      matches.map(({ document }) => document.sourceId),
+      ['filtered-match']
+    );
+  } finally {
+    await store.close();
+  }
+});

@@ -2029,7 +2029,11 @@ export class SmartSearchService {
     ]);
     const cached = this.relatedContent.get(key);
     if (cached) return cached;
-    const deadline = AbortSignal.timeout(1600);
+    // Filtering before the FTS shortlist can examine more rows on a large
+    // catalog. Allow enough time for selective language and genre requests.
+    const deadline = AbortSignal.timeout(
+      Object.values(filters).some((value) => value !== undefined) ? 4000 : 1600
+    );
     const work = Promise.allSettled([
       Promise.resolve().then(() =>
         store.searchRelatedPlots(doc, filters, deadline)
