@@ -27,6 +27,10 @@ function watchlistCache() {
   return cacheManager.getCache('plexwatchlist').data;
 }
 
+function watchlistCacheKey(token: string, offset = 0, size = 20) {
+  return JSON.stringify([token, offset, size]);
+}
+
 function axiosResponse<T>(
   config: InternalAxiosRequestConfig,
   data: T,
@@ -106,12 +110,15 @@ describe('PlexTvAPI.getWatchlist', () => {
       totalSize: 0,
       items: [],
     });
-    assert.equal(watchlistCache().get('token-empty'), undefined);
+    assert.equal(
+      watchlistCache().get(watchlistCacheKey('token-empty')),
+      undefined
+    );
   });
 
   it('keeps a valid cached watchlist when Discover returns a 2xx without MediaContainer', async () => {
     const api = new PlexTvAPI('token-stale');
-    watchlistCache().set<PlexWatchlistCache>('token-stale', {
+    watchlistCache().set<PlexWatchlistCache>(watchlistCacheKey('token-stale'), {
       etag: '"good"',
       response: {
         MediaContainer: { totalSize: 4, Metadata: [] },
@@ -127,14 +134,15 @@ describe('PlexTvAPI.getWatchlist', () => {
 
     assert.equal(result.totalSize, 4);
     assert.equal(
-      watchlistCache().get<PlexWatchlistCache>('token-stale')?.etag,
+      watchlistCache().get<PlexWatchlistCache>(watchlistCacheKey('token-stale'))
+        ?.etag,
       '"good"'
     );
   });
 
   it('drops a poisoned cache entry and does not send If-None-Match', async () => {
     const api = new PlexTvAPI('token-poisoned');
-    watchlistCache().set('token-poisoned', {
+    watchlistCache().set(watchlistCacheKey('token-poisoned'), {
       etag: '"bad"',
       response: { errors: ['nope'] },
     });
@@ -158,7 +166,9 @@ describe('PlexTvAPI.getWatchlist', () => {
     assert.equal(result.totalSize, 0);
     assert.equal(requestConfig?.headers?.['If-None-Match'], undefined);
     assert.equal(
-      watchlistCache().get<PlexWatchlistCache>('token-poisoned')?.etag,
+      watchlistCache().get<PlexWatchlistCache>(
+        watchlistCacheKey('token-poisoned')
+      )?.etag,
       '"fresh"'
     );
   });
@@ -179,7 +189,10 @@ describe('PlexTvAPI.getWatchlist', () => {
       totalSize: 0,
       items: [],
     });
-    assert.equal(watchlistCache().get('token-array'), undefined);
+    assert.equal(
+      watchlistCache().get(watchlistCacheKey('token-array')),
+      undefined
+    );
   });
 
   it('does not cache a 2xx body whose totalSize is not a number', async () => {
@@ -198,7 +211,10 @@ describe('PlexTvAPI.getWatchlist', () => {
       totalSize: 0,
       items: [],
     });
-    assert.equal(watchlistCache().get('token-bad-size'), undefined);
+    assert.equal(
+      watchlistCache().get(watchlistCacheKey('token-bad-size')),
+      undefined
+    );
   });
 
   it('returns an empty watchlist when the watchlist fetch fails', async () => {
@@ -225,6 +241,91 @@ describe('PlexTvAPI.getWatchlist', () => {
     });
 
     await assert.rejects(() => api.getWatchlist(), cacheError);
+  });
+
+  it('keeps watchlist pages and page sizes separate even with a shared validator', async () => {
+    const api = new TestPlexTvAPI('page-token');
+    const validators: (string | undefined)[] = [];
+    api.installAdapter(async (config) => {
+      if (isWatchlistRequest(config.url)) {
+        const validator = config.headers['If-None-Match'] as string | undefined;
+        validators.push(validator);
+        if (validator === 'shared') {
+          return { ...axiosResponse(config, undefined), status: 304 };
+        }
+        const {
+          'X-Plex-Container-Start': offset,
+          'X-Plex-Container-Size': size,
+        } = config.params;
+        const id = Number(offset) + Number(size);
+        return axiosResponse(
+          config,
+          {
+            MediaContainer: {
+              totalSize: 40,
+              Metadata: [{ ratingKey: `rk-${id}` }],
+            },
+          },
+          { etag: 'shared' }
+        );
+      }
+      const ratingKey = config.url?.split('/library/metadata/')[1] ?? '';
+      return axiosResponse(config, metadataResponse(ratingKey));
+    });
+
+    for (const [offset, size, expectedId] of [
+      [0, 20, 20],
+      [20, 20, 40],
+      [0, 10, 10],
+      [0, 20, 20],
+      [20, 20, 40],
+      [0, 10, 10],
+    ]) {
+      const result = await api.getWatchlist({ offset, size });
+      assert.equal(result.items[0].tmdbId, expectedId);
+    }
+    assert.deepEqual(validators, [
+      undefined,
+      undefined,
+      undefined,
+      'shared',
+      'shared',
+      'shared',
+    ]);
+  });
+
+  it('reuses each page validator when moving between pages', async () => {
+    const api = new TestPlexTvAPI('page-validators');
+    const statuses: number[] = [];
+    api.installAdapter(async (config) => {
+      if (isWatchlistRequest(config.url)) {
+        const offset = Number(config.params['X-Plex-Container-Start']);
+        const etag = `page-${offset}`;
+        if (config.headers['If-None-Match'] === etag) {
+          statuses.push(304);
+          return { ...axiosResponse(config, undefined), status: 304 };
+        }
+        statuses.push(200);
+        return axiosResponse(
+          config,
+          {
+            MediaContainer: {
+              totalSize: 40,
+              Metadata: [{ ratingKey: `rk-${offset + 1}` }],
+            },
+          },
+          { etag }
+        );
+      }
+      const ratingKey = config.url?.split('/library/metadata/')[1] ?? '';
+      return axiosResponse(config, metadataResponse(ratingKey));
+    });
+
+    for (const offset of [0, 20, 0, 20]) {
+      const result = await api.getWatchlist({ offset });
+      assert.equal(result.items[0].tmdbId, offset + 1);
+    }
+    assert.deepEqual(statuses, [200, 200, 304, 304]);
   });
 
   it('limits concurrent metadata requests', async () => {

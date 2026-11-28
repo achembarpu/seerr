@@ -395,15 +395,16 @@ class PlexTvAPI extends ExternalAPI {
     items: PlexWatchlistItem[];
   }> {
     const watchlistCache = cacheManager.getCache('plexwatchlist');
-    let cachedWatchlist = watchlistCache.data.get<PlexWatchlistCache>(
-      this.authToken
-    );
+    // A validator and its response body belong to a particular page, not to
+    // the account's entire watchlist.
+    const cacheKey = JSON.stringify([this.authToken, offset, size]);
+    let cachedWatchlist = watchlistCache.data.get<PlexWatchlistCache>(cacheKey);
 
     try {
       // Drop poisoned entries so we don't send If-None-Match for a body
       // without MediaContainer (which would 304 and keep failing).
       if (cachedWatchlist && !isWatchlistResponse(cachedWatchlist.response)) {
-        watchlistCache.data.del(this.authToken);
+        watchlistCache.data.del(cacheKey);
         cachedWatchlist = undefined;
       }
 
@@ -433,10 +434,7 @@ class PlexTvAPI extends ExternalAPI {
           response: response.data,
         };
 
-        watchlistCache.data.set<PlexWatchlistCache>(
-          this.authToken,
-          cachedWatchlist
-        );
+        watchlistCache.data.set<PlexWatchlistCache>(cacheKey, cachedWatchlist);
       }
 
       const metadata = cachedWatchlist?.response.MediaContainer.Metadata;
