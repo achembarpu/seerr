@@ -96,6 +96,40 @@ it('only uses the current user’s request history for recommendations', async (
   ]);
 });
 
+it('keeps the newest request or watchlist activity for the same title', async () => {
+  libraryRows = [];
+  try {
+    for (const [requestDate, savedDate] of [
+      ['2025-01-01T00:00:00Z', '2026-01-01T00:00:00Z'],
+      ['2026-01-01T00:00:00Z', '2025-01-01T00:00:00Z'],
+    ]) {
+      requestRows = [
+        {
+          media: { mediaType: 'movie', tmdbId: 15 },
+          createdAt: new Date(requestDate),
+        },
+      ];
+      watchlistRows = [
+        { mediaType: 'movie', tmdbId: 15, createdAt: new Date(savedDate) },
+      ];
+      const start = recommendations.mock.calls.length;
+      await request(app).get('/search/smart/recommendations').expect(200);
+      const first = recommendations.mock.calls[start].arguments[0];
+      assert.deepEqual(first, [
+        {
+          type: 'movie',
+          id: '15',
+          basis: 'requests',
+          recordedAt: Date.parse('2026-01-01T00:00:00Z') / 1000,
+        },
+      ]);
+    }
+  } finally {
+    requestRows = [];
+    watchlistRows = [];
+  }
+});
+
 it('uses the shared library and user locale when there is no request history', async () => {
   requestRows = [];
   libraryRows = [{ mediaType: 'movie', tmdbId: 25 }];
@@ -371,7 +405,12 @@ it('uses saved titles only for their owner and keeps their recommendation work l
     }
     const [call] = recommendations.mock.calls.slice(previous);
     assert.deepEqual(call.arguments[0], [
-      { type: 'movie', id: '91', basis: 'requests' },
+      {
+        type: 'movie',
+        id: '91',
+        basis: 'requests',
+        recordedAt: Date.parse('2025-10-07T00:00:00Z') / 1000,
+      },
       { type: 'tv', id: '77', basis: 'watchlist' },
     ]);
     assert.ok(call.arguments[3]?.localOnly);
