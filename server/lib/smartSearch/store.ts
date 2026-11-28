@@ -1082,8 +1082,11 @@ export class SmartStore {
           topics: string[];
         }[] = [];
         const batchSize = 1024;
-        for (let offset = 0; offset < 8192; offset += batchSize) {
+        for (let offset = 0; offset < 8192; ) {
           signal?.throwIfAborted();
+          // If the first page consists mostly of partial matches, fetch the
+          // remaining bounded window at once instead of reranking it per page.
+          const pageSize = offset === 0 ? batchSize : 8192 - offset;
           const rows = await this.all<{
             id: number;
             voteCount: number;
@@ -1099,7 +1102,7 @@ export class SmartStore {
         SELECT r.id, r.voteCount, k.keywords FROM ranked r
         CROSS JOIN smart_keywords k ON k.rowid = r.id
         ORDER BY r.rank, r.id`,
-            [query, seed.source, ...values, batchSize, offset],
+            [query, seed.source, ...values, pageSize, offset],
             connection
           );
           verified.push(
@@ -1136,7 +1139,8 @@ export class SmartStore {
               ];
             })
           );
-          if (rows.length < batchSize || verified.length >= 28) break;
+          if (rows.length < pageSize || verified.length >= 28) break;
+          offset += pageSize;
         }
         const matches = verified
           .sort((a, b) => b.score - a.score || b.voteCount - a.voteCount)
@@ -1210,8 +1214,9 @@ export class SmartStore {
           ? Math.min(16000, Math.max(2048, batchSize * 8))
           : batchSize;
         const accepted: KeywordRow[] = [];
-        for (let offset = 0; offset < maxScanned; offset += batchSize) {
+        for (let offset = 0; offset < maxScanned; ) {
           signal?.throwIfAborted();
+          const pageSize = offset === 0 ? batchSize : maxScanned - offset;
           const found = await this.all<KeywordRow>(
             `WITH ranked AS MATERIALIZED (
         SELECT smart_keywords.rowid AS id, smart_keywords.rank AS rank
@@ -1222,7 +1227,7 @@ export class SmartStore {
       FROM ranked r CROSS JOIN smart_documents d ON d.id = r.id
       CROSS JOIN smart_keywords k ON k.rowid = r.id
       ORDER BY r.rank, r.id`,
-            [groups.join(' OR '), ...values, batchSize, offset],
+            [groups.join(' OR '), ...values, pageSize, offset],
             connection
           );
           if (!splitWords.length) return found;
@@ -1247,7 +1252,8 @@ export class SmartStore {
               return splitWords.some((word) => originalWords.has(word));
             })
           );
-          if (found.length < batchSize || accepted.length >= batchSize) break;
+          if (found.length < pageSize || accepted.length >= batchSize) break;
+          offset += pageSize;
         }
         return accepted;
       },
