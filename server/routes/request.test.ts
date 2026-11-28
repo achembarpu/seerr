@@ -287,6 +287,46 @@ async function seedPendingTvRequest(
 }
 
 describe('GET /request', () => {
+  it('paginates requests with their seasons and counts filtered results', async () => {
+    const tv = await seedPendingTvRequest();
+    await getRepository(SeasonRequest).save(
+      [2, 3, 4].map(
+        (seasonNumber) =>
+          new SeasonRequest({
+            request: tv,
+            seasonNumber,
+            status: MediaRequestStatus.PENDING,
+          })
+      )
+    );
+    const movie = await seedRequest();
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const first = await agent.get('/request?filter=all&take=1');
+    assert.equal(first.status, 200);
+    assert.equal(first.body.pageInfo.results, 2);
+    assert.equal(first.body.results[0].id, movie.id);
+    assert.deepEqual(first.body.results[0].seasons, []);
+    const second = await agent.get('/request?filter=all&take=1&skip=1');
+    assert.equal(second.body.pageInfo.results, 2);
+    assert.equal(second.body.results[0].id, tv.id);
+    assert.equal(second.body.results[0].seasonCount, 4);
+    assert.deepEqual(
+      second.body.results[0].seasons
+        .map((season: SeasonRequest) => season.seasonNumber)
+        .sort(),
+      [1, 2, 3, 4]
+    );
+    const filtered = await agent.get('/request?filter=all&mediaType=tv&take=1');
+    assert.equal(filtered.body.pageInfo.results, 1);
+    assert.equal(filtered.body.results[0].id, tv.id);
+    const partial = await agent.get('/request?filter=all&take=3&skip=1');
+    assert.equal(partial.body.pageInfo.results, 2);
+    assert.equal(partial.body.results[0].id, tv.id);
+    const beyond = await agent.get('/request?filter=all&take=1&skip=100');
+    assert.equal(beyond.body.pageInfo.results, 2);
+    assert.deepEqual(beyond.body.results, []);
+  });
+
   it('loads Radarr and Sonarr profiles concurrently', async (t) => {
     await seedRequest(MediaRequestStatus.PENDING, {
       serverId: 0,

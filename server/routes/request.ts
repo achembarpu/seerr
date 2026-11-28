@@ -31,6 +31,7 @@ import requestLock, {
   requestKey,
   userKey,
 } from '@server/utils/requestLock';
+import { getRequestPageAndCount } from '@server/utils/requestPagination';
 import { Router } from 'express';
 
 const requestRoutes = Router();
@@ -134,7 +135,6 @@ requestRoutes.get<Record<string, unknown>, RequestResultsResponse>(
       let query = getRepository(MediaRequest)
         .createQueryBuilder('request')
         .leftJoinAndSelect('request.media', 'media')
-        .leftJoinAndSelect('request.seasons', 'seasons')
         .leftJoinAndSelect('request.modifiedBy', 'modifiedBy')
         .leftJoinAndSelect('request.requestedBy', 'requestedBy')
         .where('request.status IN (:...requestStatus)', {
@@ -184,12 +184,13 @@ requestRoutes.get<Record<string, unknown>, RequestResultsResponse>(
           break;
       }
 
-      const requestsPromise = query
-        .orderBy(sortFilter, sortDirection)
-        .addOrderBy('request.id', sortDirection)
-        .take(pageSize)
-        .skip(skip)
-        .getManyAndCount();
+      const requestsPromise = getRequestPageAndCount(
+        query
+          .orderBy(sortFilter, sortDirection)
+          .addOrderBy('request.id', sortDirection),
+        pageSize,
+        skip
+      );
 
       const settings = getSettings();
 

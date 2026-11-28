@@ -24,6 +24,7 @@ import { isAuthenticated } from '@server/middleware/auth';
 import { getHostname } from '@server/utils/getHostname';
 import { normalizeJellyfinGuid } from '@server/utils/jellyfin';
 import { isOwnProfileOrAdmin } from '@server/utils/profileMiddleware';
+import { getRequestPageAndCount } from '@server/utils/requestPagination';
 import { Router } from 'express';
 import gravatarUrl from 'gravatar-url';
 import { findIndex, sortBy } from 'lodash';
@@ -479,19 +480,20 @@ router.get<{ id: string }, UserRequestsResponse>(
         });
       }
 
-      const [requests, requestCount] = await getRepository(MediaRequest)
+      const query = getRepository(MediaRequest)
         .createQueryBuilder('request')
         .leftJoinAndSelect('request.media', 'media')
-        .leftJoinAndSelect('request.seasons', 'seasons')
         .leftJoinAndSelect('request.modifiedBy', 'modifiedBy')
         .leftJoinAndSelect('request.requestedBy', 'requestedBy')
         .andWhere('requestedBy.id = :id', {
           id: user.id,
         })
-        .orderBy('request.id', 'DESC')
-        .take(pageSize)
-        .skip(skip)
-        .getManyAndCount();
+        .orderBy('request.id', 'DESC');
+      const [requests, requestCount] = await getRequestPageAndCount(
+        query,
+        pageSize,
+        skip
+      );
 
       return res.status(200).json({
         pageInfo: {
