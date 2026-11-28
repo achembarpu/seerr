@@ -168,8 +168,8 @@ export class MediaRequest {
 
     const tmdbMedia =
       requestBody.mediaType === MediaType.MOVIE
-        ? await tmdb.getMovie({ movieId: requestBody.mediaId })
-        : await tmdb.getTvShow({ tvId: requestBody.mediaId });
+        ? await tmdb.getMovieRequestDetails({ movieId: requestBody.mediaId })
+        : await tmdb.getTvRequestDetails({ tvId: requestBody.mediaId });
 
     let media = await mediaRepository.findOne({
       where: {
@@ -378,7 +378,7 @@ export class MediaRequest {
       return request;
     } else {
       const tmdbMediaShow = tmdbMedia as Awaited<
-        ReturnType<typeof tmdb.getTvShow>
+        ReturnType<typeof tmdb.getTvRequestDetails>
       >;
       let requestedSeasons =
         requestBody.seasons === 'all'

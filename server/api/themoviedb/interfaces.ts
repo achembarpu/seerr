@@ -216,6 +216,11 @@ export type TmdbMovieSearchDetails = Pick<
 export type TmdbSmartMovieDetails = TmdbMovieSearchDetails &
   Partial<Pick<TmdbMovieDetails, 'keywords'>>;
 
+export type TmdbMovieRequestDetails = Pick<
+  TmdbMovieDetails,
+  'id' | 'external_ids' | 'genres' | 'keywords' | 'original_language'
+>;
+
 export interface TmdbVideo {
   id: string;
   key: string;
@@ -347,6 +352,16 @@ export type TmdbTvSearchDetails = Pick<
 
 export type TmdbSmartTvDetails = TmdbTvSearchDetails &
   Partial<Pick<TmdbTvDetails, 'keywords'>>;
+
+export type TmdbTvRequestDetails = Pick<
+  TmdbTvDetails,
+  | 'id'
+  | 'external_ids'
+  | 'genres'
+  | 'keywords'
+  | 'original_language'
+  | 'seasons'
+>;
 
 export interface TmdbTvScanDetails {
   id: number;
