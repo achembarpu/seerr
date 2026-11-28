@@ -779,21 +779,65 @@ export class SmartStore {
     const metadataIndex = this.relatedMetadataIndex;
     return this.readSearch(
       async (connection) => {
-        const frequencies = await this.all<{ term: string }>(
-          `SELECT term FROM smart_plot_terms
+        const minimum = Math.min(
+          12,
+          Math.max(2, Math.floor(this.lexicalCount / 20000))
+        );
+        const maximum = Math.max(100, Math.floor(this.lexicalCount * 0.035));
+        let terms: string[];
+        let splitTerms = false;
+        if (words.some((word) => /[^\p{ASCII}]/u.test(word))) {
+          // unicode61 may split a single written word into multiple tokens.
+          // Use the index tokenizer for frequency lookup, but keep the whole
+          // original word for the phrase query and verification below.
+          const tokens = await this.tokenizeKeywordTerms(
+            words,
+            connection,
+            signal
+          );
+          const indexed = [
+            ...new Set(
+              words.flatMap((word) => tokens.get(word)?.queryTerms ?? [])
+            ),
+          ].slice(0, 900);
+          if (!indexed.length) return [];
+          const rows = await this.all<{ term: string; doc: number }>(
+            `SELECT term, doc FROM smart_plot_terms
+             WHERE col = 'overview' AND term IN (${indexed.map(() => '?').join(',')}) AND doc >= ?`,
+            [...indexed, minimum],
+            connection
+          );
+          const counts = new Map(rows.map(({ term, doc }) => [term, doc]));
+          terms = words
+            .flatMap((word) => {
+              const parts = tokens.get(word)?.queryTerms ?? [];
+              if (!parts.length || parts.some((part) => !counts.has(part)))
+                return [];
+              const count = Math.min(...parts.map((part) => counts.get(part)!));
+              // Common fragments do not imply a common combined word.
+              return count <= maximum || parts.length > 1
+                ? [{ word, count: Math.min(count, maximum) }]
+                : [];
+            })
+            .sort((a, b) => a.count - b.count || (a.word < b.word ? -1 : 1))
+            .slice(0, 9)
+            .map(({ word }) => word);
+          splitTerms = terms.some(
+            (word) => (tokens.get(word)?.queryTerms.length ?? 0) > 1
+          );
+        } else {
+          const frequencies = await this.all<{ term: string }>(
+            `SELECT term FROM smart_plot_terms
        WHERE col = 'overview' AND term IN (${words.map(() => '?').join(',')})
          AND doc BETWEEN ? AND ?
        ORDER BY doc, term LIMIT 9`,
-          [
-            ...words,
-            Math.min(12, Math.max(2, Math.floor(this.lexicalCount / 20000))),
-            Math.max(100, Math.floor(this.lexicalCount * 0.035)),
-          ],
-          connection
-        );
-        if (frequencies.length < 2) return [];
+            [...words, minimum, maximum],
+            connection
+          );
+          terms = frequencies.map(({ term }) => term);
+        }
+        if (terms.length < 2) return [];
         signal?.throwIfAborted();
-        const terms = frequencies.map(({ term }) => term);
         const { clauses, values } = metadataConditions(filters);
         const filtered = Object.values(filters).some(
           (value) => value !== undefined
@@ -803,46 +847,68 @@ export class SmartStore {
           `d.voteCount >= ${minRelatedPlotVotes}`,
           ...clauses,
         ].join(' AND ');
-        const rows = await this.all<{ document: string }>(
-          filtered
-            ? `WITH ranked AS MATERIALIZED (
+        const matches: SmartMatch[] = [];
+        const initialWindow = filtered ? 72 : 320;
+        // Only split words need a larger window to get past fragment matches.
+        const maxScanned = splitTerms ? 8192 : initialWindow;
+        let seen = 0;
+        for (let offset = 0; offset < maxScanned; ) {
+          signal?.throwIfAborted();
+          const pageSize = offset ? maxScanned - offset : initialWindow;
+          const expression = `overview : (${ftsTerms(terms)})`;
+          const rows = await this.all<{ document: string }>(
+            filtered
+              ? `WITH ranked AS MATERIALIZED (
              SELECT smart_fts.rowid AS id, bm25(smart_fts, 0.0, 1.0) AS rank
              FROM smart_fts CROSS JOIN smart_documents d ${metadataIndex}
                ON d.id = smart_fts.rowid
              WHERE smart_fts MATCH ? AND ${metadata} AND d.voteCount >= ${minRelatedKeywordVotes}
-             ORDER BY rank, id LIMIT 72
+             ORDER BY rank, id LIMIT ? OFFSET ?
            )
            SELECT d.document FROM ranked r CROSS JOIN smart_documents d ON d.id = r.id
            ORDER BY r.rank, r.id`
-            : `WITH ranked AS MATERIALIZED (
+              : `WITH ranked AS MATERIALIZED (
              SELECT rowid AS id, bm25(smart_fts, 0.0, 1.0) AS rank
-             FROM smart_fts WHERE smart_fts MATCH ? ORDER BY rank, id LIMIT 320
+             FROM smart_fts WHERE smart_fts MATCH ? ORDER BY rank, id LIMIT ? OFFSET ?
            )
            SELECT d.document FROM ranked r CROSS JOIN smart_documents d ON d.id = r.id
-           WHERE ${metadata} ORDER BY r.rank, r.id LIMIT 72`,
-          [`overview : (${ftsTerms(terms)})`, seed.source, ...values],
-          connection
-        );
-        return rows
-          .flatMap(({ document }, rank): SmartMatch[] => {
+           WHERE ${metadata} ORDER BY r.rank, r.id LIMIT ?`,
+            filtered
+              ? [expression, seed.source, ...values, pageSize, offset]
+              : [
+                  expression,
+                  pageSize,
+                  offset,
+                  seed.source,
+                  ...values,
+                  splitTerms ? pageSize : 72,
+                ],
+            connection
+          );
+          for (const [rank, { document }] of rows.entries()) {
             const item = JSON.parse(document) as SmartDocument;
             if (
               item.sourceId === seed.sourceId &&
               item.mediaType === seed.mediaType
             )
-              return [];
+              continue;
             const synopsis = new Set(wordsIn(foldText(item.overview)));
             const shared = terms.filter((term) => synopsis.has(term)).length;
-            return shared >= 2
-              ? [
-                  {
-                    document: item,
-                    score: Math.min(1, shared / 3) / (1 + rank / 30),
-                  },
-                ]
-              : [];
-          })
-          .slice(0, 16);
+            if (shared >= 2)
+              matches.push({
+                document: item,
+                score:
+                  Math.min(1, shared / 3) /
+                  (1 + (splitTerms ? matches.length : seen + rank) / 30),
+              });
+            if (matches.length >= 16) break;
+          }
+          seen += rows.length;
+          if (!splitTerms || matches.length >= 16) break;
+          if (filtered && rows.length < pageSize) break;
+          offset += pageSize;
+        }
+        return matches.slice(0, 16);
       },
       signal,
       true

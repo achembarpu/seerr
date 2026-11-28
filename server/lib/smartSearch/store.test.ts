@@ -840,6 +840,63 @@ it('finds plot neighbors with several distinctive terms and preserves media filt
   }
 });
 
+it('finds whole multilingual plot terms that SQLite splits into fragments', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const seed = doc('1', { overview: 'தமிழ் சினிமா' });
+  const vector = quantize([1, 0]);
+  await store.upsertBatch(
+    [
+      seed,
+      doc('2', { overview: 'தமிழ் சினிமா' }),
+      doc('3', { overview: 'தம ழ ச ன ம' }),
+    ].map((document) => ({ document, vector }))
+  );
+  await store.upsertBatch(
+    Array.from({ length: 220 }, (_, index) => ({
+      document: doc(String(index + 10), {
+        overview: index < 110 ? 'தம ழ' : 'ச ன ம',
+      }),
+      vector,
+    }))
+  );
+  assert.deepEqual(
+    (await store.searchRelatedPlots(seed, {})).map(
+      ({ document }) => document.sourceId
+    ),
+    ['2']
+  );
+});
+
+it('continues past multilingual plot fragments in filtered and unfiltered searches', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const vector = quantize([1, 0]);
+  await store.upsertBatch(
+    Array.from({ length: 400 }, (_, index) => ({
+      document: doc(String(index + 10), { overview: 'தம ழ ச ன ம' }),
+      vector,
+    }))
+  );
+  const seed = doc('1', { overview: 'தமிழ் சினிமா' });
+  await store.upsertBatch(
+    [seed, doc('2', { overview: 'தமிழ் சினிமா' })].map((document) => ({
+      document,
+      vector,
+    }))
+  );
+  for (const filters of [{}, { mediaType: 'movie' as const }]) {
+    assert.deepEqual(
+      (await store.searchRelatedPlots(seed, filters)).map(
+        ({ document }) => document.sourceId
+      ),
+      ['2']
+    );
+  }
+});
+
 it('verifies whole shared themes and applies language, votes and source filters', async (t) => {
   const store = new SmartStore(':memory:');
   t.after(() => store.close());
