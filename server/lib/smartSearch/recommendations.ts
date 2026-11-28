@@ -394,7 +394,9 @@ function scoreRecommendationPools(
       const seedTitleLength = seedTitle.trim().length;
       const exactSeedTitle = titleKey(seedTitle);
       const seedAliases = seed ? titleAliases(seed.document) : [];
-      const seedAliasKeys = seedAliases.map(titleKey);
+      const seedAliasKeys = seedAliases
+        .map(titleKey)
+        .filter((key) => key.length >= 4);
       const seedFamilies = seedAliases
         .map(titleFamily)
         .filter((title) => title.length >= 4);
@@ -573,7 +575,9 @@ function scoreRecommendationPools(
         const families = aliases
           .map(titleFamily)
           .filter((family) => family.length >= 4);
-        const aliasKeys = aliases.map(titleKey);
+        const aliasKeys = aliases
+          .map(titleKey)
+          .filter((key) => key.length >= 4);
         const companion =
           seedTitleWords.length > 0 &&
           isCompanionTitle(aliases, seedTitleWords);

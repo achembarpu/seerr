@@ -500,6 +500,37 @@ it('does not treat unrelated titles with the same colon prefix as duplicates', (
   );
 });
 
+it('does not infer a duplicate family from a very short shared title', () => {
+  const first = document('first', { title: 'Up' });
+  const second = document('second', { title: 'Up' });
+  const weaker = document('other');
+  const matches = rankRecommendationPools(
+    [
+      {
+        recency: 1,
+        local: [
+          { document: first, score: 0.9 },
+          { document: second, score: 0.86 },
+          { document: weaker, score: 0.72 },
+        ],
+        remote: [],
+      },
+    ],
+    new Map([
+      ['movie:first', quantize([1, 0, 0])],
+      ['movie:second', quantize([0, 1, 0])],
+      ['movie:other', quantize([0, 0, 1])],
+    ]),
+    3,
+    [],
+    'similar'
+  );
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['first', 'second', 'other']
+  );
+});
+
 it('does not demote a similar-title candidate solely for sharing a colon prefix with the seed', () => {
   const seed = {
     document: document('airbender', { title: 'Avatar: The Last Airbender' }),
