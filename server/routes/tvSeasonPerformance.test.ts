@@ -3,10 +3,7 @@ import { after, beforeEach, describe, it, mock } from 'node:test';
 
 import TheMovieDb from '@server/api/themoviedb';
 import { ANIME_KEYWORD_ID } from '@server/api/themoviedb/constants';
-import type {
-  TmdbSeasonWithEpisodes,
-  TmdbTvDetails,
-} from '@server/api/themoviedb/interfaces';
+import type { TmdbSeasonWithEpisodes } from '@server/api/themoviedb/interfaces';
 import Tvdb from '@server/api/tvdb';
 import { MetadataProviderType, getSettings } from '@server/lib/settings';
 import express from 'express';
@@ -31,18 +28,16 @@ const makeSeason = (provider: string, args: SeasonArgs) => {
 };
 const showDescriptor = Object.getOwnPropertyDescriptor(
   TheMovieDb.prototype,
-  'getTvShow'
+  'getTvProviderKeywords'
 );
 const seasonDescriptor = Object.getOwnPropertyDescriptor(
   TheMovieDb.prototype,
   'getTvSeason'
 );
-Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
+Object.defineProperty(TheMovieDb.prototype, 'getTvProviderKeywords', {
   get: () => async () => {
     showCalls++;
-    return {
-      keywords: { results: isAnime ? [{ id: ANIME_KEYWORD_ID }] : [] },
-    } as TmdbTvDetails;
+    return isAnime ? [{ id: ANIME_KEYWORD_ID }] : [];
   },
   set() {},
   configurable: true,
@@ -78,8 +73,13 @@ after(() => {
   settings.metadataSettings = originalSettings;
   tvdb.mock.restore();
   if (showDescriptor)
-    Object.defineProperty(TheMovieDb.prototype, 'getTvShow', showDescriptor);
-  else delete (TheMovieDb.prototype as Partial<TheMovieDb>).getTvShow;
+    Object.defineProperty(
+      TheMovieDb.prototype,
+      'getTvProviderKeywords',
+      showDescriptor
+    );
+  else
+    delete (TheMovieDb.prototype as Partial<TheMovieDb>).getTvProviderKeywords;
   if (seasonDescriptor)
     Object.defineProperty(
       TheMovieDb.prototype,

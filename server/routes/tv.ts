@@ -90,13 +90,11 @@ tvRoutes.get('/:id/season/:seasonNumber', async (req, res, next) => {
     let providerType: 'tv' | 'anime' = 'tv';
     if (tv !== anime) {
       const tmdb = new TheMovieDb();
-      const tmdbTv = await tmdb.getTvShow({
+      const keywords = await tmdb.getTvProviderKeywords({
         tvId: Number(req.params.id),
       });
       if (
-        tmdbTv.keywords.results.some(
-          (keyword: TmdbKeyword) => keyword.id === ANIME_KEYWORD_ID
-        )
+        keywords.some((keyword: TmdbKeyword) => keyword.id === ANIME_KEYWORD_ID)
       ) {
         providerType = 'anime';
       }
@@ -219,7 +217,7 @@ tvRoutes.get('/:id/ratings', async (req, res, next) => {
   const rtapi = new RottenTomatoes();
 
   try {
-    const tv = await tmdb.getTvShow({
+    const tv = await tmdb.getTvRatingsDetails({
       tvId: Number(req.params.id),
     });
 
