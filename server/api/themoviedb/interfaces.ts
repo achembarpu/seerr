@@ -356,6 +356,7 @@ export type TmdbSmartTvDetails = TmdbTvSearchDetails &
 export type TmdbTvRequestDetails = Pick<
   TmdbTvDetails,
   | 'id'
+  | 'name'
   | 'external_ids'
   | 'genres'
   | 'keywords'
