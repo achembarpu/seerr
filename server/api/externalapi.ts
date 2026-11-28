@@ -24,6 +24,12 @@ interface PendingGet {
 const pendingGets = new WeakMap<CacheStore, Map<string, PendingGet>>();
 const rollingRefreshes = new WeakMap<CacheStore, Set<string>>();
 
+const canShareRequest = (config?: AxiosRequestConfig): boolean =>
+  Object.entries(config ?? {}).every(
+    ([key, value]) =>
+      key === 'params' || key === 'headers' || value === undefined
+  );
+
 export interface ExternalAPIOptions {
   nodeCache?: CacheStore;
   headers?: Record<string, unknown>;
@@ -100,13 +106,7 @@ class ExternalAPI {
 
     // Requests with per-caller cancellation or other transport settings must
     // retain their own lifetime and timeout behavior.
-    if (
-      !cache ||
-      ttl === 0 ||
-      Object.keys(config ?? {}).some(
-        (key) => key !== 'params' && key !== 'headers'
-      )
-    ) {
+    if (!cache || ttl === 0 || !canShareRequest(config)) {
       return fetchAndCache();
     }
 
@@ -179,11 +179,7 @@ class ExternalAPI {
         keyTtl - (ttl ?? DEFAULT_TTL) * 1000 <
         Date.now() - DEFAULT_ROLLING_BUFFER
       ) {
-        const canShare =
-          this.cache &&
-          !Object.keys(config ?? {}).some(
-            (key) => key !== 'params' && key !== 'headers'
-          );
+        const canShare = this.cache && canShareRequest(config);
         let refreshing: Set<string> | undefined;
         const refreshKey = `${cacheKey}:${this.axios.defaults.timeout ?? 0}:${ttl ?? DEFAULT_TTL}`;
         if (canShare && this.cache) {
