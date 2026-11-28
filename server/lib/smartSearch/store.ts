@@ -273,6 +273,7 @@ export class SmartStore {
   private denseReadAhead?: Promise<void>;
   private relatedMetadataAvailable = false;
   private relatedMetadataTask?: Promise<void>;
+  private keywordTokenization: Promise<void> = Promise.resolve();
   constructor(
     private readonly filename: string,
     private readonly vectorExtension = process.env.SEERR_VECTOR_EXTENSION
@@ -854,6 +855,109 @@ export class SmartStore {
       : '';
   }
 
+  private async tokenizeKeywordTerms(
+    terms: string[],
+    connection: sqlite3.Database,
+    signal?: AbortSignal
+  ): Promise<Map<string, { stems: string[]; queryTerms: string[] }>> {
+    const previous = this.keywordTokenization;
+    let release: () => void = () => undefined;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // A cancelled waiter must not let the next operation overtake the one
+    // that still owns the shared temporary tables.
+    this.keywordTokenization = previous.then(() => current);
+    let abortWait: (() => void) | undefined;
+    try {
+      if (signal) {
+        signal.throwIfAborted();
+        const aborted = new Promise<never>((_, reject) => {
+          abortWait = () => reject(signal.reason);
+          signal.addEventListener('abort', abortWait, { once: true });
+        });
+        await Promise.race([previous, aborted]);
+      } else await previous;
+      signal?.throwIfAborted();
+      await this.run(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS temp.smart_keyword_tokenizer
+         USING fts5(token, tokenize='porter unicode61 remove_diacritics 2')`,
+        [],
+        connection
+      );
+      await this.run(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS temp.smart_keyword_token_instances
+         USING fts5vocab('temp', 'smart_keyword_tokenizer', 'instance')`,
+        [],
+        connection
+      );
+      await this.run(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS temp.smart_keyword_query_tokenizer
+         USING fts5(token, tokenize='unicode61 remove_diacritics 2')`,
+        [],
+        connection
+      );
+      await this.run(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS temp.smart_keyword_query_instances
+         USING fts5vocab('temp', 'smart_keyword_query_tokenizer', 'instance')`,
+        [],
+        connection
+      );
+      await this.run(
+        'DELETE FROM temp.smart_keyword_tokenizer',
+        [],
+        connection
+      );
+      await this.run(
+        'DELETE FROM temp.smart_keyword_query_tokenizer',
+        [],
+        connection
+      );
+      const values = terms.flatMap((term, index) => [index + 1, term]);
+      const placeholders = terms.map(() => '(?, ?)').join(',');
+      await this.run(
+        `INSERT INTO temp.smart_keyword_tokenizer(rowid, token) VALUES ${placeholders}`,
+        values,
+        connection
+      );
+      await this.run(
+        `INSERT INTO temp.smart_keyword_query_tokenizer(rowid, token) VALUES ${placeholders}`,
+        values,
+        connection
+      );
+      const stems = await this.all<{ doc: number; term: string }>(
+        'SELECT doc, term FROM temp.smart_keyword_token_instances ORDER BY doc, offset',
+        [],
+        connection
+      );
+      const queryTerms = await this.all<{ doc: number; term: string }>(
+        'SELECT doc, term FROM temp.smart_keyword_query_instances ORDER BY doc, offset',
+        [],
+        connection
+      );
+      signal?.throwIfAborted();
+      const tokens = new Map<
+        string,
+        { stems: string[]; queryTerms: string[] }
+      >();
+      for (const [rows, field] of [
+        [stems, 'stems'],
+        [queryTerms, 'queryTerms'],
+      ] as const) {
+        for (const { doc, term } of rows) {
+          const word = terms[doc - 1];
+          const entry = tokens.get(word) ?? { stems: [], queryTerms: [] };
+          entry[field].push(term);
+          tokens.set(word, entry);
+        }
+      }
+      return tokens;
+    } finally {
+      if (signal && abortWait) signal.removeEventListener('abort', abortWait);
+      release();
+    }
+  }
+
   /** Retrieve whole shared themes. Posting terms narrow the read, then exact tags verify it. */
   async searchRelatedKeywords(
     seed: SmartDocument,
@@ -889,38 +993,14 @@ export class SmartStore {
         // fts5vocab exposes indexed tokens after Porter stemming, not the
         // original words. Tokenize with the same SQLite tokenizer before
         // looking up document frequencies so rarity reflects the index.
-        await this.run(
-          `CREATE VIRTUAL TABLE IF NOT EXISTS temp.smart_keyword_tokenizer
-           USING fts5(token, tokenize='porter unicode61 remove_diacritics 2')`,
-          [],
-          connection
+        const tokens = await this.tokenizeKeywordTerms(
+          terms,
+          connection,
+          signal
         );
-        await this.run(
-          `CREATE VIRTUAL TABLE IF NOT EXISTS temp.smart_keyword_token_instances
-           USING fts5vocab('temp', 'smart_keyword_tokenizer', 'instance')`,
-          [],
-          connection
-        );
-        await this.run(
-          'DELETE FROM temp.smart_keyword_tokenizer',
-          [],
-          connection
-        );
-        await this.run(
-          `INSERT INTO temp.smart_keyword_tokenizer(rowid, token) VALUES ${terms.map(() => '(?, ?)').join(',')}`,
-          terms.flatMap((term, index) => [index + 1, term]),
-          connection
-        );
-        const tokens = new Map(
-          (
-            await this.all<{ doc: number; term: string }>(
-              'SELECT doc, term FROM temp.smart_keyword_token_instances',
-              [],
-              connection
-            )
-          ).map(({ doc, term }) => [terms[doc - 1], term])
-        );
-        const indexedTerms = [...new Set(tokens.values())];
+        const indexedTerms = [
+          ...new Set([...tokens.values()].flatMap(({ stems }) => stems)),
+        ].slice(0, 900);
         const frequencies = new Map(
           indexedTerms.length
             ? (
@@ -935,10 +1015,26 @@ export class SmartStore {
         const themes = [...phrases]
           .map(([key, label]) => {
             const words = [...new Set(key.split(' '))];
-            const frequency = Math.min(
-              ...words.map(
-                (word) => frequencies.get(tokens.get(word) ?? '') ?? 1200
+            const components = words.map((word) => tokens.get(word));
+            if (
+              components.some(
+                (component) =>
+                  !component?.queryTerms.length || !component.stems.length
               )
+            )
+              return undefined;
+            const frequency = Math.min(
+              ...components.map((component) => {
+                const counts = component!.stems.map(
+                  (stem) => frequencies.get(stem) ?? 1200
+                );
+                // Common fragments do not prove their full combined word
+                // is common. Keep it eligible for exact verification.
+                return Math.min(
+                  ...counts,
+                  ...(counts.length > 1 ? [1200] : [])
+                );
+              })
             );
             // Use frequency as a prior, with a lower ceiling for single words.
             const weight =
@@ -946,16 +1042,30 @@ export class SmartStore {
                 words.length > 1 ? 0.78 : 0.56,
                 Math.max(0, Math.log(6000 / (frequency + 80)) / 6.5)
               ) * (label.includes(',') ? 0.64 : 1);
-            return { key, label, words, weight };
+            return {
+              key,
+              label,
+              words,
+              weight,
+              queryTerms: [
+                ...new Set(
+                  components.flatMap((component) => component!.queryTerms)
+                ),
+              ],
+            };
           })
-          .filter(({ weight }) => weight >= 0.22)
+          .filter(
+            (theme): theme is NonNullable<typeof theme> =>
+              !!theme && theme.weight >= 0.22
+          )
           .sort((a, b) => b.weight - a.weight)
           .slice(0, 12);
         if (!themes.length) return [];
         signal?.throwIfAborted();
         const query = themes
           .map(
-            ({ words }) => `(${words.map((word) => `"${word}"`).join(' AND ')})`
+            ({ queryTerms }) =>
+              `(${queryTerms.map((word) => `"${word.replace(/"/g, '""')}"`).join(' AND ')})`
           )
           .join(' OR ');
         const { clauses, values } = metadataConditions(filters);
@@ -965,57 +1075,70 @@ export class SmartStore {
           `d.voteCount >= ${minRelatedKeywordVotes}`,
           ...clauses,
         ];
-        const rows = await this.all<{
+        const verified: {
           id: number;
           voteCount: number;
-          keywords: string;
-        }>(
-          `WITH ranked AS MATERIALIZED (
+          score: number;
+          topics: string[];
+        }[] = [];
+        const batchSize = 1024;
+        for (let offset = 0; offset < 8192; offset += batchSize) {
+          signal?.throwIfAborted();
+          const rows = await this.all<{
+            id: number;
+            voteCount: number;
+            keywords: string;
+          }>(
+            `WITH ranked AS MATERIALIZED (
           SELECT smart_keywords.rowid AS id, smart_keywords.rank AS rank, d.voteCount
           FROM smart_keywords CROSS JOIN smart_documents d ${metadataIndex}
             ON d.id = smart_keywords.rowid
           WHERE ${conditions.join(' AND ')}
-          ORDER BY rank, smart_keywords.rowid LIMIT 1024
+          ORDER BY rank, smart_keywords.rowid LIMIT ? OFFSET ?
         )
         SELECT r.id, r.voteCount, k.keywords FROM ranked r
         CROSS JOIN smart_keywords k ON k.rowid = r.id
         ORDER BY r.rank, r.id`,
-          [query, seed.source, ...values],
-          connection
-        );
-        const matches = rows
-          .flatMap(({ id, voteCount, keywords }) => {
-            if (id === row?.id) return [];
-            const tags = new Set(keywords.split('\n').map(tagKey));
-            const shared = themes.filter(({ key }) => tags.has(key));
-            if (!shared.length) return [];
-            const [first, second, third] = shared;
-            const score = Math.min(
-              1,
-              first.weight * 0.72 +
-                (second?.weight ?? 0) * 0.43 +
-                (third?.weight ?? 0) * 0.18
-            );
-            return [
-              {
-                id,
-                voteCount,
-                score,
-                topics: shared
-                  .filter(
-                    ({ words, label }) =>
-                      words.length > 1 && !label.includes(',')
-                  )
-                  .sort(
-                    (a, b) =>
-                      Number(/^based on /iu.test(a.label)) -
-                      Number(/^based on /iu.test(b.label))
-                  )
-                  .slice(0, 3)
-                  .map(({ label }) => label),
-              },
-            ];
-          })
+            [query, seed.source, ...values, batchSize, offset],
+            connection
+          );
+          verified.push(
+            ...rows.flatMap(({ id, voteCount, keywords }) => {
+              if (id === row?.id) return [];
+              const tags = new Set(keywords.split('\n').map(tagKey));
+              const shared = themes.filter(({ key }) => tags.has(key));
+              if (!shared.length) return [];
+              const [first, second, third] = shared;
+              const score = Math.min(
+                1,
+                first.weight * 0.72 +
+                  (second?.weight ?? 0) * 0.43 +
+                  (third?.weight ?? 0) * 0.18
+              );
+              return [
+                {
+                  id,
+                  voteCount,
+                  score,
+                  topics: shared
+                    .filter(
+                      ({ words, label }) =>
+                        words.length > 1 && !label.includes(',')
+                    )
+                    .sort(
+                      (a, b) =>
+                        Number(/^based on /iu.test(a.label)) -
+                        Number(/^based on /iu.test(b.label))
+                    )
+                    .slice(0, 3)
+                    .map(({ label }) => label),
+                },
+              ];
+            })
+          );
+          if (rows.length < batchSize || verified.length >= 28) break;
+        }
+        const matches = verified
           .sort((a, b) => b.score - a.score || b.voteCount - a.voteCount)
           .slice(0, 28);
         signal?.throwIfAborted();
@@ -1056,23 +1179,80 @@ export class SmartStore {
     if (!(limit > 0) || !words.length) return [];
     const { clauses, values } = metadataConditions(filters);
     const conditions = ['smart_keywords MATCH ?', ...clauses];
-    const rows = await this.readSearchRows<{
-      id: number;
-      document: string;
-      keywords: string;
-      votes: number;
-      rank: number;
-    }>(
-      `WITH ranked AS MATERIALIZED (
+    const rows = await this.readSearch(
+      async (connection) => {
+        const tokens = await this.tokenizeKeywordTerms(
+          words,
+          connection,
+          signal
+        );
+        const singleGroups: string[] = [];
+        const splitWords: string[] = [];
+        const groups = words.flatMap((word) => {
+          const parts = tokens.get(word)?.queryTerms ?? [];
+          if (!parts.length) return [];
+          const prefix = parts.length === 1 && keywordPrefix(word);
+          const group = `(${parts.map((part) => `"${part.replace(/"/g, '""')}"${prefix ? '*' : ''}`).join(' AND ')})`;
+          if (parts.length === 1) singleGroups.push(group);
+          else splitWords.push(foldText(word));
+          return [group];
+        });
+        if (!groups.length) return [];
+        type KeywordRow = {
+          id: number;
+          document: string;
+          keywords: string;
+          votes: number;
+          rank: number;
+        };
+        const batchSize = Math.max(splitWords.length ? 256 : 100, limit * 4);
+        const maxScanned = splitWords.length
+          ? Math.min(16000, Math.max(2048, batchSize * 8))
+          : batchSize;
+        const accepted: KeywordRow[] = [];
+        for (let offset = 0; offset < maxScanned; offset += batchSize) {
+          signal?.throwIfAborted();
+          const found = await this.all<KeywordRow>(
+            `WITH ranked AS MATERIALIZED (
         SELECT smart_keywords.rowid AS id, smart_keywords.rank AS rank
         FROM smart_keywords CROSS JOIN smart_documents d ON d.id = smart_keywords.rowid
-        WHERE ${conditions.join(' AND ')} ORDER BY smart_keywords.rank LIMIT ?
+        WHERE ${conditions.join(' AND ')} ORDER BY smart_keywords.rank, smart_keywords.rowid LIMIT ? OFFSET ?
       )
       SELECT r.id, r.rank, d.document, d.voteCount AS votes, k.keywords
       FROM ranked r CROSS JOIN smart_documents d ON d.id = r.id
-      CROSS JOIN smart_keywords k ON k.rowid = r.id`,
-      [ftsTerms(words, true), ...values, Math.max(100, limit * 4)],
-      signal
+      CROSS JOIN smart_keywords k ON k.rowid = r.id
+      ORDER BY r.rank, r.id`,
+            [groups.join(' OR '), ...values, batchSize, offset],
+            connection
+          );
+          if (!splitWords.length) return found;
+          if (!found.length) break;
+          signal?.throwIfAborted();
+          const singleMatches = singleGroups.length
+            ? await this.all<{ id: number }>(
+                `SELECT rowid AS id FROM smart_keywords
+             WHERE smart_keywords MATCH ? AND rowid IN (SELECT value FROM json_each(?))`,
+                [
+                  singleGroups.join(' OR '),
+                  JSON.stringify(found.map(({ id }) => id)),
+                ],
+                connection
+              )
+            : [];
+          const singleIds = new Set(singleMatches.map(({ id }) => id));
+          accepted.push(
+            ...found.filter(({ id, keywords }) => {
+              if (singleIds.has(id)) return true;
+              const originalWords = new Set(wordsIn(foldText(keywords)));
+              return splitWords.some((word) => originalWords.has(word));
+            })
+          );
+          if (found.length < batchSize || accepted.length >= batchSize) break;
+        }
+        return accepted;
+      },
+      signal,
+      true
     );
     signal?.throwIfAborted();
     // Prefer documents that match separate terms. A small audience prior

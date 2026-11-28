@@ -2,6 +2,7 @@ import { execFile } from 'child_process';
 import { mkdtemp, rm } from 'fs/promises';
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import os from 'os';
 import path from 'path';
 import type sqlite3 from 'sqlite3';
@@ -911,6 +912,155 @@ it('uses stemmed keyword frequencies to retain distinctive compound themes', asy
       ({ document }) => document.sourceId
     ),
     matches.map(({ document }) => document.sourceId)
+  );
+});
+
+it('keeps simultaneous in-memory keyword searches isolated', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const detective = doc('1', { keywords: ['criminal consultant'] });
+  const coach = doc('2', { keywords: ['football coach'] });
+  await store.upsertBatch(
+    [
+      detective,
+      coach,
+      doc('3', { keywords: ['criminal consultant'] }),
+      doc('4', { keywords: ['football coach'] }),
+    ].map((document) => ({ document, vector: quantize([1, 0]) }))
+  );
+  const [matches, search] = await Promise.all([
+    Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        store.searchRelatedKeywords(index % 2 ? coach : detective, {})
+      )
+    ),
+    store.searchKeywords('football'),
+  ]);
+  assert.deepEqual(
+    matches.map((list) => list.map(({ document }) => document.sourceId)),
+    Array.from({ length: 8 }, (_, index) => [index % 2 ? '4' : '3'])
+  );
+  assert.deepEqual(search.map(({ document }) => document.sourceId).sort(), [
+    '2',
+    '4',
+  ]);
+});
+
+it('cancels a queued tokenizer without letting the next search overtake', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await store.upsert(doc('1', { keywords: ['football'] }), quantize([1, 0]));
+  let release: () => void = () => undefined;
+  (
+    store as unknown as { keywordTokenization: Promise<void> }
+  ).keywordTokenization = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const controller = new AbortController();
+  const cancelled = store.searchKeywords('football', {}, 10, controller.signal);
+  let completed = false;
+  const next = store.searchKeywords('football').then((matches) => {
+    completed = true;
+    return matches;
+  });
+  try {
+    controller.abort(new Error('Cancelled while waiting'));
+    await Promise.race([
+      assert.rejects(cancelled, /Cancelled while waiting/),
+      delay(300).then(() => {
+        throw new Error('Cancellation did not finish');
+      }),
+    ]);
+    await delay(20);
+    assert.equal(completed, false);
+    release();
+    assert.deepEqual(
+      (await next).map(({ document }) => document.sourceId),
+      ['1']
+    );
+  } finally {
+    release();
+    await next.catch(() => undefined);
+  }
+});
+
+it('matches a multi-token Tamil keyword even when one token is common', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const seed = doc('1', { keywords: ['தமிழ்'] });
+  const match = doc('2', { keywords: ['தமிழ்'] });
+  const fragments = doc('99999', { keywords: ['தம', 'ழ'] });
+  const english = doc('99998', { keywords: ['running'] });
+  const vector = quantize([1, 0]);
+  await store.upsertBatch(
+    [seed, match, fragments, english].map((document) => ({ document, vector }))
+  );
+  assert.deepEqual(
+    (await store.searchRelatedKeywords(seed, {})).map(
+      ({ document }) => document.sourceId
+    ),
+    ['2']
+  );
+  assert.deepEqual(
+    (await store.searchKeywords('தமிழ்'))
+      .map(({ document }) => document.sourceId)
+      .sort(),
+    ['1', '2']
+  );
+  assert.deepEqual(
+    (await store.searchKeywords('தமிழ் runs'))
+      .map(({ document }) => document.sourceId)
+      .sort(),
+    ['1', '2', '99998']
+  );
+  for (let offset = 0; offset < 1600; offset += 100)
+    await store.upsertBatch(
+      Array.from({ length: 200 }, (_, index) => ({
+        document: doc(String(offset * 2 + index + 3), {
+          keywords: [index < 100 ? 'ழ' : 'தம'],
+        }),
+        vector,
+      }))
+    );
+  assert.deepEqual(
+    (await store.searchRelatedKeywords(seed, {})).map(
+      ({ document }) => document.sourceId
+    ),
+    ['2']
+  );
+});
+
+it('continues past fragment-only matches to find whole multilingual words', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const vector = quantize([1, 0]);
+  for (let offset = 0; offset < 1100; offset += 100)
+    await store.upsertBatch(
+      Array.from({ length: 100 }, (_, index) => ({
+        document: doc(String(offset + index + 10), { keywords: ['தம', 'ழ'] }),
+        vector,
+      }))
+    );
+  const seed = doc('1', { keywords: ['தமிழ்'] });
+  const match = doc('2', { keywords: ['தமிழ்'] });
+  await store.upsertBatch(
+    [seed, match].map((document) => ({ document, vector }))
+  );
+  assert.deepEqual(
+    (await store.searchKeywords('தமிழ்', {}, 1)).map(
+      ({ document }) => document.sourceId
+    ),
+    ['1']
+  );
+  assert.deepEqual(
+    (await store.searchRelatedKeywords(seed, {})).map(
+      ({ document }) => document.sourceId
+    ),
+    ['2']
   );
 });
 
