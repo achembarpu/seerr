@@ -39,14 +39,17 @@ class Media {
     items: { tmdbId: number; mediaType: string }[],
     { includeActiveRequest = false }: { includeActiveRequest?: boolean } = {}
   ): Promise<Media[]> {
-    const mediaRepository = getRepository(Media);
-
     try {
-      if (items.length === 0) {
+      const titles = items.filter(
+        (item) =>
+          item.mediaType === MediaType.MOVIE || item.mediaType === MediaType.TV
+      );
+      if (titles.length === 0) {
         return [];
       }
 
-      const finalIds = [...new Set(items.map((i) => i.tmdbId))];
+      const mediaRepository = getRepository(Media);
+      const finalIds = [...new Set(titles.map((i) => i.tmdbId))];
 
       const media = await mediaRepository
         .createQueryBuilder('media')
@@ -60,7 +63,7 @@ class Media {
         .getMany();
 
       const identities = new Set(
-        items.map(({ tmdbId, mediaType }) => `${mediaType}:${tmdbId}`)
+        titles.map(({ tmdbId, mediaType }) => `${mediaType}:${tmdbId}`)
       );
       const relatedMedia = media.filter(({ tmdbId, mediaType }) =>
         identities.has(`${mediaType}:${tmdbId}`)

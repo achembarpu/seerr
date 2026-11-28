@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 
 import { IssueType } from '@server/constants/issue';
 import {
@@ -15,9 +15,90 @@ import { MediaRequest } from '@server/entity/MediaRequest';
 import Season from '@server/entity/Season';
 import SeasonRequest from '@server/entity/SeasonRequest';
 import { User } from '@server/entity/User';
+import { Watchlist } from '@server/entity/Watchlist';
+import { getSettings } from '@server/lib/settings';
 import { setupTestDb } from '@server/test/db';
 
 setupTestDb();
+
+describe('Media.getRelatedMedia', () => {
+  it('does not query the library for person or collection results', async () => {
+    const query = mock.method(getRepository(Media), 'createQueryBuilder');
+    try {
+      const result = await Media.getRelatedMedia(undefined, [
+        { tmdbId: 1, mediaType: 'person' },
+        { tmdbId: 2, mediaType: 'collection' },
+      ]);
+      assert.deepStrictEqual(result, []);
+      assert.strictEqual(query.mock.callCount(), 0);
+    } finally {
+      query.mock.restore();
+    }
+  });
+
+  it('preserves title identity, watchlist ownership, and active request status', async () => {
+    const user = await getRepository(User).findOneByOrFail({ id: 1 });
+    const other = await getRepository(User).findOneByOrFail({ id: 2 });
+    const [movie, tv, personCollision] = await getRepository(Media).save(
+      [
+        new Media({ tmdbId: 42, mediaType: MediaType.MOVIE }),
+        new Media({ tmdbId: 42, mediaType: MediaType.TV }),
+        new Media({ tmdbId: 99, mediaType: MediaType.MOVIE }),
+      ],
+      { listeners: false }
+    );
+    await getRepository(Watchlist).save(
+      [
+        new Watchlist({
+          media: movie,
+          tmdbId: 42,
+          mediaType: MediaType.MOVIE,
+          requestedBy: user,
+        }),
+        new Watchlist({
+          media: movie,
+          tmdbId: 42,
+          mediaType: MediaType.MOVIE,
+          requestedBy: other,
+        }),
+      ],
+      { listeners: false }
+    );
+    await getRepository(MediaRequest).save(
+      new MediaRequest({
+        media: movie,
+        requestedBy: user,
+        type: MediaType.MOVIE,
+        status: MediaRequestStatus.PENDING,
+      }),
+      { listeners: false }
+    );
+    const settings = getSettings();
+    const previous = settings.main.hideRequested;
+    settings.main.hideRequested = true;
+    try {
+      const result = await Media.getRelatedMedia(
+        user,
+        [
+          { tmdbId: 42, mediaType: 'movie' },
+          { tmdbId: 99, mediaType: 'person' },
+        ],
+        { includeActiveRequest: true }
+      );
+      assert.deepStrictEqual(
+        result.map((item) => item.id),
+        [movie.id]
+      );
+      assert.notEqual(movie.id, tv.id);
+      assert.notEqual(movie.id, personCollision.id);
+      assert.strictEqual(result[0].watchlists?.length, 1);
+      assert.strictEqual(result[0].watchlists?.[0].tmdbId, 42);
+      assert.strictEqual(result[0].hasActiveRequest, true);
+    } finally {
+      settings.main.hideRequested = previous;
+    }
+  });
+});
 
 describe('Media.getMedia', () => {
   it('loads title seasons, requests and issues without loading issue comments', async () => {
