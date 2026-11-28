@@ -1352,14 +1352,34 @@ it('applies plot filters before limiting the ranked candidate pool', async () =>
         }),
         vector,
       },
+      {
+        document: doc('below-vote-floor', {
+          overview: 'A conglomerate manages its succession.',
+          originalLanguage: 'ko',
+          voteCount: 9,
+        }),
+        vector,
+      },
     ]);
     // Model the vocabulary thresholds of a populated catalog while keeping
     // this regression fixture small enough to run quickly.
     (store as unknown as { lexicalCount: number }).lexicalCount = 20_000;
-    const matches = await store.searchRelatedPlots(seed, {
-      mediaType: 'movie',
+    const filters = {
+      mediaType: 'movie' as const,
       language: 'ko',
-    });
+      minVotes: 1,
+    };
+    const matches = await store.searchRelatedPlots(seed, filters);
+    const internal = store as unknown as {
+      relatedMetadataAvailable: boolean;
+    };
+    assert.equal(internal.relatedMetadataAvailable, true);
+    internal.relatedMetadataAvailable = false;
+    assert.deepEqual(await store.searchRelatedPlots(seed, filters), matches);
+    assert.deepEqual(
+      await store.searchRelatedPlots(seed, { ...filters, minVotes: 101 }),
+      []
+    );
     assert.deepEqual(
       matches.map(({ document }) => document.sourceId),
       ['filtered-match']

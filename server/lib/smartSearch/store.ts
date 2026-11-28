@@ -110,6 +110,8 @@ const diskNeighborKey = (key: string) =>
 const neighborChangeRetention = 8192;
 const maxNeighborDelta = 4096;
 const minKeywordEnrichmentVotes = 100;
+const minRelatedKeywordVotes = 5;
+const minRelatedPlotVotes = 10;
 const maxKeywords = 64;
 const maxKeywordLength = 120;
 const readMmapBytes = 0x7fff0000;
@@ -228,6 +230,12 @@ const metadataConditions = (filters: SmartFilters) => {
   return { clauses, values };
 };
 
+const isTransientDatabase = (filename: string) =>
+  filename === ':memory:' ||
+  filename === '' ||
+  filename.startsWith('file::memory:') ||
+  /[?&]mode=memory(?:&|$)/u.test(filename);
+
 export class SmartStore {
   private db: sqlite3.Database;
   private lexicalTask?: Promise<void>;
@@ -261,6 +269,8 @@ export class SmartStore {
   private nativeVoteRanking?: boolean;
   private nativeBatchRanking?: boolean;
   private denseCoverAvailable = false;
+  private relatedMetadataAvailable = false;
+  private relatedMetadataTask?: Promise<void>;
   constructor(
     private readonly filename: string,
     private readonly vectorExtension = process.env.SEERR_VECTOR_EXTENSION
@@ -304,11 +314,7 @@ export class SmartStore {
   ): Promise<T> {
     if (this.closing) throw new Error('Search index is closing');
     // In-memory and temporary databases cannot be reopened by filename.
-    const transient =
-      this.filename === ':memory:' ||
-      this.filename === '' ||
-      this.filename.startsWith('file::memory:') ||
-      /[?&]mode=memory(?:&|$)/u.test(this.filename);
+    const transient = isTransientDatabase(this.filename);
     let finish: () => void = () => undefined;
     const active = new Promise<void>((resolve) => {
       finish = resolve;
@@ -509,7 +515,47 @@ export class SmartStore {
     // COUNT on the virtual table reads the much larger synopsis content.
     this.lexicalCount = await this.countLexical();
     this.lexicalTotal = await this.count();
+    this.relatedMetadataAvailable =
+      (
+        await this.all(
+          "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'smart_related_metadata'"
+        )
+      ).length > 0;
+    if (!this.relatedMetadataAvailable) {
+      this.relatedMetadataTask = this.buildRelatedMetadata().catch(
+        () => undefined
+      );
+      if (!this.lexicalTotal || isTransientDatabase(this.filename))
+        await this.relatedMetadataTask;
+    }
     this.resumeLexical();
+  }
+
+  private async buildRelatedMetadata(): Promise<void> {
+    // Build the small filter index from stored metadata. A separate writer
+    // lets existing catalogs serve requests while SQLite builds it.
+    const separate = !isTransientDatabase(this.filename);
+    const writer = separate
+      ? await new Promise<sqlite3.Database>((resolve, reject) => {
+          const connection: sqlite3.Database = new sqlite3.Database(
+            this.filename,
+            sqlite3.OPEN_READWRITE,
+            (error) => (error ? reject(error) : resolve(connection))
+          );
+        })
+      : this.db;
+    try {
+      await this.run(
+        `CREATE INDEX IF NOT EXISTS smart_related_metadata
+         ON smart_documents(id, source, mediaType, voteCount, language, year, voteAverage, genres)
+         WHERE voteCount >= ${minRelatedKeywordVotes}`,
+        [],
+        writer
+      );
+      this.relatedMetadataAvailable = true;
+    } finally {
+      if (separate) await this.closeConnection(writer);
+    }
   }
 
   private async installTextUpdateTriggers(): Promise<void> {
@@ -712,6 +758,7 @@ export class SmartStore {
   ): Promise<SmartMatch[]> {
     const words = relatedPlotTerms(seed);
     if (words.length < 2) return [];
+    const metadataIndex = this.relatedMetadataIndex;
     return this.readSearch(
       async (connection) => {
         const frequencies = await this.all<{ term: string }>(
@@ -729,30 +776,32 @@ export class SmartStore {
         if (frequencies.length < 2) return [];
         signal?.throwIfAborted();
         const terms = frequencies.map(({ term }) => term);
-        const { clauses, values } = metadataConditions({
-          ...filters,
-          minVotes: Math.max(10, filters.minVotes ?? 0),
-        });
-        const filtered =
-          filters.mediaType !== undefined ||
-          filters.language !== undefined ||
-          filters.yearFrom !== undefined ||
-          filters.yearTo !== undefined ||
-          filters.genre !== undefined ||
-          filters.minRating !== undefined ||
-          filters.minVotes !== undefined;
+        const { clauses, values } = metadataConditions(filters);
+        const filtered = Object.values(filters).some(
+          (value) => value !== undefined
+        );
+        const metadata = [
+          'd.source = ?',
+          `d.voteCount >= ${minRelatedPlotVotes}`,
+          ...clauses,
+        ].join(' AND ');
         const rows = await this.all<{ document: string }>(
           filtered
-            ? `SELECT d.document FROM smart_fts
-           CROSS JOIN smart_documents d ON d.id = smart_fts.rowid
-           WHERE smart_fts MATCH ? AND d.source = ? AND ${clauses.join(' AND ')}
-           ORDER BY bm25(smart_fts, 0.0, 1.0), smart_fts.rowid LIMIT 72`
+            ? `WITH ranked AS MATERIALIZED (
+             SELECT smart_fts.rowid AS id, bm25(smart_fts, 0.0, 1.0) AS rank
+             FROM smart_fts CROSS JOIN smart_documents d ${metadataIndex}
+               ON d.id = smart_fts.rowid
+             WHERE smart_fts MATCH ? AND ${metadata} AND d.voteCount >= ${minRelatedKeywordVotes}
+             ORDER BY rank, id LIMIT 72
+           )
+           SELECT d.document FROM ranked r CROSS JOIN smart_documents d ON d.id = r.id
+           ORDER BY r.rank, r.id`
             : `WITH ranked AS MATERIALIZED (
              SELECT rowid AS id, bm25(smart_fts, 0.0, 1.0) AS rank
              FROM smart_fts WHERE smart_fts MATCH ? ORDER BY rank, id LIMIT 320
            )
            SELECT d.document FROM ranked r CROSS JOIN smart_documents d ON d.id = r.id
-           WHERE d.source = ? AND ${clauses.join(' AND ')} ORDER BY r.rank, r.id LIMIT 72`,
+           WHERE ${metadata} ORDER BY r.rank, r.id LIMIT 72`,
           [`overview : (${ftsTerms(terms)})`, seed.source, ...values],
           connection
         );
@@ -782,12 +831,19 @@ export class SmartStore {
     );
   }
 
+  private get relatedMetadataIndex(): string {
+    return this.relatedMetadataAvailable
+      ? 'INDEXED BY smart_related_metadata'
+      : '';
+  }
+
   /** Retrieve whole shared themes. Posting terms narrow the read, then exact tags verify it. */
   async searchRelatedKeywords(
     seed: SmartDocument,
     filters: SmartFilters,
     signal?: AbortSignal
   ): Promise<SmartMatch[]> {
+    const metadataIndex = this.relatedMetadataIndex;
     return this.readSearch(
       async (connection) => {
         const row = (
@@ -846,10 +902,13 @@ export class SmartStore {
             ({ words }) => `(${words.map((word) => `"${word}"`).join(' AND ')})`
           )
           .join(' OR ');
-        const { clauses, values } = metadataConditions({
-          ...filters,
-          minVotes: Math.max(5, filters.minVotes ?? 0),
-        });
+        const { clauses, values } = metadataConditions(filters);
+        const conditions = [
+          'smart_keywords MATCH ?',
+          'd.source = ?',
+          `d.voteCount >= ${minRelatedKeywordVotes}`,
+          ...clauses,
+        ];
         const rows = await this.all<{
           id: number;
           voteCount: number;
@@ -857,8 +916,9 @@ export class SmartStore {
         }>(
           `WITH ranked AS MATERIALIZED (
           SELECT smart_keywords.rowid AS id, smart_keywords.rank AS rank, d.voteCount
-          FROM smart_keywords CROSS JOIN smart_documents d ON d.id = smart_keywords.rowid
-          WHERE smart_keywords MATCH ? AND d.source = ? AND ${clauses.join(' AND ')}
+          FROM smart_keywords CROSS JOIN smart_documents d ${metadataIndex}
+            ON d.id = smart_keywords.rowid
+          WHERE ${conditions.join(' AND ')}
           ORDER BY rank, smart_keywords.rowid LIMIT 1024
         )
         SELECT r.id, r.voteCount, k.keywords FROM ranked r
@@ -1968,6 +2028,7 @@ export class SmartStore {
   async close(): Promise<void> {
     this.closing = true;
     await this.lexicalTask;
+    await this.relatedMetadataTask;
     await Promise.all(this.activeSearches);
     await this.neighborWrite;
     const idle = this.idleDenseReader;
