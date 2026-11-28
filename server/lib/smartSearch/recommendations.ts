@@ -92,9 +92,10 @@ export function selectRecommendationSeeds(
     entry.recency * 0.52 +
     sourceConfidence(entry.basis) * 0.48 +
     (entry.indexed ? 0.15 : 0) -
+    (entry.fullTitle.length >= 4 &&
     (titles.has(entry.fullTitle) ||
-    (families.has(entry.family) &&
-      (titles.has(entry.family) || entry.fullTitle === entry.family))
+      (families.has(entry.family) &&
+        (titles.has(entry.family) || entry.fullTitle === entry.family)))
       ? 0.18
       : 0) -
     0.05 * formats[entry.type] -
