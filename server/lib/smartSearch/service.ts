@@ -843,8 +843,7 @@ export class SmartSearchService {
     const store = this.createStore();
     this.opening = (async () => {
       try {
-        await store.initialize();
-        this.count = await store.count();
+        this.count = await store.initialize();
         const saved = await store.getState('cursor');
         this.cursor = saved ? (JSON.parse(saved) as Cursor) : undefined;
         const popular = await store.getState('popularBootstrapCursor');

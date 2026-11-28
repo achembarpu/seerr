@@ -115,6 +115,7 @@ const minRelatedPlotVotes = 10;
 const maxKeywords = 64;
 const maxKeywordLength = 120;
 const readMmapBytes = 0x7fff0000;
+const maxDenseReadAheadBytes = 2 * 1024 ** 3;
 const plotStopwords = new Set([
   'the',
   'and',
@@ -269,6 +270,7 @@ export class SmartStore {
   private nativeVoteRanking?: boolean;
   private nativeBatchRanking?: boolean;
   private denseCoverAvailable = false;
+  private denseReadAhead?: Promise<void>;
   private relatedMetadataAvailable = false;
   private relatedMetadataTask?: Promise<void>;
   constructor(
@@ -425,7 +427,7 @@ export class SmartStore {
     );
   }
 
-  async initialize(): Promise<void> {
+  async initialize(): Promise<number> {
     await this.run('PRAGMA journal_mode=WAL');
     await this.run(`CREATE TABLE IF NOT EXISTS smart_documents (
       id INTEGER PRIMARY KEY, source TEXT NOT NULL, sourceId TEXT NOT NULL, mediaType TEXT NOT NULL,
@@ -513,8 +515,10 @@ export class SmartStore {
     END`);
     // Default FTS5 column sizes have one small row per indexed document.
     // COUNT on the virtual table reads the much larger synopsis content.
-    this.lexicalCount = await this.countLexical();
-    this.lexicalTotal = await this.count();
+    [this.lexicalCount, this.lexicalTotal] = await Promise.all([
+      this.countLexical(),
+      this.read((connection) => this.count(connection)),
+    ]);
     this.relatedMetadataAvailable =
       (
         await this.all(
@@ -529,6 +533,7 @@ export class SmartStore {
         await this.relatedMetadataTask;
     }
     this.resumeLexical();
+    return this.lexicalTotal;
   }
 
   private async buildRelatedMetadata(): Promise<void> {
@@ -1331,9 +1336,13 @@ export class SmartStore {
     )[0].n;
   }
 
-  async count(): Promise<number> {
+  async count(connection = this.db): Promise<number> {
     return (
-      await this.all<{ n: number }>('SELECT count(*) AS n FROM smart_documents')
+      await this.all<{ n: number }>(
+        'SELECT count(*) AS n FROM smart_documents',
+        [],
+        connection
+      )
     )[0].n;
   }
   async find(
@@ -1393,7 +1402,8 @@ export class SmartStore {
     conditions: string[],
     filters: (string | number)[],
     limit: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    readAhead = false
   ): Promise<DenseHit[][] | undefined> {
     const extension = this.vectorExtension;
     if (
@@ -1431,6 +1441,20 @@ export class SmartStore {
       this.nativeBatchRanking = functions.some(
         ({ name }) => name === 'seerr_top_batch'
       );
+    }
+    if (readAhead && process.platform === 'darwin') {
+      // Most of a large catalog's vector index can sit beyond the mmap
+      // window. One sequential read of that tail warms the OS page cache
+      // before SQLite starts seeking through the B-tree.
+      this.denseReadAhead ??= this.all(
+        'SELECT seerr_read_ahead(?, ?)',
+        [readMmapBytes, maxDenseReadAheadBytes],
+        snapshot
+      ).then(
+        () => undefined,
+        () => undefined
+      );
+      await this.denseReadAhead;
     }
     signal?.throwIfAborted();
     const interrupt = () => snapshot.interrupt();
@@ -1708,7 +1732,8 @@ export class SmartStore {
           : conditions,
         restrictCoverTypes ? [...params, ...smartMediaTypes] : params,
         limit,
-        signal
+        signal,
+        useCover && !filters.language
       );
       if (native) return native;
     }
