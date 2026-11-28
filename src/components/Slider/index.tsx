@@ -1,7 +1,7 @@
 import TitleCard from '@app/components/TitleCard';
 import globalMessages from '@app/i18n/globalMessages';
+import { debounce } from '@app/utils/debounce';
 import { ChevronLeftIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
-import { debounce } from 'lodash';
 import {
   useCallback,
   useEffect,
