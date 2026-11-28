@@ -1727,6 +1727,23 @@ export class SmartSearchService {
           );
           seed = { document, vector: quantize(embedding) };
           this.seedCache.set(`${type}:${id}`, seed);
+          // This lookup was explicitly requested for a title. Reuse its
+          // public metadata and vector on subsequent requests and restarts.
+          try {
+            if (!this.closing && this.enabled()) {
+              const alreadyIndexed = await this.store?.find(
+                this.source.id,
+                type,
+                id
+              );
+              if (!alreadyIndexed) await this.store?.upsert(document, seed.vector);
+            }
+          } catch (error) {
+            logger.warn('Could not cache title metadata for smart search', {
+              label: 'Smart Search',
+              errorMessage: String(error),
+            });
+          }
           if (this.seedCache.size > 50)
             this.seedCache.delete(this.seedCache.keys().next().value!);
         }
