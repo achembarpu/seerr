@@ -11,7 +11,7 @@ import express from 'express';
 import assert from 'node:assert/strict';
 import { after, it, mock } from 'node:test';
 import request from 'supertest';
-import { In } from 'typeorm';
+import { In, type FindManyOptions } from 'typeorm';
 import movieRoutes from './movie';
 import searchRoutes from './search';
 import tvRoutes from './tv';
@@ -356,6 +356,19 @@ it('uses saved titles only for their owner and keeps their recommendation work l
     assert.deepEqual((watchlistQuery as { where: object }).where, {
       requestedBy: { id: 42 },
     });
+    // TypeORM wraps limited relation lookups in a DISTINCT query on SQLite.
+    // Exercise the actual projection so it must include its primary key.
+    await datasource.default.initialize();
+    try {
+      assert.deepEqual(
+        await datasource.default
+          .getRepository(Watchlist)
+          .find(watchlistQuery as FindManyOptions<Watchlist>),
+        []
+      );
+    } finally {
+      await datasource.default.destroy();
+    }
     const [call] = recommendations.mock.calls.slice(previous);
     assert.deepEqual(call.arguments[0], [
       { type: 'movie', id: '91', basis: 'requests' },
