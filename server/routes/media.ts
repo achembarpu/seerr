@@ -75,12 +75,34 @@ mediaRoutes.get('/', async (req, res, next) => {
   }
 
   try {
-    const [media, mediaCount] = await mediaRepository.findAndCount({
-      order: sortFilter,
-      where: whereClause,
-      take: pageSize,
-      skip,
-    });
+    // Limit media IDs before joining seasons. TypeORM's joined pagination
+    // otherwise runs an additional query to collect the page's IDs.
+    const order = sortFilter.id
+      ? sortFilter
+      : { ...sortFilter, id: 'ASC' as const };
+    const mediaQuery = mediaRepository
+      .createQueryBuilder('media')
+      .leftJoinAndSelect('media.seasons', 'season')
+      .where((query) => {
+        const page = query
+          .subQuery()
+          .select('pageMedia.id')
+          .from(Media, 'pageMedia')
+          .setFindOptions({
+            where: whereClause,
+            order,
+            take: pageSize,
+            skip,
+            loadEagerRelations: false,
+          })
+          .getQuery();
+        return `media.id IN ${page}`;
+      })
+      .setFindOptions({ order, loadEagerRelations: false });
+    const [media, mediaCount] = await Promise.all([
+      mediaQuery.getMany(),
+      mediaRepository.count({ where: whereClause }),
+    ]);
     return res.status(200).json({
       pageInfo: {
         pages: Math.ceil(mediaCount / pageSize),
