@@ -147,6 +147,10 @@ const formatGenres = new Map([
 const genreProfile = (doc: SmartDocument) =>
   new Set(doc.genreIds.flatMap((id) => formatGenres.get(id) ?? id));
 
+const hasHorrorTone = (doc: SmartDocument) =>
+  doc.genreIds.includes(27) ||
+  !!doc.keywords?.some((keyword) => keyword.trim().toLowerCase() === 'horror');
+
 function storyPrior(seed: SmartDocument, doc: SmartDocument): number {
   const genres = genreProfile(seed);
   const other = genreProfile(doc);
@@ -159,6 +163,13 @@ function storyPrior(seed: SmartDocument, doc: SmartDocument): number {
     distinctive.length &&
     [...other].some((id) => id !== 18 && id !== 36) &&
     !shared;
+  // TV has no TMDB horror genre, so missing keywords do not establish that
+  // a series is non-horror. Movies can use their explicit genre metadata.
+  const knownSeedTone =
+    !!seed.keywords?.length ||
+    (seed.mediaType === 'movie' && !!seed.genreIds.length);
+  const horrorMismatch =
+    knownSeedTone && !hasHorrorTone(seed) && hasHorrorTone(doc);
   return (
     0.065 * genreFit +
     (seed.originalLanguage && seed.originalLanguage === doc.originalLanguage
@@ -170,6 +181,7 @@ function storyPrior(seed: SmartDocument, doc: SmartDocument): number {
     (seed.mediaType === doc.mediaType ? 0 : 0.009) -
     (mismatched(99) ? 0.15 : 0) -
     (mismatched(16) ? 0.055 : 0) -
+    (horrorMismatch ? 0.04 : 0) -
     (mismatched(10764) || mismatched(10767) ? 0.1 : 0) -
     (genreMismatch ? 0.038 : 0)
   );
@@ -433,14 +445,29 @@ function scoreRecommendationPools(
         .filter((title) => title.trim().length >= 6);
       // Cosines from different seeds have different baselines. Keep some of
       // the absolute confidence while comparing each match to its neighborhood.
-      const neighborhood = local
+      const nearbyScores = local
         .slice(0, 24)
         .map(({ score }) => score)
-        .sort((a, b) => b - a)[19];
+        .sort((a, b) => b - a);
+      // Estimate the same lower-neighborhood quantile with smaller samples.
+      // Interpolation converges to the existing 20th of 24 neighbors, while
+      // shrinking sparse samples avoids a large jump at exactly 20 matches.
+      const confidence = Math.min(1, nearbyScores.length / 20);
+      const position = ((nearbyScores.length - 1) * 19) / 23;
+      const low = Math.floor(position);
+      const fraction = position - low;
+      const estimate = nearbyScores.length
+        ? nearbyScores[low] * (1 - fraction) +
+          nearbyScores[Math.ceil(position)] * fraction
+        : undefined;
+      const neighborhood =
+        estimate === undefined
+          ? undefined
+          : 0.45 + confidence * (estimate - 0.45);
       const offset =
-        neighborhood === undefined
+        estimate === undefined
           ? 0
-          : 0.85 * Math.max(-0.1, Math.min(0.14, neighborhood - 0.52));
+          : 0.85 * confidence * Math.max(-0.1, Math.min(0.14, estimate - 0.52));
       for (const id of new Set([
         ...nearest.keys(),
         ...related.keys(),
@@ -594,7 +621,7 @@ function scoreRecommendationPools(
           detail +
           publicAffinity -
           contextualOverlap -
-          (comedyMismatch ? 0.04 : 0);
+          (comedyMismatch ? 0.04 * confidence : 0);
         const titleOverlap =
           seedTitleLength >= 9 &&
           (semantic ?? 0) >= 0.6 &&
