@@ -158,6 +158,13 @@ export interface PlexWatchlistCache {
 
 export const WATCHLIST_METADATA_CONCURRENCY = 5;
 
+// PlexTvAPI clients are short-lived, but concurrent callers for the same
+// account and page can use the same conditional watchlist request.
+const pendingWatchlistPages = new Map<
+  string,
+  Promise<PlexWatchlistCache | undefined>
+>();
+
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
@@ -398,43 +405,66 @@ class PlexTvAPI extends ExternalAPI {
     // A validator and its response body belong to a particular page, not to
     // the account's entire watchlist.
     const cacheKey = JSON.stringify([this.authToken, offset, size]);
-    let cachedWatchlist = watchlistCache.data.get<PlexWatchlistCache>(cacheKey);
+    const initialCache = pendingWatchlistPages.has(cacheKey)
+      ? undefined
+      : watchlistCache.data.get<PlexWatchlistCache>(cacheKey);
 
     try {
-      // Drop poisoned entries so we don't send If-None-Match for a body
-      // without MediaContainer (which would 304 and keep failing).
-      if (cachedWatchlist && !isWatchlistResponse(cachedWatchlist.response)) {
-        watchlistCache.data.del(cacheKey);
-        cachedWatchlist = undefined;
+      let pending = pendingWatchlistPages.get(cacheKey);
+      if (!pending) {
+        pending = (async () => {
+          let cachedWatchlist = initialCache;
+          // Drop poisoned entries rather than sending a validator for a body
+          // that cannot be used if Plex returns 304.
+          if (
+            cachedWatchlist &&
+            !isWatchlistResponse(cachedWatchlist.response)
+          ) {
+            watchlistCache.data.del(cacheKey);
+            cachedWatchlist = undefined;
+          }
+
+          const response = await this.axios.get<WatchlistResponse>(
+            '/library/sections/watchlist/all',
+            {
+              params: {
+                'X-Plex-Container-Start': offset,
+                'X-Plex-Container-Size': size,
+              },
+              headers: cachedWatchlist?.etag
+                ? { 'If-None-Match': cachedWatchlist.etag }
+                : undefined,
+              baseURL: 'https://discover.provider.plex.tv',
+              validateStatus: (status) => status < 400,
+            }
+          );
+
+          if (
+            response.status >= 200 &&
+            response.status <= 299 &&
+            isWatchlistResponse(response.data)
+          ) {
+            cachedWatchlist = {
+              etag: response.headers.etag,
+              response: response.data,
+            };
+            watchlistCache.data.set<PlexWatchlistCache>(
+              cacheKey,
+              cachedWatchlist
+            );
+          }
+          return cachedWatchlist;
+        })();
+        pendingWatchlistPages.set(cacheKey, pending);
       }
 
-      const response = await this.axios.get<WatchlistResponse>(
-        '/library/sections/watchlist/all',
-        {
-          params: {
-            'X-Plex-Container-Start': offset,
-            'X-Plex-Container-Size': size,
-          },
-          headers: cachedWatchlist?.etag
-            ? { 'If-None-Match': cachedWatchlist.etag }
-            : undefined,
-          baseURL: 'https://discover.provider.plex.tv',
-          validateStatus: (status) => status < 400, // Allow HTTP 304 to return without error
+      let cachedWatchlist: PlexWatchlistCache | undefined;
+      try {
+        cachedWatchlist = await pending;
+      } finally {
+        if (pendingWatchlistPages.get(cacheKey) === pending) {
+          pendingWatchlistPages.delete(cacheKey);
         }
-      );
-
-      // If we don't recieve HTTP 304, the watchlist has been updated and we need to update the cache.
-      if (
-        response.status >= 200 &&
-        response.status <= 299 &&
-        isWatchlistResponse(response.data)
-      ) {
-        cachedWatchlist = {
-          etag: response.headers.etag,
-          response: response.data,
-        };
-
-        watchlistCache.data.set<PlexWatchlistCache>(cacheKey, cachedWatchlist);
       }
 
       const metadata = cachedWatchlist?.response.MediaContainer.Metadata;
