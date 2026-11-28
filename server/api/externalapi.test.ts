@@ -75,8 +75,8 @@ class TestExternalAPI extends ExternalAPI {
     this.removeCache('/item', options);
   }
 
-  public loadRolling(): Promise<Result> {
-    return this.getRolling('/item', undefined, 300);
+  public loadRolling(config?: AxiosRequestConfig, ttl = 300): Promise<Result> {
+    return this.getRolling('/item', config, ttl);
   }
 }
 
@@ -91,6 +91,75 @@ const barrier = () => {
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe('External API request caching', () => {
+  it('shares concurrent cold rolling-cache requests across clients', async () => {
+    const cache = new TestCache();
+    const gate = barrier();
+    let calls = 0;
+    const loader: Loader = async () => {
+      calls++;
+      await gate.wait;
+      return { nested: { value: 'original' } };
+    };
+    const clients = Array.from(
+      { length: 10 },
+      () => new TestExternalAPI(cache, loader)
+    );
+    const requests = clients.map((client) => client.loadRolling());
+    await nextTurn();
+    try {
+      assert.equal(calls, 1);
+    } finally {
+      gate.release();
+    }
+    const results = await Promise.all(requests);
+    results[0].nested.value = 'changed';
+    assert.equal(results[1].nested.value, 'original');
+    assert.equal((await clients[0].load()).nested.value, 'original');
+  });
+
+  it('keeps rolling-cache requests with cancellation signals independent', async () => {
+    const cache = new TestCache();
+    const gate = barrier();
+    let calls = 0;
+    const client = new TestExternalAPI(cache, async () => {
+      calls++;
+      await gate.wait;
+      return { nested: { value: 'ok' } };
+    });
+    const controller = new AbortController();
+    const cancelled = client.loadRolling({ signal: controller.signal });
+    const other = client.loadRolling({ signal: new AbortController().signal });
+    await nextTurn();
+    assert.equal(calls, 2);
+    controller.abort();
+    gate.release();
+    await assert.rejects(cancelled, axios.isCancel);
+    assert.equal((await other).nested.value, 'ok');
+  });
+
+  it('does not share or cache rolling requests when caching is disabled', async () => {
+    const cache = new TestCache();
+    const gate = barrier();
+    let calls = 0;
+    const client = new TestExternalAPI(cache, async () => {
+      calls++;
+      await gate.wait;
+      return { nested: { value: 'ok' } };
+    });
+    const requests = [
+      client.loadRolling(undefined, 0),
+      client.loadRolling(undefined, 0),
+    ];
+    await nextTurn();
+    try {
+      assert.equal(calls, 2);
+    } finally {
+      gate.release();
+    }
+    await Promise.all(requests);
+    assert.equal(cache.keys().length, 0);
+  });
+
   it('shares concurrent discovery-style requests with an absent signal', async () => {
     const cache = new TestCache();
     const gate = barrier();

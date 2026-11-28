@@ -212,13 +212,9 @@ class ExternalAPI {
       return cachedItem;
     }
 
-    const response = await this.axios.get<T>(endpoint, config);
-
-    if (this.cache && ttl !== 0) {
-      this.cache.set(cacheKey, response.data, ttl ?? DEFAULT_TTL);
-    }
-
-    return response.data;
+    // Reuse the normal cache-miss path so simultaneous callers share one
+    // request while callers with individual transport options remain separate.
+    return this.get<T>(endpoint, config, ttl);
   }
 
   protected removeCache(endpoint: string, options?: Record<string, unknown>) {
