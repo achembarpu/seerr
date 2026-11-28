@@ -99,6 +99,52 @@ describe('Media.getRelatedMedia', () => {
       settings.main.hideRequested = previous;
     }
   });
+
+  it('marks only titles with pending or approved requests as active', async () => {
+    const user = await getRepository(User).findOneByOrFail({ id: 1 });
+    const media = await getRepository(Media).save(
+      [1, 2, 3, 4].map(
+        (tmdbId) => new Media({ tmdbId, mediaType: MediaType.MOVIE })
+      ),
+      { listeners: false }
+    );
+    await getRepository(MediaRequest).save(
+      [
+        { item: media[0], status: MediaRequestStatus.PENDING },
+        { item: media[0], status: MediaRequestStatus.APPROVED },
+        { item: media[1], status: MediaRequestStatus.APPROVED },
+        { item: media[2], status: MediaRequestStatus.COMPLETED },
+        { item: media[2], status: MediaRequestStatus.DECLINED },
+      ].map(
+        ({ item, status }) =>
+          new MediaRequest({
+            media: item,
+            requestedBy: user,
+            type: MediaType.MOVIE,
+            status,
+          })
+      ),
+      { listeners: false }
+    );
+    const settings = getSettings();
+    const previous = settings.main.hideRequested;
+    settings.main.hideRequested = true;
+    try {
+      const related = await Media.getRelatedMedia(
+        user,
+        media.map(({ tmdbId, mediaType }) => ({ tmdbId, mediaType })),
+        { includeActiveRequest: true }
+      );
+      assert.deepStrictEqual(
+        related
+          .sort((a, b) => a.tmdbId - b.tmdbId)
+          .map(({ hasActiveRequest }) => hasActiveRequest),
+        [true, true, false, false]
+      );
+    } finally {
+      settings.main.hideRequested = previous;
+    }
+  });
 });
 
 describe('Media.getMedia', () => {
