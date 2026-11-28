@@ -1766,7 +1766,6 @@ export class SmartSearchService {
             AbortSignal.timeout(2000)
           );
           seed = { document, vector: quantize(embedding) };
-          this.seedCache.set(`${type}:${id}`, seed);
           // This lookup was explicitly requested for a title. Reuse its
           // public metadata and vector on subsequent requests and restarts.
           try {
@@ -1776,7 +1775,12 @@ export class SmartSearchService {
                 type,
                 id
               );
-              if (!alreadyIndexed) await this.store?.upsert(document, seed.vector);
+              if (!alreadyIndexed && this.store) {
+                await this.store.upsert(document, seed.vector);
+                await this.updateCount(this.store);
+                this.recommendationLists.clear();
+                this.similarLists.clear();
+              }
             }
           } catch (error) {
             logger.warn('Could not cache title metadata for smart search', {
@@ -1851,6 +1855,7 @@ export class SmartSearchService {
     );
   }
 
+          this.seedCache.set(`${type}:${id}`, seed);
   async similar(
     type: SmartMediaType,
     id: string,
@@ -2007,6 +2012,11 @@ export class SmartSearchService {
       keywords: content.keywords.filter(({ document }) => eligible(document)),
     };
     const corroborated =
+                    // Return provider results promptly when inference is cold,
+                    // while preparing this explicitly requested title for
+                    // later local recommendations.
+                    if (this.engine.phase !== 'ready')
+                      void this.seed(type, id).catch(() => undefined);
       catalog.filter(({ direct }) => direct).length >= 6 ||
       (local[19]?.score >= 0.46 &&
         (content.keywords.length >= 5 || content.lexical.length >= 5)) ||
