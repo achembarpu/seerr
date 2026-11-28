@@ -7,7 +7,7 @@ import {
   MediaStatus,
   MediaType,
 } from '@server/constants/media';
-import { getRepository } from '@server/datasource';
+import dataSource, { getRepository } from '@server/datasource';
 import Issue from '@server/entity/Issue';
 import IssueComment from '@server/entity/IssueComment';
 import Media from '@server/entity/Media';
@@ -148,6 +148,53 @@ describe('Media.getRelatedMedia', () => {
 });
 
 describe('Media.getMedia', () => {
+  it('loads one matching title and its seasons in one media query', async () => {
+    const repo = getRepository(Media);
+    const [first, duplicate] = await repo.save(
+      [
+        new Media({ mediaType: MediaType.TV, tmdbId: 23456 }),
+        new Media({ mediaType: MediaType.TV, tmdbId: 23456 }),
+        new Media({ mediaType: MediaType.MOVIE, tmdbId: 23456 }),
+      ],
+      { listeners: false }
+    );
+    await getRepository(Season).save(
+      [
+        new Season({ media: Promise.resolve(first), seasonNumber: 1 }),
+        new Season({ media: Promise.resolve(first), seasonNumber: 2 }),
+        new Season({ media: Promise.resolve(duplicate), seasonNumber: 9 }),
+      ],
+      { listeners: false }
+    );
+    const expected = await repo.findOneOrFail({
+      where: { tmdbId: 23456, mediaType: MediaType.TV },
+      relations: { seasons: true },
+      loadEagerRelations: false,
+    });
+    const runner = dataSource.createQueryRunner();
+    const originalQuery = runner.query.bind(runner);
+    const queries: string[] = [];
+    const queryMock = mock.method(
+      runner,
+      'query',
+      async (...args: Parameters<typeof runner.query>) => {
+        queries.push(args[0]);
+        return originalQuery(...args);
+      }
+    );
+    try {
+      const result = await Media.getMedia(23456, MediaType.TV);
+      assert.equal(result?.id, expected.id);
+      assert.deepEqual(
+        result?.seasons.map((season) => season.seasonNumber).sort(),
+        expected.seasons.map((season) => season.seasonNumber).sort()
+      );
+      assert.equal(queries.length, 2); // media and requests
+    } finally {
+      queryMock.mock.restore();
+    }
+  });
+
   it('only queries issues when the viewer can see them', async () => {
     const owner = await getRepository(User).findOneByOrFail({ id: 1 });
     const viewer = await getRepository(User).findOneByOrFail({ id: 2 });
