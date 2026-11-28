@@ -106,6 +106,26 @@ Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
   configurable: true,
 });
 
+Object.defineProperty(TheMovieDb.prototype, 'getMovieBasicDetails', {
+  value: async ({ movieId }: { movieId: number }) => ({
+    id: movieId,
+    title: 'Test movie',
+    overview: '',
+    release_date: '',
+  }),
+  configurable: true,
+});
+
+Object.defineProperty(TheMovieDb.prototype, 'getTvBasicDetails', {
+  value: async ({ tvId }: { tvId: number }) => ({
+    id: tvId,
+    name: 'Test series',
+    overview: '',
+    first_air_date: '',
+  }),
+  configurable: true,
+});
+
 let app: Express;
 
 function createApp() {

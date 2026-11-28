@@ -144,6 +144,7 @@ it('uses the shared library and user locale when there is no request history', a
   assert.deepEqual(libraryOptions, {
     select: { mediaType: true, tmdbId: true },
     where: [{ status: available }, { status4k: available }],
+    loadEagerRelations: false,
     order: { mediaAddedAt: 'DESC', id: 'DESC' },
     take: 24,
   });

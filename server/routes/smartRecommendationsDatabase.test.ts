@@ -25,12 +25,25 @@ app.use((req, _res, next) => {
   next();
 });
 app.use('/search', searchRoutes);
+app.use(
+  (
+    error: Error,
+    _req: express.Request,
+    res: express.Response,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    _next: express.NextFunction
+  ) => res.status(500).json({ message: error.message })
+);
 const recommendations = mock.method(
   smartSearch,
   'recommendations',
   async () => []
 );
-after(() => recommendations.mock.restore());
+const catalog = mock.method(smartSearch, 'catalogDiscovery', async () => []);
+after(() => {
+  recommendations.mock.restore();
+  catalog.mock.restore();
+});
 
 it('uses only the current user’s latest requests, without requiring eager relations', async () => {
   const owner = await getRepository(User).findOneByOrFail({ id: 1 });
@@ -64,10 +77,21 @@ it('uses only the current user’s latest requests, without requiring eager rela
     );
   }
   recommendations.mock.resetCalls();
-  await request(app).get('/search/smart/recommendations').expect(200);
+  const res = await request(app).get('/search/smart/recommendations');
+  assert.equal(res.status, 200, res.text);
   assert.deepStrictEqual(recommendations.mock.calls[0].arguments[0], [
-    { type: 'tv', id: '12' },
-    { type: 'tv', id: '11' },
+    {
+      type: 'tv',
+      id: '12',
+      basis: 'requests',
+      recordedAt: Date.parse('2021-01-01T00:00:00Z') / 1000,
+    },
+    {
+      type: 'tv',
+      id: '11',
+      basis: 'requests',
+      recordedAt: Date.parse('2020-01-01T00:00:00Z') / 1000,
+    },
   ]);
 });
 
@@ -81,8 +105,9 @@ it('uses available library titles when there are no requests', async () => {
     { listeners: false }
   );
   recommendations.mock.resetCalls();
-  await request(app).get('/search/smart/recommendations').expect(200);
+  const res = await request(app).get('/search/smart/recommendations');
+  assert.equal(res.status, 200, res.text);
   assert.deepStrictEqual(recommendations.mock.calls[0].arguments[0], [
-    { type: 'movie', id: '21' },
+    { type: 'movie', id: '21', basis: 'library' },
   ]);
 });
