@@ -1,4 +1,4 @@
-import Modal from '@app/components/Common/Modal';
+import LoadingModal from '@app/components/Common/LoadingModal';
 import { Transition } from '@headlessui/react';
 import { lazy, Suspense } from 'react';
 
@@ -25,7 +25,7 @@ const IssueModal = ({ show, mediaType, onCancel, tmdbId }: IssueModalProps) => (
     leaveTo="opacity-0"
     show={show}
   >
-    <Suspense fallback={<Modal loading onCancel={onCancel} />}>
+    <Suspense fallback={<LoadingModal />}>
       <CreateIssueModal
         mediaType={mediaType}
         onCancel={onCancel}

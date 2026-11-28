@@ -3,15 +3,19 @@ import PullToRefresh from '@app/components/Layout/PullToRefresh';
 import SearchInput from '@app/components/Layout/SearchInput';
 import Sidebar from '@app/components/Layout/Sidebar';
 import UserDropdown from '@app/components/Layout/UserDropdown';
-import UserWarnings from '@app/components/Layout/UserWarnings';
 import useLocale from '@app/hooks/useLocale';
 import useSettings from '@app/hooks/useSettings';
 import { Permission, useUser } from '@app/hooks/useUser';
 import { ArrowLeftIcon, Bars3BottomLeftIcon } from '@heroicons/react/24/solid';
 import type { AvailableLocale } from '@server/types/languages';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/router';
 import { useEffect, useRef, useState } from 'react';
 import useSWR from 'swr';
+
+const UserWarnings = dynamic(
+  () => import('@app/components/Layout/UserWarnings')
+);
 
 type LayoutProps = {
   children: React.ReactNode;
@@ -158,7 +162,7 @@ const Layout = ({ children }: LayoutProps) => {
         <main className="relative top-16 z-0 focus:outline-none" tabIndex={0}>
           <div className="mb-6">
             <div className="max-w-8xl mx-auto px-4">
-              <UserWarnings />
+              {!!user?.warnings?.length && <UserWarnings />}
               {children}
             </div>
           </div>

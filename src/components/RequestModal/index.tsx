@@ -1,4 +1,4 @@
-import Modal from '@app/components/Common/Modal';
+import LoadingModal from '@app/components/Common/LoadingModal';
 import { Transition } from '@headlessui/react';
 import type { MediaStatus } from '@server/constants/media';
 import type { MediaRequest } from '@server/entity/MediaRequest';
@@ -47,7 +47,7 @@ const RequestModal = ({
       leaveTo="opacity-0"
       show={show}
     >
-      <Suspense fallback={<Modal loading onCancel={onCancel} />}>
+      <Suspense fallback={<LoadingModal />}>
         {type === 'movie' ? (
           <MovieRequestModal
             onComplete={onComplete}
