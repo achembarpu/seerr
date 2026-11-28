@@ -30,29 +30,67 @@ const ENTRY_OVERHEAD = 8192;
 
 class CacheIndex {
   public totalSize = 0;
-  private sizesInWriteOrder = new Map<string, number>();
+  private sizesInWriteOrder = new Map<string, { size: number }>();
+  private reservations = new Map<string, number>();
+  private pendingEvictions = new Map<string, Promise<void>>();
+
+  public async reserve(cacheKey: string) {
+    let eviction: Promise<void> | undefined;
+    while ((eviction = this.pendingEvictions.get(cacheKey))) {
+      await eviction;
+    }
+    this.reservations.set(cacheKey, (this.reservations.get(cacheKey) ?? 0) + 1);
+  }
+
+  public release(cacheKey: string) {
+    const count = this.reservations.get(cacheKey) ?? 0;
+    if (count <= 1) this.reservations.delete(cacheKey);
+    else this.reservations.set(cacheKey, count - 1);
+  }
+
+  public isBusy(cacheKey: string) {
+    return (
+      this.reservations.has(cacheKey) || this.pendingEvictions.has(cacheKey)
+    );
+  }
+
+  public entry(cacheKey: string) {
+    return this.sizesInWriteOrder.get(cacheKey);
+  }
+
+  public trackEviction(cacheKey: string, work: Promise<void>) {
+    const tracked = work.finally(() => {
+      if (this.pendingEvictions.get(cacheKey) === tracked) {
+        this.pendingEvictions.delete(cacheKey);
+      }
+    });
+    this.pendingEvictions.set(cacheKey, tracked);
+    return tracked;
+  }
 
   public set(cacheKey: string, size: number) {
     this.delete(cacheKey);
-    this.sizesInWriteOrder.set(cacheKey, size);
+    this.sizesInWriteOrder.set(cacheKey, { size });
     this.totalSize += size;
   }
 
   public delete(cacheKey: string) {
-    this.totalSize -= this.sizesInWriteOrder.get(cacheKey) ?? 0;
+    this.totalSize -= this.sizesInWriteOrder.get(cacheKey)?.size ?? 0;
     this.sizesInWriteOrder.delete(cacheKey);
   }
 
   public evictOldest(maxSize: number): string[] {
     const evicted: string[] = [];
 
-    for (const [cacheKey, size] of this.sizesInWriteOrder) {
+    for (const [cacheKey, entry] of this.sizesInWriteOrder) {
       if (this.totalSize <= maxSize) {
         break;
       }
 
+      if (this.reservations.has(cacheKey)) continue;
+
       this.sizesInWriteOrder.delete(cacheKey);
-      this.totalSize -= size;
+      this.totalSize -= entry.size;
       evicted.push(cacheKey);
     }
 
@@ -84,15 +122,29 @@ class ImageProxy {
           const file = directories[next++];
           const filePath = path.join(cacheDirectory, file.name);
           try {
+            // A completed refresh replaces the index entry while readdir runs.
+            const indexedEntry = cacheIndex?.entry(file.name);
             const imageFiles = await promises.readdir(filePath);
             for (const imageFile of imageFiles) {
               const [, expireAtSt] = imageFile.split('.');
               const expireAt = Number(expireAtSt);
 
               if (Date.now() > expireAt) {
-                await promises.rm(filePath, { recursive: true });
-                cacheIndex?.delete(file.name);
-                deletedImages += 1;
+                if (
+                  cacheIndex &&
+                  (cacheIndex.isBusy(file.name) ||
+                    cacheIndex.entry(file.name) !== indexedEntry)
+                )
+                  break;
+                const removal = promises
+                  .rm(filePath, { recursive: true })
+                  .then(() => {
+                    cacheIndex?.delete(file.name);
+                    deletedImages += 1;
+                  });
+                await (cacheIndex
+                  ? cacheIndex.trackEviction(file.name, removal)
+                  : removal);
                 break;
               }
             }
@@ -343,7 +395,7 @@ class ImageProxy {
       // Build the existing index before writing any new entries, but overlap
       // the scan with the upstream download. Otherwise the scan can include
       // concurrent writes that are then counted a second time during eviction.
-      const [response] = await Promise.all([
+      const [response, cacheIndex] = await Promise.all([
         this.axios.get(path, { responseType: 'arraybuffer' }),
         this.maxCacheSize ? this.getCacheIndex() : undefined,
       ]);
@@ -363,15 +415,23 @@ class ImageProxy {
       const expireAt = Date.now() + maxAge * 1000;
       const etag = (response.headers.etag ?? '').replace(/[^\w-]/g, '');
 
-      await this.writeToCacheDir(
-        directory,
-        extension,
-        maxAge,
-        expireAt,
-        buffer,
-        etag
-      );
-      await this.trackCacheWrite(cacheKey, buffer.length);
+      if (cacheIndex) await cacheIndex.reserve(cacheKey);
+      try {
+        await this.writeToCacheDir(
+          directory,
+          extension,
+          maxAge,
+          expireAt,
+          buffer,
+          etag
+        );
+        cacheIndex?.set(cacheKey, buffer.length + ENTRY_OVERHEAD);
+      } finally {
+        if (cacheIndex) {
+          cacheIndex.release(cacheKey);
+          await this.evictCache(cacheIndex);
+        }
+      }
 
       return {
         meta: {
@@ -412,27 +472,27 @@ class ImageProxy {
     await promises.writeFile(filename, buffer);
   }
 
-  private async trackCacheWrite(cacheKey: string, fileSize: number) {
+  private async evictCache(cacheIndex: CacheIndex) {
     if (!this.maxCacheSize) {
       return;
     }
 
-    const cacheIndex = await this.getCacheIndex();
-    cacheIndex.set(cacheKey, fileSize + ENTRY_OVERHEAD);
-
     await Promise.all(
       cacheIndex.evictOldest(this.maxCacheSize).map((evictedKey) =>
-        promises
-          .rm(join(this.getCacheDirectory(), evictedKey), {
-            force: true,
-            recursive: true,
-          })
-          .catch((e) => {
-            logger.error('Failed to evict cached image', {
-              label: 'Image Cache',
-              message: e.message,
-            });
-          })
+        cacheIndex.trackEviction(
+          evictedKey,
+          promises
+            .rm(join(this.getCacheDirectory(), evictedKey), {
+              force: true,
+              recursive: true,
+            })
+            .catch((e) => {
+              logger.error('Failed to evict cached image', {
+                label: 'Image Cache',
+                message: e.message,
+              });
+            })
+        )
       )
     );
   }
