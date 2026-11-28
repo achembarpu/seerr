@@ -1443,6 +1443,63 @@ export class SmartStore {
     );
   }
 
+  /** Apply authoritative keyword sidecars to a bounded set of candidates. */
+  async hydrateKeywords(
+    documents: SmartDocument[],
+    signal?: AbortSignal
+  ): Promise<void> {
+    signal?.throwIfAborted();
+    if (!documents.length) return;
+    const identity = (
+      document: Pick<SmartDocument, 'source' | 'mediaType' | 'sourceId'>
+    ) =>
+      JSON.stringify([document.source, document.mediaType, document.sourceId]);
+    const unique = [
+      ...new Map(documents.map((doc) => [identity(doc), doc])).values(),
+    ];
+    const hydrated = await this.readSearch(
+      async (connection) => {
+        const result = new Map<string, string[]>();
+        // Limit parameters and read only identities the ranker already selected.
+        for (let offset = 0; offset < unique.length; offset += 250) {
+          signal?.throwIfAborted();
+          const batch = unique.slice(offset, offset + 250);
+          const rows = await this.all<{
+            source: string;
+            mediaType: SmartMediaType;
+            sourceId: string;
+            keywords: string;
+          }>(
+            `WITH wanted(source, mediaType, sourceId) AS (VALUES ${batch.map(() => '(?, ?, ?)').join(', ')})
+          SELECT w.source, w.mediaType, w.sourceId, k.keywords
+          FROM wanted w CROSS JOIN smart_documents d
+            ON d.source = w.source AND d.mediaType = w.mediaType AND d.sourceId = w.sourceId
+          CROSS JOIN smart_keywords k ON k.rowid = d.id`,
+            batch.flatMap(({ source, mediaType, sourceId }) => [
+              source,
+              mediaType,
+              sourceId,
+            ]),
+            connection
+          );
+          for (const row of rows)
+            result.set(
+              identity(row),
+              row.keywords ? row.keywords.split('\n') : []
+            );
+        }
+        return result;
+      },
+      signal,
+      true
+    );
+    signal?.throwIfAborted();
+    for (const document of documents) {
+      const keywords = hydrated.get(identity(document));
+      if (keywords) document.keywords = [...keywords];
+    }
+  }
+
   async getState(key: string): Promise<string | undefined> {
     return (
       await this.all<{ value: string }>(
