@@ -328,6 +328,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       const library = await getRepository(Media).find({
         select: { mediaType: true, tmdbId: true },
         where: [{ status: available }, { status4k: available }],
+        loadEagerRelations: false,
         order: { mediaAddedAt: 'DESC', id: 'DESC' },
         take: recommendationSeedLookback,
       });

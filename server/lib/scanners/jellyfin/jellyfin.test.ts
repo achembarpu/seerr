@@ -115,6 +115,12 @@ Object.defineProperty(TheMovieDb.prototype, 'getTvShowForScan', {
   configurable: true,
 });
 
+Object.defineProperty(TheMovieDb.prototype, 'getTvBasicDetails', {
+  value: async (args: { tvId: number; language?: string }) =>
+    getTvShowImpl(args),
+  configurable: true,
+});
+
 // both are assigned in the constructor, so the prototype stubs miss the
 // instance jellyfinFullScanner built when it was first imported
 for (const method of ['getTvShow', 'getTvShowForScan'] as const) {
