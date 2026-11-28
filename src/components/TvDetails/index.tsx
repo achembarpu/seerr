@@ -79,6 +79,7 @@ import {
 } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR from 'swr';
+import { buildSeasonLookups } from './seasonLookups';
 
 const messages = defineMessages('components.TvDetails', {
   firstAirDate: 'First Air Date',
@@ -165,6 +166,14 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
     () => sortCrewPriority(data?.credits.crew ?? []),
     [data]
   );
+  const seasonLookups = useMemo(
+    () =>
+      buildSeasonLookups(
+        data?.mediaInfo?.seasons ?? [],
+        data?.mediaInfo?.requests ?? []
+      ),
+    [data?.mediaInfo?.seasons, data?.mediaInfo?.requests]
+  );
 
   useEffect(() => {
     if (router.query.manage === '1') {
@@ -199,6 +208,17 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
   if (!data) {
     return <ErrorPage statusCode={404} />;
   }
+
+  const show4k =
+    settings.currentSettings.series4kEnabled &&
+    hasPermission(
+      [
+        Permission.MANAGE_REQUESTS,
+        Permission.REQUEST_4K,
+        Permission.REQUEST_4K_TV,
+      ],
+      { type: 'or' }
+    );
 
   const mediaLinks: PlayButtonLink[] = [];
 
@@ -842,52 +862,18 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                   season.seasonNumber !== 0
               )
               .map((season) => {
-                const show4k =
-                  settings.currentSettings.series4kEnabled &&
-                  hasPermission(
-                    [
-                      Permission.MANAGE_REQUESTS,
-                      Permission.REQUEST_4K,
-                      Permission.REQUEST_4K_TV,
-                    ],
-                    {
-                      type: 'or',
-                    }
-                  );
-                const mSeason = (data.mediaInfo?.seasons ?? []).find(
-                  (s) =>
-                    season.seasonNumber === s.seasonNumber &&
-                    s.status !== MediaStatus.UNKNOWN
+                const mSeason = seasonLookups.standardSeasons.get(
+                  season.seasonNumber
                 );
-                const mSeason4k = (data.mediaInfo?.seasons ?? []).find(
-                  (s) =>
-                    season.seasonNumber === s.seasonNumber &&
-                    s.status4k !== MediaStatus.UNKNOWN
+                const mSeason4k = seasonLookups.fourKSeasons.get(
+                  season.seasonNumber
                 );
-                const request = (data.mediaInfo?.requests ?? [])
-                  .filter(
-                    (r) =>
-                      !!r.seasons.find(
-                        (s) => s.seasonNumber === season.seasonNumber
-                      ) && !r.is4k
-                  )
-                  .sort(
-                    (a, b) =>
-                      new Date(b.createdAt).getTime() -
-                      new Date(a.createdAt).getTime()
-                  )[0];
-                const request4k = (data.mediaInfo?.requests ?? [])
-                  .filter(
-                    (r) =>
-                      !!r.seasons.find(
-                        (s) => s.seasonNumber === season.seasonNumber
-                      ) && r.is4k
-                  )
-                  .sort(
-                    (a, b) =>
-                      new Date(b.createdAt).getTime() -
-                      new Date(a.createdAt).getTime()
-                  )[0];
+                const request = seasonLookups.standardRequests.get(
+                  season.seasonNumber
+                )?.request;
+                const request4k = seasonLookups.fourKRequests.get(
+                  season.seasonNumber
+                )?.request;
 
                 if (season.episodeCount === 0) {
                   return null;
