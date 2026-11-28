@@ -6,6 +6,7 @@ import { MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
 import { Watchlist } from '@server/entity/Watchlist';
+import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { mapMovieDetails } from '@server/models/Movie';
 import { mapMovieResult } from '@server/models/Search';
@@ -16,12 +17,14 @@ const movieRoutes = Router();
 movieRoutes.get('/:id', async (req, res, next) => {
   const tmdb = new TheMovieDb();
   const requestedId = Number(req.params.id);
+  const language = (req.query.language as string) ?? req.locale;
+  const defaultLanguage = getSettings().main.locale || 'en';
 
   try {
     const [tmdbMovie, onUserWatchlist, requestedMedia] = await Promise.all([
       tmdb.getMovie({
         movieId: requestedId,
-        language: (req.query.language as string) ?? req.locale,
+        language,
       }),
       getRepository(Watchlist).exist({
         where: {
@@ -45,10 +48,13 @@ movieRoutes.get('/:id', async (req, res, next) => {
       onUserWatchlist
     );
 
-    // TMDB issue where it doesnt fallback to English when no overview is available in requested locale.
-    if (!data.overview) {
-      const tvEnglish = await tmdb.getMovie({ movieId: Number(req.params.id) });
-      data.overview = tvEnglish.overview;
+    // Only the overview is needed from the default locale, not its credits,
+    // trailers and other appended details.
+    if (!data.overview && (language ?? defaultLanguage) !== defaultLanguage) {
+      const fallback = await tmdb.getMovieSearchDetails({
+        movieId: requestedId,
+      });
+      data.overview = fallback.overview;
     }
 
     return res.status(200).json(data);
