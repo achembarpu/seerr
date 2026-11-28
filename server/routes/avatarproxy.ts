@@ -111,10 +111,6 @@ router.get('/:jellyfinUserId', async (req, res, next) => {
   try {
     const avatarImageCache = initAvatarImageProxy();
 
-    const userEtag = req.headers['if-none-match'];
-
-    const versionParam = req.query.v;
-
     const user = await getRepository(User).findOne({
       where: { jellyfinUserId: req.params.jellyfinUserId },
     });
@@ -139,20 +135,18 @@ router.get('/:jellyfinUserId', async (req, res, next) => {
       imageData = await avatarImageCache.getImage(fallbackUrl);
     }
 
-    if (userEtag && userEtag === `"${imageData.meta.etag}"` && !versionParam) {
-      return res.status(304).end();
-    }
-
-    res.writeHead(200, {
+    // Upstream ETags can be absent or reused for a different fallback image.
+    // Validate the bytes actually served, including for versioned avatar URLs.
+    const etag = computeImageHash(imageData.imageBuffer);
+    res.set({
       'Content-Type': `image/${imageData.meta.extension}`,
-      'Content-Length': imageData.imageBuffer.length,
       'Cache-Control': `public, max-age=${imageData.meta.curRevalidate}`,
-      ETag: `"${imageData.meta.etag}"`,
+      ETag: `"${etag}"`,
       'OS-Cache-Key': imageData.meta.cacheKey,
       'OS-Cache-Status': imageData.meta.cacheMiss ? 'MISS' : 'HIT',
     });
 
-    res.end(imageData.imageBuffer);
+    return res.send(imageData.imageBuffer);
   } catch (e) {
     logger.error('Failed to proxy avatar image', { errorMessage: e.message });
     if (!res.headersSent) {
