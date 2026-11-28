@@ -8,12 +8,10 @@ import StatusBadge from '@app/components/StatusBadge';
 import useDeepLinks from '@app/hooks/useDeepLinks';
 import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
+import useVisibleRequest from '@app/hooks/useVisibleRequest';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
-import {
-  getRequestDownloadStatus,
-  refreshIntervalHelper,
-} from '@app/utils/refreshIntervalHelper';
+import { getRequestDownloadStatus } from '@app/utils/refreshIntervalHelper';
 import {
   ArrowPathIcon,
   CheckIcon,
@@ -29,8 +27,7 @@ import type { MovieDetails } from '@server/models/Movie';
 import type { TvDetails } from '@server/models/Tv';
 import axios from 'axios';
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
-import { useInView } from 'react-intersection-observer';
+import { useState } from 'react';
 import { FormattedRelativeTime, useIntl } from 'react-intl';
 import useSWR, { mutate } from 'swr';
 
@@ -297,9 +294,8 @@ interface RequestItemProps {
 }
 
 const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
-  const { ref, inView } = useInView({
-    triggerOnce: true,
-  });
+  const { ref, inView, hasBeenVisible, requestData, revalidate } =
+    useVisibleRequest(request);
   const { addToast } = useToasts();
   const intl = useIntl();
   const { user, hasPermission } = useUser();
@@ -309,28 +305,8 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
       ? `/api/v1/movie/${request.media.tmdbId}`
       : `/api/v1/tv/${request.media.tmdbId}`;
   const { data: title, error } = useSWR<MovieDetails | TvDetails>(
-    inView ? url : null
+    inView || hasBeenVisible ? url : null
   );
-  const { data: requestData, mutate: revalidate } = useSWR<
-    NonFunctionProperties<MediaRequest>
-  >(`/api/v1/request/${request.id}`, {
-    fallbackData: request,
-    revalidateOnMount: false,
-    revalidateOnFocus: false,
-    revalidateOnReconnect: false,
-    refreshInterval: (latest) =>
-      refreshIntervalHelper(
-        {
-          downloadStatus: (latest ?? request).media.downloadStatus,
-          downloadStatus4k: (latest ?? request).media.downloadStatus4k,
-        },
-        15000
-      ),
-  });
-
-  useEffect(() => {
-    revalidate(request, false);
-  }, [request, revalidate]);
 
   const [isRetrying, setRetrying] = useState(false);
   const [updatingType, setUpdatingType] = useState<
@@ -416,10 +392,12 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
 
   if (!title || !requestData) {
     return (
-      <RequestItemError
-        requestData={requestData}
-        revalidateList={revalidateList}
-      />
+      <div ref={ref}>
+        <RequestItemError
+          requestData={requestData}
+          revalidateList={revalidateList}
+        />
+      </div>
     );
   }
 
@@ -431,7 +409,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
   );
 
   return (
-    <>
+    <div ref={ref}>
       <RequestModal
         show={showEditModal}
         tmdbId={request.media.tmdbId}
@@ -794,7 +772,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
             )}
         </div>
       </div>
-    </>
+    </div>
   );
 };
 

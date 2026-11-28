@@ -195,4 +195,76 @@ describe('Request List', () => {
     cy.tick(45000);
     cy.get('@finishedRequest.all').should('have.length', 1);
   });
+
+  it('pauses offscreen request polling and refreshes when a row returns', () => {
+    cy.clock(Date.now(), ['setTimeout', 'clearTimeout', 'Date']);
+    cy.viewport(1280, 600);
+    cy.fixture('requests.json').then((fixture) => {
+      const requests = Cypress._.cloneDeep(fixture);
+      requests.results = Array.from({ length: 10 }, (_, index) => {
+        const item = Cypress._.cloneDeep(fixture.results[0]);
+        item.id = 101 + index;
+        item.media.downloadStatus = [
+          {
+            mediaType: 'movie',
+            externalId: 1,
+            size: 1000,
+            sizeLeft: 500,
+            status: 'downloading',
+            timeLeft: '00:10:00',
+            estimatedCompletionTime: '2099-01-01T00:00:00.000Z',
+            title: 'Minions: The Rise of Gru',
+            downloadId: 'download-1',
+          },
+        ];
+        return item;
+      });
+      stubRequests(requests);
+      cy.visit('/requests');
+      cy.wait('@getRequests');
+      cy.contains('Minions: The Rise of Gru');
+      cy.tick(15000);
+      cy.wait('@getRequest');
+      cy.wait(300);
+      cy.get('@getRequest.all').then((calls) => {
+        expect(
+          calls.some((call) => call.request.url.endsWith('/110'))
+        ).to.equal(false);
+      });
+
+      cy.scrollTo('bottom');
+      cy.wait(300);
+      cy.tick(15000);
+      cy.get('@getRequest.all').should((calls) => {
+        expect(
+          calls.some((call) => call.request.url.endsWith('/110'))
+        ).to.equal(true);
+      });
+
+      cy.scrollTo('top');
+      cy.wait(300);
+      cy.get('@getRequest.all').then((calls) => {
+        const before = calls.filter((call) =>
+          call.request.url.endsWith('/110')
+        ).length;
+        cy.tick(30000);
+        cy.wait(300);
+        cy.get('@getRequest.all').then((later) => {
+          expect(
+            later.filter((call) => call.request.url.endsWith('/110')).length
+          ).to.equal(before);
+        });
+        cy.then(() => {
+          requests.results[9].media.downloadStatus = [];
+        });
+        cy.scrollTo('bottom');
+        cy.wait(300);
+        cy.get('@getRequest.all').should((later) => {
+          expect(
+            later.filter((call) => call.request.url.endsWith('/110')).length
+          ).to.equal(before + 1);
+        });
+      });
+    });
+  });
 });

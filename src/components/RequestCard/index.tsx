@@ -8,12 +8,10 @@ import StatusBadge from '@app/components/StatusBadge';
 import useDeepLinks from '@app/hooks/useDeepLinks';
 import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
+import useVisibleRequest from '@app/hooks/useVisibleRequest';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
-import {
-  getRequestDownloadStatus,
-  refreshIntervalHelper,
-} from '@app/utils/refreshIntervalHelper';
+import { getRequestDownloadStatus } from '@app/utils/refreshIntervalHelper';
 import { withProperties } from '@app/utils/typeHelpers';
 import {
   ArrowPathIcon,
@@ -29,8 +27,7 @@ import type { MovieDetails } from '@server/models/Movie';
 import type { TvDetails } from '@server/models/Tv';
 import axios from 'axios';
 import Link from 'next/link';
-import { useEffect, useRef, useState } from 'react';
-import { useInView } from 'react-intersection-observer';
+import { useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR, { mutate } from 'swr';
 
@@ -218,13 +215,8 @@ interface RequestCardProps {
 }
 
 const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
-  const { ref, inView } = useInView();
-  const [hasBeenVisible, setHasBeenVisible] = useState(false);
-  const wasVisible = useRef(false);
-  const hasEntered = useRef(false);
-  useEffect(() => {
-    if (inView) setHasBeenVisible(true);
-  }, [inView]);
+  const { ref, inView, hasBeenVisible, requestData, requestError, revalidate } =
+    useVisibleRequest(request);
   const intl = useIntl();
   const { user, hasPermission } = useUser();
   const { addToast } = useToasts();
@@ -241,51 +233,6 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
   const { data: title, error } = useSWR<MovieDetails | TvDetails>(
     inView || hasBeenVisible ? `${url}` : null
   );
-  const {
-    data: requestData,
-    error: requestError,
-    mutate: revalidate,
-  } = useSWR<NonFunctionProperties<MediaRequest>>(
-    `/api/v1/request/${request.id}`,
-    {
-      fallbackData: request,
-      revalidateOnMount: false,
-      revalidateOnFocus: false,
-      revalidateOnReconnect: false,
-      refreshInterval: (latest) =>
-        inView
-          ? refreshIntervalHelper(
-              {
-                downloadStatus: (latest ?? request).media.downloadStatus,
-                downloadStatus4k: (latest ?? request).media.downloadStatus4k,
-              },
-              15000
-            )
-          : 0,
-    }
-  );
-
-  const isDownloading = !!refreshIntervalHelper(
-    {
-      downloadStatus: (requestData ?? request).media.downloadStatus,
-      downloadStatus4k: (requestData ?? request).media.downloadStatus4k,
-    },
-    15000
-  );
-
-  useEffect(() => {
-    if (inView && !wasVisible.current) {
-      // A download may have finished while this card was offscreen.
-      if (hasEntered.current && isDownloading) void revalidate();
-      hasEntered.current = true;
-    }
-    wasVisible.current = inView;
-  }, [inView, isDownloading, revalidate]);
-
-  useEffect(() => {
-    revalidate(request, false);
-  }, [request, revalidate]);
-
   const { mediaUrl: plexUrl, mediaUrl4k: plexUrl4k } = useDeepLinks({
     mediaUrl: requestData?.media?.mediaUrl,
     mediaUrl4k: requestData?.media?.mediaUrl4k,
