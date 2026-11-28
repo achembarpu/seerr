@@ -1,13 +1,10 @@
 import TheMovieDb from '@server/api/themoviedb';
 import type {
-  TmdbMovieDetails,
   TmdbMovieResult,
-  TmdbPersonDetails,
   TmdbPersonResult,
   TmdbSearchMovieResponse,
   TmdbSearchMultiResponse,
   TmdbSearchTvResponse,
-  TmdbTvDetails,
   TmdbTvResult,
 } from '@server/api/themoviedb/interfaces';
 import {
@@ -15,11 +12,7 @@ import {
   mapPersonDetailsToResult,
   mapTvDetailsToResult,
 } from '@server/models/Search';
-import {
-  isMovie,
-  isMovieDetails,
-  isTvDetails,
-} from '@server/utils/typeHelpers';
+import { isMovie } from '@server/utils/typeHelpers';
 
 interface SearchProvider {
   pattern: RegExp;
@@ -47,39 +40,21 @@ searchProviders.push({
   search: async ({ id, language }) => {
     const tmdb = new TheMovieDb();
 
-    const moviePromise = tmdb.getMovie({ movieId: parseInt(id), language });
-    const tvShowPromise = tmdb.getTvShow({ tvId: parseInt(id), language });
-    const personPromise = tmdb.getPerson({ personId: parseInt(id), language });
-
     const responses = await Promise.allSettled([
-      moviePromise,
-      tvShowPromise,
-      personPromise,
+      tmdb
+        .getMovieSearchDetails({ movieId: parseInt(id), language })
+        .then(mapMovieDetailsToResult),
+      tmdb
+        .getTvSearchDetails({ tvId: parseInt(id), language })
+        .then(mapTvDetailsToResult),
+      tmdb
+        .getPerson({ personId: parseInt(id), language })
+        .then(mapPersonDetailsToResult),
     ]);
 
-    const successfulResponses = responses.filter(
-      (r) => r.status === 'fulfilled'
-    ) as (
-      | PromiseFulfilledResult<TmdbMovieDetails>
-      | PromiseFulfilledResult<TmdbTvDetails>
-      | PromiseFulfilledResult<TmdbPersonDetails>
-    )[];
-
-    const results: (TmdbMovieResult | TmdbTvResult | TmdbPersonResult)[] = [];
-
-    if (successfulResponses.length) {
-      results.push(
-        ...successfulResponses.map((r) => {
-          if (isMovieDetails(r.value)) {
-            return mapMovieDetailsToResult(r.value);
-          } else if (isTvDetails(r.value)) {
-            return mapTvDetailsToResult(r.value);
-          } else {
-            return mapPersonDetailsToResult(r.value);
-          }
-        })
-      );
-    }
+    const results = responses.flatMap((response) =>
+      response.status === 'fulfilled' ? [response.value] : []
+    );
 
     return {
       page: 1,
