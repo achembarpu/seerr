@@ -38,10 +38,10 @@ const IMDB_MAX_KEYS = 500;
 // Releases and commits, varying only by page size and branch.
 const GITHUB_MAX_KEYS = 16;
 
-// Watchlist item metadata, shared between users as the token is not part of the key.
+// Watchlist item metadata, scoped to the Plex account.
 const PLEX_TV_MAX_KEYS = 5000;
 
-// Keyed by auth token, so one key per Plex linked user.
+// One key per Plex account and watchlist page.
 const PLEX_WATCHLIST_MAX_KEYS = 500;
 
 // Several keys per show, holding the largest payloads of any tier as the extended
