@@ -33,6 +33,9 @@ export class PlexWatchHistory {
   @Column({ default: false })
   public failed: boolean;
 
+  @Column({ default: false })
+  public indexWithTmdb: boolean;
+
   @Column('simple-json')
   public titles: WatchedTitle[];
 }
