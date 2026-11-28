@@ -78,6 +78,10 @@ class TestExternalAPI extends ExternalAPI {
   public loadRolling(config?: AxiosRequestConfig, ttl = 300): Promise<Result> {
     return this.getRolling('/item', config, ttl);
   }
+
+  public send(config?: AxiosRequestConfig): Promise<Result> {
+    return this.post('/item', { value: 'same' }, config);
+  }
 }
 
 const barrier = () => {
@@ -91,6 +95,100 @@ const barrier = () => {
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe('External API request caching', () => {
+  it('shares rolling-cache misses with the same overridden base URL', async () => {
+    const cache = new TestCache();
+    const gate = barrier();
+    let calls = 0;
+    const loader: Loader = async () => {
+      calls++;
+      await gate.wait;
+      return { nested: { value: 'ok' } };
+    };
+    const clients = Array.from(
+      { length: 10 },
+      () => new TestExternalAPI(cache, loader)
+    );
+    const requests = clients.map((client) =>
+      client.loadRolling({ baseURL: 'https://discover.example.test' })
+    );
+    await nextTurn();
+    try {
+      assert.equal(calls, 1);
+    } finally {
+      gate.release();
+    }
+    await Promise.all(requests);
+  });
+
+  it('separates cached responses for different overridden base URLs', async () => {
+    const cache = new TestCache();
+    let calls = 0;
+    const client = new TestExternalAPI(cache, async (config) => ({
+      nested: { value: `${++calls}:${config.baseURL}` },
+    }));
+    const first = await client.load({ baseURL: 'https://first.example.test' });
+    const second = await client.load({
+      baseURL: 'https://second.example.test',
+    });
+    assert.equal(first.nested.value, '1:https://first.example.test');
+    assert.equal(second.nested.value, '2:https://second.example.test');
+    assert.equal(
+      (await client.load({ baseURL: 'https://first.example.test' })).nested
+        .value,
+      first.nested.value
+    );
+    assert.equal(calls, 2);
+  });
+
+  it('separates cached POST responses for different overridden base URLs', async () => {
+    const cache = new TestCache();
+    let calls = 0;
+    const client = new TestExternalAPI(cache, async (config) => ({
+      nested: { value: `${++calls}:${config.baseURL}` },
+    }));
+    const first = await client.send({ baseURL: 'https://first.example.test' });
+    const second = await client.send({
+      baseURL: 'https://second.example.test',
+    });
+    assert.equal(first.nested.value, '1:https://first.example.test');
+    assert.equal(second.nested.value, '2:https://second.example.test');
+    assert.equal(
+      (await client.send({ baseURL: 'https://first.example.test' })).nested
+        .value,
+      first.nested.value
+    );
+    assert.equal(calls, 2);
+  });
+
+  it('shares rolling refreshes for the same overridden base URL', async () => {
+    const cache = new TestCache();
+    const gate = barrier();
+    let calls = 0;
+    const client = new TestExternalAPI(cache, async () => {
+      calls++;
+      if (calls > 1) await gate.wait;
+      return { nested: { value: calls === 1 ? 'cached' : 'fresh' } };
+    });
+    const config = { baseURL: 'https://discover.example.test' };
+    await client.load(config);
+    const results = await Promise.all([
+      client.loadRolling(config),
+      client.loadRolling(config),
+    ]);
+    assert.deepEqual(
+      results.map((result) => result.nested.value),
+      ['cached', 'cached']
+    );
+    await nextTurn();
+    try {
+      assert.equal(calls, 2);
+    } finally {
+      gate.release();
+    }
+    await nextTurn();
+    assert.equal((await client.load(config)).nested.value, 'fresh');
+  });
+
   it('shares concurrent cold rolling-cache requests across clients', async () => {
     const cache = new TestCache();
     const gate = barrier();
@@ -127,8 +225,14 @@ describe('External API request caching', () => {
       return { nested: { value: 'ok' } };
     });
     const controller = new AbortController();
-    const cancelled = client.loadRolling({ signal: controller.signal });
-    const other = client.loadRolling({ signal: new AbortController().signal });
+    const cancelled = client.loadRolling({
+      baseURL: 'https://discover.example.test',
+      signal: controller.signal,
+    });
+    const other = client.loadRolling({
+      baseURL: 'https://discover.example.test',
+      signal: new AbortController().signal,
+    });
     await nextTurn();
     assert.equal(calls, 2);
     controller.abort();
