@@ -27,6 +27,69 @@ describe('Request List', () => {
     cy.intercept('GET', '/api/v1/tv/*').as('getTv');
   });
 
+  it('loads saved request filters without fetching the default page first', () => {
+    cy.fixture('requests.json').then(stubRequests);
+    cy.visit('/requests', {
+      onBeforeLoad(win) {
+        win.localStorage.setItem(
+          'rl-filter-settings',
+          JSON.stringify({
+            currentFilter: 'all',
+            currentSort: 'modified',
+            currentPageSize: 20,
+            currentSortDirection: 'asc',
+          })
+        );
+      },
+    });
+    cy.wait('@getRequests').its('request.url').should('include', 'filter=all');
+    cy.contains('Minions: The Rise of Gru');
+    cy.get('@getRequests.all')
+      .should('have.length', 1)
+      .then(([call]) => {
+        const query = new URL(call.request.url).searchParams;
+        expect(query.get('sort')).to.equal('modified');
+        expect(query.get('take')).to.equal('20');
+        expect(query.get('sortDirection')).to.equal('asc');
+      });
+  });
+
+  it('uses the navigation filter instead of the saved filter on its first request', () => {
+    cy.fixture('requests.json').then(stubRequests);
+    cy.visit('/requests?filter=approved', {
+      onBeforeLoad(win) {
+        win.localStorage.setItem(
+          'rl-filter-settings',
+          JSON.stringify({
+            currentFilter: 'all',
+            currentSort: 'added',
+            currentPageSize: 10,
+            currentSortDirection: 'desc',
+          })
+        );
+      },
+    });
+    cy.wait('@getRequests')
+      .its('request.url')
+      .should('include', 'filter=approved');
+    cy.contains('Minions: The Rise of Gru');
+    cy.get('@getRequests.all').should('have.length', 1);
+  });
+
+  it('loads the default filter if saved filters are malformed', () => {
+    cy.fixture('requests.json').then(stubRequests);
+    cy.visit('/requests', {
+      onBeforeLoad(win) {
+        win.localStorage.setItem('rl-filter-settings', '{');
+      },
+    });
+    cy.wait('@getRequests')
+      .its('request.url')
+      .should('include', 'filter=pending');
+    cy.contains('Minions: The Rise of Gru');
+    cy.get('@getRequests.all').should('have.length', 1);
+  });
+
   it('does not refetch each request on load', () => {
     cy.fixture('requests.json').then(stubRequests);
     visitRequests();

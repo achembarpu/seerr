@@ -66,6 +66,7 @@ const RequestList = () => {
   const [currentSortDirection, setCurrentSortDirection] =
     useState<SortDirection>('desc');
   const [currentPageSize, setCurrentPageSize] = useState<number>(10);
+  const [filtersReady, setFiltersReady] = useState(false);
 
   const page = router.query.page ? Number(router.query.page) : 1;
   const pageIndex = page - 1;
@@ -76,29 +77,37 @@ const RequestList = () => {
     error,
     mutate: revalidate,
   } = useSWR<RequestResultsResponse>(
-    `/api/v1/request?take=${currentPageSize}&skip=${
-      pageIndex * currentPageSize
-    }&filter=${currentFilter}&mediaType=${currentMediaType}&sort=${currentSort}&sortDirection=${currentSortDirection}${
-      router.pathname.startsWith('/profile')
-        ? `&requestedBy=${currentUser?.id}`
-        : router.query.userId
-          ? `&requestedBy=${router.query.userId}`
-          : ''
-    }`
+    filtersReady
+      ? `/api/v1/request?take=${currentPageSize}&skip=${
+          pageIndex * currentPageSize
+        }&filter=${currentFilter}&mediaType=${currentMediaType}&sort=${currentSort}&sortDirection=${currentSortDirection}${
+          router.pathname.startsWith('/profile')
+            ? `&requestedBy=${currentUser?.id}`
+            : router.query.userId
+              ? `&requestedBy=${router.query.userId}`
+              : ''
+        }`
+      : null
   );
 
   // Restore last set filter values on component mount
   useEffect(() => {
+    if (!router.isReady) return;
+
     const filterString = window.localStorage.getItem('rl-filter-settings');
 
     if (filterString) {
-      const filterSettings = JSON.parse(filterString);
+      try {
+        const filterSettings = JSON.parse(filterString);
 
-      setCurrentFilter(filterSettings.currentFilter);
-      setCurrentSort(filterSettings.currentSort);
-      setCurrentPageSize(filterSettings.currentPageSize);
-      if (['asc', 'desc'].includes(filterSettings.currentSortDirection)) {
-        setCurrentSortDirection(filterSettings.currentSortDirection);
+        setCurrentFilter(filterSettings.currentFilter);
+        setCurrentSort(filterSettings.currentSort);
+        setCurrentPageSize(filterSettings.currentPageSize);
+        if (['asc', 'desc'].includes(filterSettings.currentSortDirection)) {
+          setCurrentSortDirection(filterSettings.currentSortDirection);
+        }
+      } catch {
+        // Ignore a malformed saved value so the default filters still load.
       }
     }
 
@@ -106,10 +115,12 @@ const RequestList = () => {
     if (Object.values(Filter).includes(router.query.filter as Filter)) {
       setCurrentFilter(router.query.filter as Filter);
     }
-  }, [router.query.filter]);
+    setFiltersReady(true);
+  }, [router.isReady, router.query.filter]);
 
   // Set filter values to local storage any time they are changed
   useEffect(() => {
+    if (!filtersReady) return;
     window.localStorage.setItem(
       'rl-filter-settings',
       JSON.stringify({
@@ -121,6 +132,7 @@ const RequestList = () => {
       })
     );
   }, [
+    filtersReady,
     currentFilter,
     currentMediaType,
     currentSort,
