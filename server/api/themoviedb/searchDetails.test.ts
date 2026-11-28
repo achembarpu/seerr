@@ -3,6 +3,49 @@ import assert from 'node:assert/strict';
 import { describe, it, mock } from 'node:test';
 
 describe('TMDB search card lookups', () => {
+  for (const type of ['movie', 'tv'] as const) {
+    it(`fetches compact ${type} request metadata and reuses full details`, async (t) => {
+      const tmdb = new TheMovieDb();
+      const internal = tmdb as unknown as {
+        axios: { get: (url: string, config: unknown) => Promise<unknown> };
+      };
+      const get = t.mock.method(internal.axios, 'get', async () => ({
+        data: {
+          id: 9823421,
+          external_ids: { tvdb_id: 123 },
+          genres: [{ id: 1, name: 'Drama' }],
+          original_language: 'en',
+          keywords: type === 'movie' ? { keywords: [] } : { results: [] },
+          seasons: [{ season_number: 1, episode_count: 5 }],
+          videos: { results: [] },
+        },
+      }));
+      const loadRequest = (id: number) =>
+        type === 'movie'
+          ? tmdb.getMovieRequestDetails({ movieId: id, language: 'en' })
+          : tmdb.getTvRequestDetails({ tvId: id, language: 'en' });
+      const cold = await loadRequest(9823421);
+      assert.equal(cold.external_ids.tvdb_id, 123);
+      assert.deepEqual(get.mock.calls[0].arguments, [
+        `/${type}/9823421`,
+        {
+          params: {
+            language: 'en',
+            append_to_response: 'keywords,external_ids',
+          },
+        },
+      ]);
+      await loadRequest(9823421);
+      assert.equal(get.mock.callCount(), 1);
+
+      if (type === 'movie')
+        await tmdb.getMovie({ movieId: 9823422, language: 'en' });
+      else await tmdb.getTvShow({ tvId: 9823422, language: 'en' });
+      await loadRequest(9823422);
+      assert.equal(get.mock.callCount(), 2);
+    });
+  }
+
   it('uses basic details and keywords for cold TV ratings and provider lookups', async (t) => {
     const tmdb = new TheMovieDb();
     const internal = tmdb as unknown as {

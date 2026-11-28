@@ -14,6 +14,7 @@ import type {
   TmdbKeywordSearchResponse,
   TmdbLanguage,
   TmdbMovieDetails,
+  TmdbMovieRequestDetails,
   TmdbMovieSearchDetails,
   TmdbNetwork,
   TmdbPersonCombinedCredits,
@@ -27,6 +28,7 @@ import type {
   TmdbSmartMovieDetails,
   TmdbSmartTvDetails,
   TmdbTvDetails,
+  TmdbTvRequestDetails,
   TmdbTvScanDetails,
   TmdbTvSearchDetails,
   TmdbUpcomingMoviesResponse,
@@ -390,6 +392,27 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     );
   }
 
+  /** Load request-rule metadata without credits, trailers or provider data. */
+  public async getMovieRequestDetails({
+    movieId,
+    language = this.locale,
+  }: {
+    movieId: number;
+    language?: string;
+  }): Promise<TmdbMovieRequestDetails> {
+    return (
+      this.getCached<TmdbMovieDetails>(
+        `/movie/${movieId}`,
+        movieDetailsConfig(language)
+      ) ??
+      this.get<TmdbMovieRequestDetails>(
+        `/movie/${movieId}`,
+        { params: { language, append_to_response: 'keywords,external_ids' } },
+        43200
+      )
+    );
+  }
+
   /** Fetch only the fields needed for a search card. */
   public async getTvSearchDetails({
     tvId,
@@ -418,6 +441,28 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
         `/tv/${tvId}`,
         tvDetailsConfig(language, TV_DETAILS_APPEND_TO_RESPONSE, language)
       ) ?? this.getTvSearchDetails({ tvId, language })
+    );
+  }
+
+  /** Load request-rule metadata and seasons without full series details. */
+  public async getTvRequestDetails({
+    tvId,
+    language = this.locale,
+  }: {
+    tvId: number;
+    language?: string;
+  }): Promise<TmdbTvRequestDetails> {
+    return (
+      this.getCached<TmdbTvDetails>(
+        `/tv/${tvId}`,
+        tvDetailsConfig(language, TV_DETAILS_APPEND_TO_RESPONSE, language)
+      ) ??
+      this.getTvShowDetails<TmdbTvRequestDetails>({
+        tvId,
+        language,
+        appendToResponse: 'keywords,external_ids',
+        ttl: TV_DETAILS_TTL,
+      })
     );
   }
 

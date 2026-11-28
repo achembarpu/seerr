@@ -1,7 +1,7 @@
 import TheMovieDb from '@server/api/themoviedb';
 import type {
-  TmdbMovieDetails,
-  TmdbTvDetails,
+  TmdbMovieRequestDetails,
+  TmdbTvRequestDetails,
 } from '@server/api/themoviedb/interfaces';
 import { MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
@@ -93,12 +93,12 @@ overrideRuleRoutes.post<
   async (req, res, next) => {
     try {
       const tmdb = new TheMovieDb();
-      let tmdbMedia: TmdbMovieDetails | TmdbTvDetails;
+      let tmdbMedia: TmdbMovieRequestDetails | TmdbTvRequestDetails;
       try {
         tmdbMedia =
           req.body.mediaType === MediaType.MOVIE
-            ? await tmdb.getMovie({ movieId: req.body.tmdbId })
-            : await tmdb.getTvShow({ tvId: req.body.tmdbId });
+            ? await tmdb.getMovieRequestDetails({ movieId: req.body.tmdbId })
+            : await tmdb.getTvRequestDetails({ tvId: req.body.tmdbId });
       } catch {
         return next({ status: 404, message: 'Media not found' });
       }
