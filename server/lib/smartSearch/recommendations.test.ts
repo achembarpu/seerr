@@ -915,6 +915,66 @@ it('recovers a sparse title whose synopsis expresses the seed’s distinctive co
   assert.equal(matches[0].topics, undefined);
 });
 
+it('does not treat distant incidental words as a shared compound premise', () => {
+  const seed = {
+    document: document('dynasty', { keywords: ['media empire'] }),
+    vector: quantize([1, 0]),
+  };
+  const close = document('related business', {
+    overview: 'A family owns media outlets and fights to control its empire.',
+  });
+  const distant = document('unrelated mentions', {
+    overview: `A media reporter follows a family. ${'A separate story unfolds. '.repeat(12)} The ancient empire falls.`,
+  });
+  const pool = {
+    seed,
+    recency: 1,
+    remote: [],
+    local: [
+      { document: close, score: 0.51 },
+      { document: distant, score: 0.55 },
+    ],
+    lexical: [
+      { document: close, score: 0.93 },
+      { document: distant, score: 0.93 },
+    ],
+  };
+  const matches = rankRecommendationPools([pool], new Map(), 2, [], 'similar');
+  assert.equal(matches[0].document.sourceId, 'related business');
+  assert.ok(
+    matches.some(({ document }) => document.sourceId === 'unrelated mentions')
+  );
+});
+
+it('prefers same-format near ties while allowing stronger cross-format stories', () => {
+  const seed = {
+    document: document('series seed', { mediaType: 'tv' }),
+    vector: quantize([1, 0]),
+  };
+  const series = document('series', { mediaType: 'tv' });
+  const movie = document('movie');
+  const ranked = (movieScore: number) =>
+    rankRecommendationPools(
+      [
+        {
+          seed,
+          recency: 1,
+          remote: [],
+          local: [
+            { document: series, score: 0.6 },
+            { document: movie, score: movieScore },
+          ],
+        },
+      ],
+      new Map(),
+      2,
+      [],
+      'similar'
+    );
+  assert.equal(ranked(0.605)[0].document.sourceId, 'series');
+  assert.equal(ranked(0.65)[0].document.sourceId, 'movie');
+});
+
 it('uses tone to separate weak neighbors without suppressing corroborated drama', () => {
   const seed = {
     document: document('seed', {

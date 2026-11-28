@@ -294,6 +294,33 @@ function plotSupport(
 
 const adaptationTopic = (topic: string) => /^based on /iu.test(topic);
 
+/** Require topic words to occur near one another, even if not as a phrase. */
+function containsNearbyTopic(words: string[], terms: string[]): boolean {
+  const wanted = new Set(terms);
+  const counts = new Map<string, number>();
+  let found = 0;
+  for (let i = 0; i < words.length; i++) {
+    const added = words[i];
+    if (wanted.has(added)) {
+      const count = counts.get(added) ?? 0;
+      counts.set(added, count + 1);
+      if (!count) found++;
+    }
+    if (i >= 20) {
+      const removed = words[i - 20];
+      const count = counts.get(removed);
+      if (count !== undefined) {
+        if (count === 1) {
+          counts.delete(removed);
+          found--;
+        } else counts.set(removed, count - 1);
+      }
+    }
+    if (found === wanted.size) return true;
+  }
+  return false;
+}
+
 function topicFrequency(matches: SmartMatch[]): Map<string, number> {
   const frequency = new Map<string, number>();
   for (const { topics } of matches)
@@ -514,11 +541,11 @@ function scoreRecommendationPools(
           !labels.length &&
           seedTopics.length
         ) {
-          const synopsis = new Set(
-            titleWords(normalizeTitle(document.overview)).trim().split(' ')
-          );
+          const synopsis = titleWords(normalizeTitle(document.overview))
+            .trim()
+            .split(' ');
           for (const { terms, specificity } of seedTopics)
-            if (terms.every((term) => synopsis.has(term)))
+            if (containsNearbyTopic(synopsis, terms))
               synopsisSupport = Math.max(synopsisSupport, specificity);
         }
         const plotBonus =
