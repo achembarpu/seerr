@@ -146,6 +146,15 @@ interface DiscoverTvOptions {
 
 const TV_DETAILS_TTL = 43200;
 
+const movieDetailsConfig = (language: string) => ({
+  params: {
+    language,
+    append_to_response:
+      'credits,external_ids,videos,keywords,release_dates,watch/providers',
+    include_video_language: language,
+  },
+});
+
 // Scan lookups read an entry once and never again.
 const SCAN_TTL = 900;
 
@@ -351,6 +360,22 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     );
   }
 
+  /** Reuse full details when available, otherwise fetch the smaller response. */
+  public async getMovieRatingsDetails({
+    movieId,
+    language = this.locale,
+  }: {
+    movieId: number;
+    language?: string;
+  }): Promise<TmdbMovieSearchDetails> {
+    return (
+      this.getCached<TmdbMovieDetails>(
+        `/movie/${movieId}`,
+        movieDetailsConfig(language)
+      ) ?? this.getMovieSearchDetails({ movieId, language })
+    );
+  }
+
   /** Fetch only the fields needed for a search card. */
   public async getTvSearchDetails({
     tvId,
@@ -376,14 +401,7 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     try {
       const data = await this.get<TmdbMovieDetails>(
         `/movie/${movieId}`,
-        {
-          params: {
-            language,
-            append_to_response:
-              'credits,external_ids,videos,keywords,release_dates,watch/providers',
-            include_video_language: language,
-          },
-        },
+        movieDetailsConfig(language),
         43200
       );
 

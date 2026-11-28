@@ -230,6 +230,19 @@ class ExternalAPI {
     this.cache?.del(cacheKey);
   }
 
+  protected getCached<T>(
+    endpoint: string,
+    config?: AxiosRequestConfig
+  ): T | undefined {
+    return this.cache?.get<T>(
+      this.serializeCacheKey(
+        endpoint,
+        { ...config?.params, headers: config?.headers },
+        config?.baseURL
+      )
+    );
+  }
+
   private serializeCacheKey(
     endpoint: string,
     options?: Record<string, unknown>,

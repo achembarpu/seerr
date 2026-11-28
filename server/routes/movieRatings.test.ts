@@ -9,8 +9,13 @@ import movieRoutes from './movie';
 
 describe('GET /movie/:id/ratingscombined', () => {
   it('fetches IMDb and Rotten Tomatoes ratings concurrently', async (t) => {
-    t.mock.method(
-      ExternalAPI.prototype as unknown as { get: () => Promise<unknown> },
+    const movieLookup = t.mock.method(
+      ExternalAPI.prototype as unknown as {
+        get: (
+          url: string,
+          config: { params: Record<string, unknown> }
+        ) => Promise<unknown>;
+      },
       'get',
       async () => ({
         id: 1,
@@ -56,6 +61,12 @@ describe('GET /movie/:id/ratingscombined', () => {
 
     assert.strictEqual(res.status, 200);
     assert.strictEqual(maxInFlight, 2);
+    const [url, config] = movieLookup.mock.calls[0].arguments as unknown as [
+      string,
+      { params: Record<string, unknown> },
+    ];
+    assert.equal(url, '/movie/1');
+    assert.ok(!('append_to_response' in config.params));
     assert.strictEqual(res.body.rt.criticsScore, 80);
     assert.strictEqual(res.body.imdb.criticsScore, 8);
   });
