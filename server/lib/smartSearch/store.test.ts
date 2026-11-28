@@ -136,6 +136,101 @@ it('keeps text postings intact across metadata updates and publishes changed tex
   }
 });
 
+it('hydrates authoritative keyword sidecars by full identity without changing stored data', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const vector = quantize([1, 0]);
+  await store.upsertBatch(
+    [
+      doc('1', { keywords: ['old'] }),
+      doc('2'),
+      doc('3', { keywords: ['stale'] }),
+      doc('4'),
+      doc('1', { source: 'other', keywords: ['other provider'] }),
+      doc('1', { mediaType: 'tv', keywords: ['tv genre'] }),
+    ].map((document) => ({ document, vector }))
+  );
+  await store.setKeywords('tmdb', 'movie', '1', ['new theme']);
+  await store.setKeywords('tmdb', 'movie', '2', ['previously missing']);
+  await store.setKeywords('tmdb', 'movie', '3', []);
+  const version = await store.documentVersion();
+  const candidates = [
+    doc('1', { keywords: ['old'] }),
+    doc('1'),
+    doc('2'),
+    doc('3', { keywords: ['stale'] }),
+    doc('4', { keywords: ['unverified'] }),
+    doc('5', { keywords: ['unindexed'] }),
+    doc('1', { source: 'other' }),
+    doc('1', { mediaType: 'tv' }),
+  ];
+  await store.hydrateKeywords(candidates);
+  assert.deepEqual(
+    candidates.map(({ keywords }) => keywords),
+    [
+      ['new theme'],
+      ['new theme'],
+      ['previously missing'],
+      [],
+      ['unverified'],
+      ['unindexed'],
+      ['other provider'],
+      ['tv genre'],
+    ]
+  );
+  assert.equal(await store.documentVersion(), version);
+  assert.deepEqual(
+    (await store.find('tmdb', 'movie', '1'))?.document.keywords,
+    ['new theme']
+  );
+});
+
+it('batches and deduplicates keyword hydration, leaving candidates unchanged on cancellation', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const vector = quantize([1, 0]);
+  const candidates = Array.from({ length: 260 }, (_, index) =>
+    doc(String(index + 1))
+  );
+  for (let offset = 0; offset < candidates.length; offset += 100)
+    await store.upsertBatch(
+      candidates.slice(offset, offset + 100).map((document) => ({
+        document: { ...document, keywords: ['known'] },
+        vector,
+      }))
+    );
+  candidates.push(doc('1'));
+  const internal = store as unknown as VersionTestInternals;
+  const original = internal.all.bind(store);
+  const sizes: number[] = [];
+  internal.all = async (sql, params, db) => {
+    if (sql.startsWith('WITH wanted(source, mediaType, sourceId)'))
+      sizes.push((params?.length ?? 0) / 3);
+    return original(sql, params, db);
+  };
+  await store.hydrateKeywords(candidates);
+  assert.deepEqual(sizes, [250, 10]);
+  assert.ok(candidates.every(({ keywords }) => keywords?.[0] === 'known'));
+
+  const untouched = candidates.map((candidate) => ({
+    ...candidate,
+    keywords: ['before'],
+  }));
+  const controller = new AbortController();
+  internal.all = async (sql, params, db) => {
+    const result = await original(sql, params, db);
+    if (sql.startsWith('WITH wanted(source, mediaType, sourceId)'))
+      controller.abort();
+    return result;
+  };
+  await assert.rejects(store.hydrateKeywords(untouched, controller.signal), {
+    name: 'AbortError',
+  });
+  assert.ok(untouched.every(({ keywords }) => keywords?.[0] === 'before'));
+});
+
 it('withholds document versions throughout overlapping local writes, including failures', async () => {
   const { directory, store } = await versionTestStore();
   try {
