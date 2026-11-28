@@ -5,10 +5,12 @@ import { User } from '@server/entity/User';
 import { getSettings } from '@server/lib/settings';
 import userRoutes from '@server/routes/user';
 import express from 'express';
+import * as OpenApiValidator from 'express-openapi-validator';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import path from 'node:path';
 import { after, before, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import request from 'supertest';
@@ -39,6 +41,20 @@ app.use((req, _res, next) => {
   next();
 });
 app.use('/user', userRoutes);
+const validatedApp = express();
+validatedApp.use(express.json());
+validatedApp.use((req, _res, next) => {
+  req.user = { id: Number(req.header('test-user')) } as User;
+  next();
+});
+validatedApp.use(
+  OpenApiValidator.middleware({
+    apiSpec: path.resolve('seerr-api.yml'),
+    validateRequests: true,
+    validateSecurity: false,
+  })
+);
+validatedApp.use('/api/v1/user', userRoutes);
 
 const statusUrl = (userId: number) =>
   `/user/${userId}/settings/plex-watch-history`;
@@ -199,13 +215,18 @@ it('requires the user’s own opt-in, imports 90 days and advances an incrementa
     assert.equal(userId, viewer.id);
     scheduled++;
   });
-  await request(app)
-    .put(indexingUrl)
+  await request(validatedApp)
+    .put(`/api/v1${indexingUrl}`)
     .set('test-user', '1')
     .send({ enabled: true })
     .expect(403);
-  await request(app)
-    .put(indexingUrl)
+  await request(validatedApp)
+    .put(`/api/v1${indexingUrl}`)
+    .set('test-user', String(viewer.id))
+    .send({ enabled: 'yes' })
+    .expect(400);
+  await request(validatedApp)
+    .put(`/api/v1${indexingUrl}`)
     .set('test-user', String(viewer.id))
     .send({ enabled: true })
     .expect(200);
