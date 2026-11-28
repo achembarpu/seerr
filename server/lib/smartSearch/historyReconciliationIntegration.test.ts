@@ -11,7 +11,7 @@ import { SmartSearchService } from './service';
 import { SmartStore } from './store';
 import type { MetadataSource } from './types';
 
-it('indexes a watched title only after its owner opts in', async () => {
+it('requires the owner’s opt-in and honors manual refresh', async () => {
   await dataSource.initialize();
   const settings = getSettings();
   const oldInterval = settings.main.smartSearchRefreshInterval;
@@ -22,6 +22,7 @@ it('indexes a watched title only after its owner opts in', async () => {
   settings.plex.machineId = 'test-server';
   const store = new SmartStore(':memory:');
   const calls: string[] = [];
+  let manualRefresh = false;
   const source: MetadataSource = {
     id: 'tmdb',
     async fetchOne(type, id) {
@@ -45,6 +46,7 @@ it('indexes a watched title only after its owner opts in', async () => {
       throw new Error('Unexpected catalog scan');
     },
     async fetchChanges() {
+      if (manualRefresh) return { ids: [], totalPages: 0 };
       throw new Error('Unexpected catalog refresh');
     },
   };
@@ -103,6 +105,30 @@ it('indexes a watched title only after its owner opts in', async () => {
       await delay(10);
     assert.deepEqual(calls, ['movie:77']);
     assert.ok(await store.find('tmdb', 'movie', '77'));
+    await plexWatchHistory.setIndexWithTmdb(7, false);
+    await getRepository(PlexWatchHistory).update(
+      { userId: 7 },
+      {
+        titles: [
+          { type: 'movie', id: '78', viewedAt: Math.floor(Date.now() / 1000) },
+        ],
+      }
+    );
+    settings.main.smartSearchRefreshInterval = 'manual';
+    service.reconfigure();
+    assert.equal(await plexWatchHistory.setIndexWithTmdb(7, true), true);
+    await delay(100);
+    assert.deepEqual(calls, ['movie:77']);
+    manualRefresh = true;
+    assert.equal(service.refreshNow(), true);
+    for (
+      let attempt = 0;
+      attempt < 200 && (calls.length < 2 || service.status().indexing);
+      attempt++
+    )
+      await delay(10);
+    assert.deepEqual(calls, ['movie:77', 'movie:78']);
+    assert.ok(await store.find('tmdb', 'movie', '78'));
   } finally {
     await service.close();
     settings.main.smartSearchRefreshInterval = oldInterval;
