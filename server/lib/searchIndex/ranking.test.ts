@@ -8,6 +8,23 @@ import {
 } from './ranking';
 
 describe('title similarity cache', () => {
+  it('keeps one-word and exact-word ranking scores', () => {
+    for (const [query, title, expected] of [
+      ['matrix', 'matrik', 0.888888888888889],
+      ['matrix', 'movie matrix', 0.94],
+      ['matrix', 'matricide', 0.7962962962962963],
+      ['kiyomi', 'kiyomiwa', 0.9166666666666666],
+      ['кино', 'кинa', 0.8333333333333334],
+      ['élan', 'élans', 0.9333333333333332],
+    ] as const) {
+      assert.equal(prepareTitleSimilarity(query)(title), expected);
+      assert.equal(
+        prepareTitleSimilarity(query, new TitleSimilarityCache())(title),
+        expected
+      );
+    }
+  });
+
   it('preserves scores across queries, scripts and evictions', () => {
     const cache = new TitleSimilarityCache(3);
     const queries = [
