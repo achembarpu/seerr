@@ -33,15 +33,27 @@ const ImageFader: ForwardRefRenderFunction<HTMLDivElement, ImageFaderProps> = (
       return;
     }
 
-    const interval = setInterval(() => {
-      setIndex(({ activeIndex }) => ({
-        activeIndex: (activeIndex + 1) % imageCount,
-        previousIndex: activeIndex % imageCount,
-      }));
-    }, rotationSpeed);
+    let interval: ReturnType<typeof setInterval> | undefined;
+    const updateVisibility = () => {
+      if (document.hidden) {
+        clearInterval(interval);
+        interval = undefined;
+      } else if (interval === undefined) {
+        interval = setInterval(() => {
+          setIndex(({ activeIndex }) => ({
+            activeIndex: (activeIndex + 1) % imageCount,
+            previousIndex: activeIndex % imageCount,
+          }));
+        }, rotationSpeed);
+      }
+    };
+
+    document.addEventListener('visibilitychange', updateVisibility);
+    updateVisibility();
 
     return () => {
       clearInterval(interval);
+      document.removeEventListener('visibilitychange', updateVisibility);
     };
   }, [imageCount, rotationSpeed]);
 
