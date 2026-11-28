@@ -1,5 +1,5 @@
 import type { BlocklistModalProps } from '@app/components/BlocklistModal';
-import Modal from '@app/components/Common/Modal';
+import LoadingModal from '@app/components/Common/LoadingModal';
 import { Transition } from '@headlessui/react';
 import { lazy, Suspense, useEffect, useState } from 'react';
 
@@ -18,7 +18,7 @@ const DeferredBlocklistModal = (props: BlocklistModalProps) => {
     <Suspense
       fallback={
         <Transition show={props.show}>
-          <Modal loading onCancel={props.onCancel} />
+          <LoadingModal />
         </Transition>
       }
     >
