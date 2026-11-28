@@ -69,30 +69,40 @@ class ImageProxy {
     const cacheIndex = await ImageProxy.cacheIndexes.get(key);
 
     try {
-      const files = await promises.readdir(cacheDirectory);
+      const files = await promises.readdir(cacheDirectory, {
+        withFileTypes: true,
+      });
+      const directories = files.filter((file) => file.isDirectory());
+      let next = 0;
+      let firstError: unknown;
+      const cleanEntries = async () => {
+        while (next < directories.length) {
+          const file = directories[next++];
+          const filePath = path.join(cacheDirectory, file.name);
+          try {
+            const imageFiles = await promises.readdir(filePath);
+            for (const imageFile of imageFiles) {
+              const [, expireAtSt] = imageFile.split('.');
+              const expireAt = Number(expireAtSt);
 
-      for (const file of files) {
-        const filePath = path.join(cacheDirectory, file);
-        const stat = await promises.lstat(filePath);
-
-        if (stat.isDirectory()) {
-          const imageFiles = await promises.readdir(filePath);
-
-          for (const imageFile of imageFiles) {
-            const [, expireAtSt] = imageFile.split('.');
-            const expireAt = Number(expireAtSt);
-            const now = Date.now();
-
-            if (now > expireAt) {
-              await promises.rm(path.join(filePath), {
-                recursive: true,
-              });
-              cacheIndex?.delete(file);
-              deletedImages += 1;
+              if (Date.now() > expireAt) {
+                await promises.rm(filePath, { recursive: true });
+                cacheIndex?.delete(file.name);
+                deletedImages += 1;
+                break;
+              }
             }
+          } catch (e) {
+            // Eviction or another cleanup can remove an entry mid-scan.
+            if (e.code !== 'ENOENT') firstError ??= e;
           }
         }
-      }
+      };
+      // Bound cleanup's filesystem work so it can share the thread pool.
+      await Promise.all(
+        Array.from({ length: Math.min(2, directories.length) }, cleanEntries)
+      );
+      if (firstError) throw firstError;
     } catch (e) {
       if (e.code === 'ENOENT') {
         return;
