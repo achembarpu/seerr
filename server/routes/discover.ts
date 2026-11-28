@@ -62,6 +62,18 @@ export const createTmdbWithBlocklistSettings = (): TheMovieDb => {
 
 const discoverRoutes = Router();
 
+const getKeywordData = async (tmdb: TheMovieDb, keywords?: string) => {
+  if (!keywords) return [];
+  const results = await Promise.all(
+    keywords
+      .split(',')
+      .map((keywordId) =>
+        tmdb.getKeywordDetails({ keywordId: Number(keywordId) })
+      )
+  );
+  return results.filter((keyword): keyword is TmdbKeyword => keyword !== null);
+};
+
 const QueryFilterOptions = z.object({
   page: z.coerce.string().optional(),
   primaryReleaseDateGte: z.coerce.string().optional(),
@@ -110,34 +122,37 @@ discoverRoutes.get('/movies', async (req, res, next) => {
     const keywords = query.keywords;
     const excludeKeywords = query.excludeKeywords;
 
-    const data = await tmdb.getDiscoverMovies({
-      page: Number(query.page),
-      sortBy: query.sortBy,
-      language: req.locale ?? query.language,
-      originalLanguage: query.language,
-      genre: query.genre,
-      studio: query.studio,
-      primaryReleaseDateLte: query.primaryReleaseDateLte
-        ? new Date(query.primaryReleaseDateLte).toISOString().split('T')[0]
-        : undefined,
-      primaryReleaseDateGte: query.primaryReleaseDateGte
-        ? new Date(query.primaryReleaseDateGte).toISOString().split('T')[0]
-        : undefined,
-      keywords,
-      excludeKeywords,
-      withRuntimeGte: query.withRuntimeGte,
-      withRuntimeLte: query.withRuntimeLte,
-      voteAverageGte: query.voteAverageGte,
-      voteAverageLte: query.voteAverageLte,
-      voteCountGte: query.voteCountGte,
-      voteCountLte: query.voteCountLte,
-      watchProviders: query.watchProviders,
-      watchRegion: query.watchRegion,
-      certification: query.certification,
-      certificationGte: query.certificationGte,
-      certificationLte: query.certificationLte,
-      certificationCountry: query.certificationCountry,
-    });
+    const [data, keywordData] = await Promise.all([
+      tmdb.getDiscoverMovies({
+        page: Number(query.page),
+        sortBy: query.sortBy,
+        language: req.locale ?? query.language,
+        originalLanguage: query.language,
+        genre: query.genre,
+        studio: query.studio,
+        primaryReleaseDateLte: query.primaryReleaseDateLte
+          ? new Date(query.primaryReleaseDateLte).toISOString().split('T')[0]
+          : undefined,
+        primaryReleaseDateGte: query.primaryReleaseDateGte
+          ? new Date(query.primaryReleaseDateGte).toISOString().split('T')[0]
+          : undefined,
+        keywords,
+        excludeKeywords,
+        withRuntimeGte: query.withRuntimeGte,
+        withRuntimeLte: query.withRuntimeLte,
+        voteAverageGte: query.voteAverageGte,
+        voteAverageLte: query.voteAverageLte,
+        voteCountGte: query.voteCountGte,
+        voteCountLte: query.voteCountLte,
+        watchProviders: query.watchProviders,
+        watchRegion: query.watchRegion,
+        certification: query.certification,
+        certificationGte: query.certificationGte,
+        certificationLte: query.certificationLte,
+        certificationCountry: query.certificationCountry,
+      }),
+      getKeywordData(tmdb, keywords),
+    ]);
 
     const media = await Media.getRelatedMedia(
       req.user,
@@ -147,21 +162,6 @@ discoverRoutes.get('/movies', async (req, res, next) => {
       })),
       { includeActiveRequest: true }
     );
-
-    let keywordData: TmdbKeyword[] = [];
-    if (keywords) {
-      const splitKeywords = keywords.split(',');
-
-      const keywordResults = await Promise.all(
-        splitKeywords.map(async (keywordId) => {
-          return await tmdb.getKeywordDetails({ keywordId: Number(keywordId) });
-        })
-      );
-
-      keywordData = keywordResults.filter(
-        (keyword): keyword is TmdbKeyword => keyword !== null
-      );
-    }
 
     return res.status(200).json({
       page: data.page,
@@ -318,13 +318,14 @@ discoverRoutes.get<{ studioId: string }>(
     const tmdb = createTmdbWithRegionLanguage(req.user);
 
     try {
-      const studio = await tmdb.getStudio(Number(req.params.studioId));
-
-      const data = await tmdb.getDiscoverMovies({
-        page: Number(req.query.page),
-        language: (req.query.language as string) ?? req.locale,
-        studio: req.params.studioId as string,
-      });
+      const [studio, data] = await Promise.all([
+        tmdb.getStudio(Number(req.params.studioId)),
+        tmdb.getDiscoverMovies({
+          page: Number(req.query.page),
+          language: (req.query.language as string) ?? req.locale,
+          studio: req.params.studioId as string,
+        }),
+      ]);
 
       const media = await Media.getRelatedMedia(
         req.user,
@@ -422,35 +423,38 @@ discoverRoutes.get('/tv', async (req, res, next) => {
     const query = TvApiQuerySchema.parse(req.query);
     const keywords = query.keywords;
     const excludeKeywords = query.excludeKeywords;
-    const data = await tmdb.getDiscoverTv({
-      page: Number(query.page),
-      sortBy: query.sortBy,
-      language: req.locale ?? query.language,
-      genre: query.genre,
-      network: query.network ? Number(query.network) : undefined,
-      firstAirDateLte: query.firstAirDateLte
-        ? new Date(query.firstAirDateLte).toISOString().split('T')[0]
-        : undefined,
-      firstAirDateGte: query.firstAirDateGte
-        ? new Date(query.firstAirDateGte).toISOString().split('T')[0]
-        : undefined,
-      originalLanguage: query.language,
-      keywords,
-      excludeKeywords,
-      withRuntimeGte: query.withRuntimeGte,
-      withRuntimeLte: query.withRuntimeLte,
-      voteAverageGte: query.voteAverageGte,
-      voteAverageLte: query.voteAverageLte,
-      voteCountGte: query.voteCountGte,
-      voteCountLte: query.voteCountLte,
-      watchProviders: query.watchProviders,
-      watchRegion: query.watchRegion,
-      withStatus: query.status,
-      certification: query.certification,
-      certificationGte: query.certificationGte,
-      certificationLte: query.certificationLte,
-      certificationCountry: query.certificationCountry,
-    });
+    const [data, keywordData] = await Promise.all([
+      tmdb.getDiscoverTv({
+        page: Number(query.page),
+        sortBy: query.sortBy,
+        language: req.locale ?? query.language,
+        genre: query.genre,
+        network: query.network ? Number(query.network) : undefined,
+        firstAirDateLte: query.firstAirDateLte
+          ? new Date(query.firstAirDateLte).toISOString().split('T')[0]
+          : undefined,
+        firstAirDateGte: query.firstAirDateGte
+          ? new Date(query.firstAirDateGte).toISOString().split('T')[0]
+          : undefined,
+        originalLanguage: query.language,
+        keywords,
+        excludeKeywords,
+        withRuntimeGte: query.withRuntimeGte,
+        withRuntimeLte: query.withRuntimeLte,
+        voteAverageGte: query.voteAverageGte,
+        voteAverageLte: query.voteAverageLte,
+        voteCountGte: query.voteCountGte,
+        voteCountLte: query.voteCountLte,
+        watchProviders: query.watchProviders,
+        watchRegion: query.watchRegion,
+        withStatus: query.status,
+        certification: query.certification,
+        certificationGte: query.certificationGte,
+        certificationLte: query.certificationLte,
+        certificationCountry: query.certificationCountry,
+      }),
+      getKeywordData(tmdb, keywords),
+    ]);
 
     const media = await Media.getRelatedMedia(
       req.user,
@@ -460,21 +464,6 @@ discoverRoutes.get('/tv', async (req, res, next) => {
       })),
       { includeActiveRequest: true }
     );
-
-    let keywordData: TmdbKeyword[] = [];
-    if (keywords) {
-      const splitKeywords = keywords.split(',');
-
-      const keywordResults = await Promise.all(
-        splitKeywords.map(async (keywordId) => {
-          return await tmdb.getKeywordDetails({ keywordId: Number(keywordId) });
-        })
-      );
-
-      keywordData = keywordResults.filter(
-        (keyword): keyword is TmdbKeyword => keyword !== null
-      );
-    }
 
     return res.status(200).json({
       page: data.page,
@@ -630,13 +619,14 @@ discoverRoutes.get<{ networkId: string }>(
     const tmdb = createTmdbWithRegionLanguage(req.user);
 
     try {
-      const network = await tmdb.getNetwork(Number(req.params.networkId));
-
-      const data = await tmdb.getDiscoverTv({
-        page: Number(req.query.page),
-        language: (req.query.language as string) ?? req.locale,
-        network: Number(req.params.networkId),
-      });
+      const [network, data] = await Promise.all([
+        tmdb.getNetwork(Number(req.params.networkId)),
+        tmdb.getDiscoverTv({
+          page: Number(req.query.page),
+          language: (req.query.language as string) ?? req.locale,
+          network: Number(req.params.networkId),
+        }),
+      ]);
 
       const media = await Media.getRelatedMedia(
         req.user,

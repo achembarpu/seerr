@@ -264,19 +264,6 @@ app
         validateRequests: true,
       })
     );
-    /**
-     * This is a workaround to convert dates to strings before they are validated by
-     * OpenAPI validator. Otherwise, they are treated as objects instead of strings
-     * and response validation will fail
-     */
-    server.use((_req, res, next) => {
-      const original = res.json;
-      res.json = function jsonp(json) {
-        return original.call(this, JSON.parse(JSON.stringify(json)));
-      };
-      next();
-    });
-
     // Init demo mode and catch some API routes
     if (process.env.UNSAFE_DO_NOT_USE_DEMO === 'true') {
       logger.info('Demo mode enabled, seeding database with demo data');

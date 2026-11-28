@@ -31,17 +31,13 @@ export const quickConnectSecret = z.object({
 });
 
 authRoutes.get('/me', isAuthenticated(), async (req, res) => {
-  const userRepository = getRepository(User);
-  if (!req.user) {
+  const user = req.user;
+  if (!user) {
     return res.status(500).json({
       status: 500,
       error: 'Please sign in.',
     });
   }
-  const user = await userRepository.findOneOrFail({
-    where: { id: req.user.id },
-  });
-
   // check if email is required in settings and if user has an valid email
   const settings = await getSettings();
   if (

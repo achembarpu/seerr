@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, before, beforeEach, describe, it, mock } from 'node:test';
 
+import ExternalAPI from '@server/api/externalapi';
 import TheMovieDb from '@server/api/themoviedb';
 import type {
   TmdbMovieDetails,
@@ -61,6 +62,16 @@ Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
   set() {},
   configurable: true,
 });
+Object.defineProperty(TheMovieDb.prototype, 'getMovieRequestDetails', {
+  value: getMovieImpl,
+  writable: true,
+  configurable: true,
+});
+Object.defineProperty(TheMovieDb.prototype, 'getMovieBasicDetails', {
+  value: getMovieImpl,
+  writable: true,
+  configurable: true,
+});
 
 const getTvShowImpl: (args: {
   tvId: number;
@@ -73,6 +84,16 @@ Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
       getTvShowImpl(args);
   },
   set() {},
+  configurable: true,
+});
+Object.defineProperty(TheMovieDb.prototype, 'getTvRequestDetails', {
+  value: getTvShowImpl,
+  writable: true,
+  configurable: true,
+});
+Object.defineProperty(TheMovieDb.prototype, 'getTvBasicDetails', {
+  value: getTvShowImpl,
+  writable: true,
   configurable: true,
 });
 
@@ -284,6 +305,207 @@ async function seedPendingTvRequest(
     },
   });
 }
+
+describe('GET /request', () => {
+  it('paginates requests with their seasons and counts filtered results', async () => {
+    const tv = await seedPendingTvRequest();
+    await getRepository(SeasonRequest).save(
+      [2, 3, 4].map(
+        (seasonNumber) =>
+          new SeasonRequest({
+            request: tv,
+            seasonNumber,
+            status: MediaRequestStatus.PENDING,
+          })
+      )
+    );
+    const movie = await seedRequest();
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const first = await agent.get('/request?filter=all&take=1');
+    assert.equal(first.status, 200);
+    assert.equal(first.body.pageInfo.results, 2);
+    assert.equal(first.body.results[0].id, movie.id);
+    assert.deepEqual(first.body.results[0].seasons, []);
+    const second = await agent.get('/request?filter=all&take=1&skip=1');
+    assert.equal(second.body.pageInfo.results, 2);
+    assert.equal(second.body.results[0].id, tv.id);
+    assert.equal(second.body.results[0].seasonCount, 4);
+    assert.deepEqual(
+      second.body.results[0].seasons
+        .map((season: SeasonRequest) => season.seasonNumber)
+        .sort(),
+      [1, 2, 3, 4]
+    );
+    const filtered = await agent.get('/request?filter=all&mediaType=tv&take=1');
+    assert.equal(filtered.body.pageInfo.results, 1);
+    assert.equal(filtered.body.results[0].id, tv.id);
+    const partial = await agent.get('/request?filter=all&take=3&skip=1');
+    assert.equal(partial.body.pageInfo.results, 2);
+    assert.equal(partial.body.results[0].id, tv.id);
+    const beyond = await agent.get('/request?filter=all&take=1&skip=100');
+    assert.equal(beyond.body.pageInfo.results, 2);
+    assert.deepEqual(beyond.body.results, []);
+  });
+
+  it('loads Radarr and Sonarr profiles concurrently', async (t) => {
+    await seedRequest(MediaRequestStatus.PENDING, {
+      serverId: 0,
+      profileId: 1,
+    });
+    const settings = getSettings();
+    const originalRadarr = settings.radarr;
+    const originalSonarr = settings.sonarr;
+    configureRadarr([{}]);
+    configureSonarr([{}]);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    t.mock.method(
+      ExternalAPI.prototype as unknown as {
+        getRolling: () => Promise<unknown>;
+      },
+      'getRolling',
+      async () => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        inFlight--;
+        return [{ id: 1, name: 'Profile' }];
+      }
+    );
+
+    try {
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      const res = await agent.get('/request?filter=all');
+
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(maxInFlight, 2);
+      assert.strictEqual(res.body.results[0].profileName, 'Profile');
+      assert.deepStrictEqual(res.body.serviceErrors, {
+        radarr: [],
+        sonarr: [],
+      });
+    } finally {
+      settings.radarr = originalRadarr;
+      settings.sonarr = originalSonarr;
+    }
+  });
+
+  it('reports an unavailable service without losing the other profiles', async (t) => {
+    const settings = getSettings();
+    const originalRadarr = settings.radarr;
+    const originalSonarr = settings.sonarr;
+    configureRadarr([{}]);
+    configureSonarr([{}]);
+    let calls = 0;
+    t.mock.method(
+      ExternalAPI.prototype as unknown as {
+        getRolling: () => Promise<unknown>;
+      },
+      'getRolling',
+      async () => {
+        if (++calls === 1) throw new Error('Sonarr unavailable');
+        return [{ id: 1, name: 'Profile' }];
+      }
+    );
+
+    try {
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      const res = await agent.get('/request?filter=all');
+
+      assert.strictEqual(res.status, 200);
+      assert.deepStrictEqual(res.body.serviceErrors, {
+        radarr: [],
+        sonarr: [{ id: 0, name: 'Sonarr 0' }],
+      });
+      assert.strictEqual(calls, 2);
+    } finally {
+      settings.radarr = originalRadarr;
+      settings.sonarr = originalSonarr;
+    }
+  });
+});
+
+describe('GET /request/count', () => {
+  it('returns zeros when there are no requests', async () => {
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await agent.get('/request/count');
+
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(res.body, {
+      total: 0,
+      movie: 0,
+      tv: 0,
+      pending: 0,
+      approved: 0,
+      declined: 0,
+      processing: 0,
+      available: 0,
+      completed: 0,
+    });
+  });
+
+  it('counts each request using the matching standard or 4K media status', async () => {
+    const requestedBy = await getRepository(User).findOneOrFail({
+      where: { email: 'demo@seerr.dev' },
+    });
+    const scenarios = [
+      { status: MediaRequestStatus.APPROVED, is4k: false, available: false },
+      { status: MediaRequestStatus.APPROVED, is4k: false, available: true },
+      { status: MediaRequestStatus.APPROVED, is4k: true, available: false },
+      { status: MediaRequestStatus.APPROVED, is4k: true, available: true },
+      { status: MediaRequestStatus.PENDING, is4k: false, available: false },
+      { status: MediaRequestStatus.DECLINED, is4k: false, available: false },
+      { status: MediaRequestStatus.COMPLETED, is4k: false, available: false },
+      { status: MediaRequestStatus.FAILED, is4k: false, available: false },
+    ];
+
+    for (const [index, scenario] of scenarios.entries()) {
+      const type = index >= 6 ? MediaType.TV : MediaType.MOVIE;
+      const selectedStatus = scenario.available
+        ? MediaStatus.AVAILABLE
+        : MediaStatus.PROCESSING;
+      const otherStatus = scenario.available
+        ? MediaStatus.PROCESSING
+        : MediaStatus.AVAILABLE;
+      const media = await getRepository(Media).save(
+        new Media({
+          mediaType: type,
+          tmdbId: 20000 + index,
+          status: scenario.is4k ? otherStatus : selectedStatus,
+          status4k: scenario.is4k ? selectedStatus : otherStatus,
+        }),
+        { listeners: false }
+      );
+      await getRepository(MediaRequest).save(
+        new MediaRequest({
+          type,
+          status: scenario.status,
+          is4k: scenario.is4k,
+          media,
+          requestedBy,
+        }),
+        { listeners: false }
+      );
+    }
+
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await agent.get('/request/count');
+
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(res.body, {
+      total: 8,
+      movie: 6,
+      tv: 2,
+      pending: 1,
+      approved: 4,
+      declined: 1,
+      processing: 2,
+      available: 2,
+      completed: 1,
+    });
+  });
+});
 
 describe('DELETE /request/:requestId', () => {
   it('allows the owner to delete their own pending request', async () => {

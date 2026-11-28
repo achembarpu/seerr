@@ -8,10 +8,8 @@ import { LanguageContext } from '@app/context/LanguageContext';
 import { SettingsProvider } from '@app/context/SettingsContext';
 import { UserContext } from '@app/context/UserContext';
 import type { User } from '@app/hooks/useUser';
-import { Permission, useUser } from '@app/hooks/useUser';
 import '@app/styles/globals.css';
 import { polyfillIntl } from '@app/utils/polyfillIntl';
-import { getHostAndPort } from '@app/utils/urlHelper';
 import '@fontsource-variable/inter';
 import { MediaServerType } from '@server/constants/server';
 import type { PublicSettingsResponse } from '@server/interfaces/api/settingsInterfaces';
@@ -20,13 +18,14 @@ import axios from 'axios';
 import type { AppInitialProps, AppProps } from 'next/app';
 import App from 'next/app';
 import Head from 'next/head';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Toaster } from 'react-hot-toast';
 import { IntlProvider } from 'react-intl';
 import { SWRConfig } from 'swr';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const loadLocaleData = (locale: AvailableLocale): Promise<any> => {
+const loadLocaleModule = (
+  locale: AvailableLocale
+): Promise<{ default: MessagesType }> => {
   switch (locale) {
     case 'ar':
       return import('../i18n/locale/ar.json');
@@ -105,6 +104,9 @@ const loadLocaleData = (locale: AvailableLocale): Promise<any> => {
   }
 };
 
+const loadLocaleData = (locale: AvailableLocale): Promise<MessagesType> =>
+  loadLocaleModule(locale).then((module) => module.default);
+
 // Custom types so we can correctly type our GetInitialProps function
 // with our combined user prop
 // This is specific to _app.tsx. Other pages will not need to do this!
@@ -130,53 +132,32 @@ const CoreApp: Omit<NextAppComponentType, 'origGetInitialProps'> = ({
   let component: React.ReactNode;
   const [loadedMessages, setMessages] = useState<MessagesType>(messages);
   const [currentLocale, setLocale] = useState<AvailableLocale>(locale);
+  const initialMessages = useRef({ locale, messages });
 
   useEffect(() => {
-    loadLocaleData(currentLocale).then(setMessages);
-  }, [currentLocale]);
+    if (currentLocale === initialMessages.current.locale) {
+      setMessages(initialMessages.current.messages);
+      return;
+    }
 
-  const { hasPermission } = useUser();
-
-  useEffect(() => {
-    const requestsCount = async () => {
-      const response = await axios.get('/api/v1/request/count');
-      return response.data;
-    };
-
-    // Cast navigator to a type that includes setAppBadge and clearAppBadge
-    // to avoid TypeScript errors while ensuring these methods exist before calling them.
-    const newNavigator = navigator as unknown as {
-      setAppBadge?: (count: number) => Promise<void>;
-      clearAppBadge?: () => Promise<void>;
-    };
-
-    const handleBadgeUpdate = () => {
-      if ('setAppBadge' in newNavigator) {
-        if (
-          !router.pathname.match(/(login|setup|resetpassword)/) &&
-          hasPermission(Permission.ADMIN)
-        ) {
-          requestsCount().then((data) => {
-            if (data.pending > 0) {
-              newNavigator.setAppBadge?.(data.pending);
-            } else {
-              newNavigator.clearAppBadge?.();
-            }
-          });
-        } else {
-          newNavigator.clearAppBadge?.();
-        }
-      }
-    };
-
-    handleBadgeUpdate();
-
-    window.addEventListener('focus', handleBadgeUpdate);
+    let active = true;
+    loadLocaleData(currentLocale).then((newMessages) => {
+      if (active) setMessages(newMessages);
+    });
 
     return () => {
-      window.removeEventListener('focus', handleBadgeUpdate);
+      active = false;
     };
-  }, [hasPermission, router.pathname]);
+  }, [currentLocale]);
+
+  useEffect(() => {
+    if (router.pathname.match(/(login|setup|resetpassword)/)) {
+      const badgeNavigator = navigator as Navigator & {
+        clearAppBadge?: () => Promise<void>;
+      };
+      void badgeNavigator.clearAppBadge?.();
+    }
+  }, [router.pathname]);
 
   if (router.pathname.match(/(login|setup|resetpassword)/)) {
     component = <Component {...pageProps} />;
@@ -268,14 +249,18 @@ CoreApp.getInitialProps = async (initialProps) => {
   };
 
   if (ctx.res) {
+    const { getHostAndPort } = await import('@app/utils/urlHelper');
+    const { loadServerBootstrap } =
+      await import('@app/utils/loadServerBootstrap');
     // Check if app is initialized and redirect if necessary
-    const response = await axios.get<PublicSettingsResponse>(
-      `http://${getHostAndPort()}/api/v1/settings/public`
+    const bootstrap = await loadServerBootstrap<User>(
+      `http://${getHostAndPort()}`,
+      ctx.req?.headers?.cookie
     );
 
-    currentSettings = response.data;
+    currentSettings = bootstrap.settings;
 
-    const initialized = response.data.initialized;
+    const initialized = bootstrap.settings.initialized;
 
     if (!initialized) {
       if (!router.pathname.match(/(setup|login\/plex)/)) {
@@ -285,26 +270,15 @@ CoreApp.getInitialProps = async (initialProps) => {
         ctx.res.end();
       }
     } else {
-      try {
-        // Attempt to get the user by running a request to the local api
-        const response = await axios.get<User>(
-          `http://${getHostAndPort()}/api/v1/auth/me`,
-          {
-            headers:
-              ctx.req && ctx.req.headers.cookie
-                ? { cookie: ctx.req.headers.cookie }
-                : undefined,
-          }
-        );
-        user = response.data;
-
+      user = bootstrap.user;
+      if (user) {
         if (router.pathname.match(/(setup|login)/)) {
           ctx.res.writeHead(307, {
             Location: '/',
           });
           ctx.res.end();
         }
-      } catch {
+      } else {
         // If there is no user, and ctx.res is set (to check if we are on the server side)
         // _AND_ we are not already on the login or setup route, redirect to /login with a 307
         // before anything actually renders

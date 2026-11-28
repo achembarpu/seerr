@@ -1,9 +1,15 @@
 import TitleCard from '@app/components/TitleCard';
 import globalMessages from '@app/i18n/globalMessages';
+import { debounce } from '@app/utils/debounce';
 import { ChevronLeftIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
-import { useSpring } from '@react-spring/web';
-import { debounce } from 'lodash';
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+} from 'react';
 import { useIntl } from 'react-intl';
 
 interface SliderProps {
@@ -13,6 +19,7 @@ interface SliderProps {
   isEmpty?: boolean;
   emptyMessage?: React.ReactNode;
   placeholder?: React.ReactNode;
+  onNearEnd?: () => void;
 }
 
 enum Direction {
@@ -27,10 +34,12 @@ const Slider = ({
   isEmpty = false,
   emptyMessage,
   placeholder = <TitleCard.Placeholder />,
+  onNearEnd,
 }: SliderProps) => {
   const intl = useIntl();
   const containerRef = useRef<HTMLDivElement>(null);
   const [scrollPos, setScrollPos] = useState({ isStart: true, isEnd: false });
+  const itemCount = items?.length ?? 0;
 
   const handleScroll = useCallback(() => {
     const margin = 5;
@@ -39,25 +48,36 @@ const Slider = ({
       containerRef.current?.getBoundingClientRect().width ?? 0;
     const scrollPosition = containerRef.current?.scrollLeft ?? 0;
 
-    if (!items || items?.length === 0) {
-      setScrollPos({ isStart: true, isEnd: true });
-    } else if (clientWidth >= scrollWidth) {
-      setScrollPos({ isStart: true, isEnd: true });
+    let next: { isStart: boolean; isEnd: boolean };
+    if (itemCount === 0 || clientWidth >= scrollWidth) {
+      next = { isStart: true, isEnd: true };
     } else if (
       scrollPosition >=
       (containerRef.current?.scrollWidth ?? 0) - clientWidth - margin
     ) {
-      setScrollPos({ isStart: false, isEnd: true });
+      next = { isStart: false, isEnd: true };
     } else if (scrollPosition > margin) {
-      setScrollPos({ isStart: false, isEnd: false });
+      next = { isStart: false, isEnd: false };
     } else {
-      setScrollPos({ isStart: true, isEnd: false });
+      next = { isStart: true, isEnd: false };
     }
-  }, [items]);
+    setScrollPos((previous) =>
+      previous.isStart === next.isStart && previous.isEnd === next.isEnd
+        ? previous
+        : next
+    );
 
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const debouncedScroll = useCallback(
-    debounce(() => handleScroll(), 50),
+    if (
+      itemCount > 0 &&
+      clientWidth > 0 &&
+      scrollWidth - scrollPosition - clientWidth <= clientWidth
+    ) {
+      onNearEnd?.();
+    }
+  }, [itemCount, onNearEnd]);
+
+  const debouncedScroll = useMemo(
+    () => debounce(handleScroll, 50),
     [handleScroll]
   );
 
@@ -70,77 +90,41 @@ const Slider = ({
 
     return () => {
       window.removeEventListener('resize', handleResize);
+      debouncedScroll.cancel();
     };
   }, [debouncedScroll]);
 
   useEffect(() => {
     handleScroll();
-  }, [items, handleScroll]);
+  }, [handleScroll]);
 
   const onScroll = () => {
     debouncedScroll();
   };
 
-  const [, setX] = useSpring(() => ({
-    from: { x: 0 },
-    to: { x: 0 },
-  }));
-
-  const slide = async (direction: Direction) => {
-    const clientWidth =
-      containerRef.current?.getBoundingClientRect().width ?? 0;
+  const slide = (direction: Direction) => {
+    const container = containerRef.current;
+    if (!container) return;
+    const clientWidth = container.getBoundingClientRect().width;
     const cardWidth =
-      containerRef.current?.firstElementChild?.getBoundingClientRect().width ??
-      0;
-    const scrollPosition = containerRef.current?.scrollLeft ?? 0;
-    const visibleItems = Math.floor(clientWidth / cardWidth);
+      container.firstElementChild?.getBoundingClientRect().width ?? 0;
+    if (!clientWidth || !cardWidth) return;
+    const scrollPosition = container.scrollLeft;
+    const visibleItems = Math.max(1, Math.floor(clientWidth / cardWidth));
     const scrollOffset = scrollPosition % cardWidth;
-
-    if (direction === Direction.LEFT) {
-      const newX = Math.max(
-        scrollPosition - scrollOffset - visibleItems * cardWidth,
-        0
-      );
-      await setX.start({
-        from: { x: scrollPosition },
-        to: { x: newX },
-        onChange: (results) => {
-          if (containerRef.current) {
-            containerRef.current.scrollLeft = results.value.x;
-          }
-        },
-        reset: true,
-        config: { friction: 60, tension: 500, velocity: 20 },
-      })[0];
-
-      if (newX === 0) {
-        setScrollPos({ isStart: true, isEnd: false });
-      } else {
-        setScrollPos({ isStart: false, isEnd: false });
-      }
-    } else if (direction === Direction.RIGHT) {
-      const newX = Math.min(
-        scrollPosition - scrollOffset + visibleItems * cardWidth,
-        containerRef.current?.scrollWidth ?? 0 - clientWidth
-      );
-      await setX.start({
-        from: { x: scrollPosition },
-        to: { x: newX },
-        onChange: (results) => {
-          if (containerRef.current) {
-            containerRef.current.scrollLeft = results.value.x;
-          }
-        },
-        reset: true,
-        config: { friction: 60, tension: 500, velocity: 20 },
-      })[0];
-
-      if (newX >= (containerRef.current?.scrollWidth ?? 0) - clientWidth) {
-        setScrollPos({ isStart: false, isEnd: true });
-      } else {
-        setScrollPos({ isStart: false, isEnd: false });
-      }
-    }
+    const nextPosition =
+      direction === Direction.LEFT
+        ? Math.max(scrollPosition - scrollOffset - visibleItems * cardWidth, 0)
+        : Math.min(
+            scrollPosition - scrollOffset + visibleItems * cardWidth,
+            Math.max(container.scrollWidth - clientWidth, 0)
+          );
+    container.scrollTo({
+      left: nextPosition,
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'auto'
+        : 'smooth',
+    });
   };
 
   return (

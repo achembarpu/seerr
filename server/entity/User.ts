@@ -302,8 +302,8 @@ export class User {
       movieDate.setDate(movieDate.getDate() - movieQuotaDays);
     }
 
-    const movieQuotaUsed = movieQuotaLimit
-      ? await requestRepository.count({
+    const movieQuotaUsedPromise = movieQuotaLimit
+      ? requestRepository.count({
           where: {
             requestedBy: {
               id: this.id,
@@ -313,8 +313,9 @@ export class User {
             status: Not(MediaRequestStatus.DECLINED),
             ignoreQuota: false,
           },
+          loadEagerRelations: false,
         })
-      : 0;
+      : Promise.resolve(0);
 
     const tvQuotaLimit = !canBypass
       ? (this.tvQuotaLimit ?? defaultQuotas.tv.quotaLimit)
@@ -327,9 +328,10 @@ export class User {
       tvDate.setDate(tvDate.getDate() - tvQuotaDays);
     }
     const tvQuotaStartDate = tvDate.toJSON();
-    const tvQuotaUsedQuery = requestRepository
-      .createQueryBuilder('request')
-      .leftJoin('request.requestedBy', 'requestedBy')
+    const tvQuotaUsedQuery = getRepository(SeasonRequest)
+      .createQueryBuilder('season')
+      .innerJoin('season.request', 'request')
+      .innerJoin('request.requestedBy', 'requestedBy')
       .where('request.type = :requestType', {
         requestType: MediaType.TV,
       })
@@ -346,22 +348,20 @@ export class User {
       });
     }
 
-    const tvQuotaUsed = tvQuotaLimit
-      ? (
-          await tvQuotaUsedQuery
-            .andWhere('request.ignoreQuota = :ignoreQuota', {
-              ignoreQuota: false,
-            })
-            .addSelect((subQuery) => {
-              return subQuery
-                .select('COUNT(season.id)', 'seasonCount')
-                .from(SeasonRequest, 'season')
-                .leftJoin('season.request', 'parentRequest')
-                .where('parentRequest.id = request.id');
-            }, 'seasonCount')
-            .getMany()
-        ).reduce((sum: number, req: MediaRequest) => sum + req.seasonCount, 0)
-      : 0;
+    const tvQuotaUsedPromise = tvQuotaLimit
+      ? tvQuotaUsedQuery
+          .andWhere('request.ignoreQuota = :ignoreQuota', {
+            ignoreQuota: false,
+          })
+          .select('COUNT(season.id)', 'used')
+          .getRawOne<{ used: number | string }>()
+          .then((result) => Number(result?.used ?? 0))
+      : Promise.resolve(0);
+
+    const [movieQuotaUsed, tvQuotaUsed] = await Promise.all([
+      movieQuotaUsedPromise,
+      tvQuotaUsedPromise,
+    ]);
 
     return {
       movie: {

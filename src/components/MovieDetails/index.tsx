@@ -5,9 +5,10 @@ import RTRotten from '@app/assets/rt_rotten.svg';
 import ImdbLogo from '@app/assets/services/imdb.svg';
 import Spinner from '@app/assets/spinner.svg';
 import TmdbLogo from '@app/assets/tmdb_logo.svg';
-import BlocklistModal from '@app/components/BlocklistModal';
+import BlocklistModal from '@app/components/BlocklistModal/Deferred';
 import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
+import DeferredSlider from '@app/components/Common/DeferredSlider';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import type { PlayButtonLink } from '@app/components/Common/PlayButton';
@@ -16,7 +17,7 @@ import Tag from '@app/components/Common/Tag';
 import Tooltip from '@app/components/Common/Tooltip';
 import ExternalLinkBlock from '@app/components/ExternalLinkBlock';
 import IssueModal from '@app/components/IssueModal';
-import ManageSlideOver from '@app/components/ManageSlideOver';
+import ManageSlideOver from '@app/components/ManageSlideOver/Deferred';
 import MediaSlider from '@app/components/MediaSlider';
 import PersonCard from '@app/components/PersonCard';
 import RequestButton from '@app/components/RequestButton';
@@ -56,7 +57,6 @@ import type { MovieDetails as MovieDetailsType } from '@server/models/Movie';
 import axios from 'axios';
 import { countries } from 'country-flag-icons';
 import 'country-flag-icons/3x2/flags.css';
-import { uniqBy } from 'lodash';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
 import {
@@ -144,9 +144,14 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
     mutate: revalidate,
   } = useSWR<MovieDetailsType>(`/api/v1/movie/${router.query.movieId}`, {
     fallbackData: movie,
+    revalidateOnMount: !movie,
     refreshInterval: (latest) =>
       mediaRefreshInterval(latest?.mediaInfo, sawDownload, 15000),
   });
+
+  useEffect(() => {
+    if (movie) revalidate(movie, false);
+  }, [movie, revalidate]);
 
   const { data: ratingData } = useSWR<RatingResponse>(
     `/api/v1/movie/${router.query.movieId}/ratingscombined`
@@ -256,10 +261,16 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
   // 4. Digital
   // 5. Physical
   // 6. TV
-  const filteredReleases = uniqBy(
-    releases?.filter((r) => r.type > 2 && r.type < 6),
-    'type'
-  );
+  const releaseTypes = new Set<number>();
+  const filteredReleases = (releases ?? []).filter((release) => {
+    if (
+      !(release.type > 2 && release.type < 6) ||
+      releaseTypes.has(release.type)
+    )
+      return false;
+    releaseTypes.add(release.type);
+    return true;
+  });
 
   const movieAttributes: React.ReactNode[] = [];
 
@@ -599,6 +610,7 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
               >
                 <Button
                   buttonType={'ghost'}
+                  aria-label={intl.formatMessage(globalMessages.addToBlocklist)}
                   className="z-40 mr-2"
                   buttonSize={'md'}
                   onClick={() => setShowBlocklistModal(true)}
@@ -669,6 +681,7 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
               <Tooltip content={intl.formatMessage(messages.reportissue)}>
                 <Button
                   buttonType="warning"
+                  aria-label={intl.formatMessage(messages.reportissue)}
                   onClick={() => setShowIssueModal(true)}
                   className="ml-2 first:ml-0"
                 >
@@ -685,6 +698,7 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
               <Tooltip content={intl.formatMessage(messages.managemovie)}>
                 <Button
                   buttonType="ghost"
+                  aria-label={intl.formatMessage(messages.managemovie)}
                   onClick={() => setShowManager(true)}
                   className="relative ml-2 first:ml-0"
                 >
@@ -1156,18 +1170,20 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
           />
         </>
       )}
-      <MediaSlider
-        sliderKey="more-like-this"
-        maxItems={12}
-        linkUrl={`/movie/${data.id}/similar`}
-        title={intl.formatMessage(messages.moreLikeThis)}
-        url="/api/v1/search/smart/similar"
-        extraParams={`mediaType=movie&id=${data.id}&preview=true`}
-        initialSize={1}
-        loadingMessage={intl.formatMessage(globalMessages.loading)}
-        emptyMessage={() => intl.formatMessage(globalMessages.noresults)}
-        errorMessage={intl.formatMessage(globalMessages.error)}
-      />
+      <DeferredSlider>
+        <MediaSlider
+          sliderKey="more-like-this"
+          maxItems={12}
+          linkUrl={`/movie/${data.id}/similar`}
+          title={intl.formatMessage(messages.moreLikeThis)}
+          url="/api/v1/search/smart/similar"
+          extraParams={`mediaType=movie&id=${data.id}&preview=true`}
+          initialSize={1}
+          loadingMessage={intl.formatMessage(globalMessages.loading)}
+          emptyMessage={() => intl.formatMessage(globalMessages.noresults)}
+          errorMessage={intl.formatMessage(globalMessages.error)}
+        />
+      </DeferredSlider>
       <div className="extra-bottom-space relative" />
     </div>
   );

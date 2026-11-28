@@ -330,7 +330,7 @@ const BlocklistedItem = ({ item, revalidateList }: BlocklistedItemProps) => {
         <div className="absolute inset-0 z-0 w-full bg-cover bg-center xl:w-2/3">
           <CachedImage
             type="tmdb"
-            src={`https://image.tmdb.org/t/p/w1920_and_h800_multi_faces/${title.backdropPath}`}
+            src={`https://image.tmdb.org/t/p/w1280${title.backdropPath}`}
             alt=""
             style={{ width: '100%', height: '100%', objectFit: 'cover' }}
             fill
@@ -358,14 +358,14 @@ const BlocklistedItem = ({ item, revalidateList }: BlocklistedItemProps) => {
               type="tmdb"
               src={
                 title?.posterPath
-                  ? `https://image.tmdb.org/t/p/w600_and_h900_bestv2${title.posterPath}`
+                  ? `https://image.tmdb.org/t/p/w154${title.posterPath}`
                   : '/images/seerr_poster_not_found.png'
               }
               alt=""
-              sizes="100vw"
+              sizes="48px"
               style={{ width: '100%', height: 'auto', objectFit: 'cover' }}
-              width={600}
-              height={900}
+              width={154}
+              height={231}
             />
           </Link>
           <div className="flex flex-col justify-center overflow-hidden pl-2 xl:pl-4">

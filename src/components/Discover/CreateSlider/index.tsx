@@ -2,18 +2,16 @@ import Button from '@app/components/Common/Button';
 import Tooltip from '@app/components/Common/Tooltip';
 import { sliderTitles } from '@app/components/Discover/constants';
 import MediaSlider from '@app/components/MediaSlider';
-import { WatchProviderSelector } from '@app/components/Selector';
+import { GenreSelector, WatchProviderSelector } from '@app/components/Selector';
 import { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import useToasts from '@app/hooks/useToasts';
 import defineMessages from '@app/utils/defineMessages';
 import type {
   TmdbCompanySearchResponse,
-  TmdbGenre,
   TmdbKeywordSearchResponse,
 } from '@server/api/themoviedb/interfaces';
 import { DiscoverSliderType } from '@server/constants/discover';
 import type DiscoverSlider from '@server/entity/DiscoverSlider';
-import type { GenreSliderItem } from '@server/interfaces/api/discoverInterfaces';
 import type { Keyword, ProductionCompany } from '@server/models/common';
 import axios from 'axios';
 import { Field, Form, Formik } from 'formik';
@@ -96,29 +94,6 @@ const CreateSlider = ({ onCreate, slider }: CreateSliderProps) => {
         );
       };
 
-      const loadDefaultGenre = async (): Promise<void> => {
-        if (!slider.data) {
-          return;
-        }
-
-        const response = await axios.get<TmdbGenre[]>(
-          `/api/v1/genres/${
-            slider.type === DiscoverSliderType.TMDB_MOVIE_GENRE ? 'movie' : 'tv'
-          }`
-        );
-
-        const genre = response.data.find(
-          (genre) => genre.id === Number(slider.data)
-        );
-
-        setDefaultDataValue([
-          {
-            label: genre?.name ?? '',
-            value: genre?.id ?? 0,
-          },
-        ]);
-      };
-
       const loadDefaultCompany = async (): Promise<void> => {
         if (!slider.data) {
           return;
@@ -142,10 +117,6 @@ const CreateSlider = ({ onCreate, slider }: CreateSliderProps) => {
         case DiscoverSliderType.TMDB_MOVIE_KEYWORD:
         case DiscoverSliderType.TMDB_TV_KEYWORD:
           loadDefaultKeywords();
-          break;
-        case DiscoverSliderType.TMDB_MOVIE_GENRE:
-        case DiscoverSliderType.TMDB_TV_GENRE:
-          loadDefaultGenre();
           break;
         case DiscoverSliderType.TMDB_STUDIO:
           loadDefaultCompany();
@@ -201,28 +172,6 @@ const CreateSlider = ({ onCreate, slider }: CreateSliderProps) => {
     );
 
     return results.data.results.map((result) => ({
-      label: result.name,
-      value: result.id,
-    }));
-  };
-
-  const loadMovieGenreOptions = async () => {
-    const results = await axios.get<GenreSliderItem[]>(
-      '/api/v1/discover/genreslider/movie'
-    );
-
-    return results.data.map((result) => ({
-      label: result.name,
-      value: result.id,
-    }));
-  };
-
-  const loadTvGenreOptions = async () => {
-    const results = await axios.get<GenreSliderItem[]>(
-      '/api/v1/discover/genreslider/tv'
-    );
-
-    return results.data.map((result) => ({
       label: result.name,
       value: result.id,
     }));
@@ -386,32 +335,16 @@ const CreateSlider = ({ onCreate, slider }: CreateSliderProps) => {
             );
             break;
           case DiscoverSliderType.TMDB_MOVIE_GENRE:
-            dataInput = (
-              <AsyncSelect
-                key={`movie-genre-select-${defaultDataValue}`}
-                className="react-select-container"
-                classNamePrefix="react-select"
-                defaultValue={defaultDataValue?.[0]}
-                defaultOptions
-                cacheOptions
-                loadOptions={loadMovieGenreOptions}
-                placeholder={intl.formatMessage(messages.searchGenres)}
-                onChange={(value) => {
-                  setFieldValue('data', value?.value.toString());
-                }}
-              />
-            );
-            break;
           case DiscoverSliderType.TMDB_TV_GENRE:
             dataInput = (
-              <AsyncSelect
-                key={`tv-genre-select-${defaultDataValue}}`}
-                className="react-select-container"
-                classNamePrefix="react-select"
-                defaultValue={defaultDataValue?.[0]}
-                defaultOptions
-                cacheOptions
-                loadOptions={loadTvGenreOptions}
+              <GenreSelector
+                type={
+                  activeOption.type === DiscoverSliderType.TMDB_MOVIE_GENRE
+                    ? 'movie'
+                    : 'tv'
+                }
+                defaultValue={values.data}
+                sortByName
                 placeholder={intl.formatMessage(messages.searchGenres)}
                 onChange={(value) => {
                   setFieldValue('data', value?.value.toString());

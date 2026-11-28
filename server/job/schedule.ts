@@ -235,17 +235,24 @@ export const startJobs = (): void => {
     type: 'process',
     interval: 'hours',
     cronSchedule: jobs['image-cache-cleanup'].schedule,
-    job: schedule.scheduleJob(jobs['image-cache-cleanup'].schedule, () => {
-      logger.info('Starting scheduled job: Image Cache Cleanup', {
-        label: 'Jobs',
-      });
-      // Clean TMDB image cache
-      ImageProxy.clearCache('tmdb');
-      ImageProxy.clearCache('tvdb');
-
-      // Clean users avatar image cache
-      ImageProxy.clearCache('avatar');
-    }),
+    job: schedule.scheduleJob(
+      jobs['image-cache-cleanup'].schedule,
+      async () => {
+        logger.info('Starting scheduled job: Image Cache Cleanup', {
+          label: 'Jobs',
+        });
+        // Bound filesystem work across all image caches, not just within one.
+        for (const key of ['tmdb', 'tvdb', 'avatar']) {
+          await ImageProxy.clearCache(key).catch((error) => {
+            logger.error('Failed to clean image cache', {
+              label: 'Jobs',
+              cache: key,
+              message: error.message,
+            });
+          });
+        }
+      }
+    ),
   });
 
   scheduledJobs.push({

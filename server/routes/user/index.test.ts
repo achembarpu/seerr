@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import { before, describe, it } from 'node:test';
 
-import { MediaStatus, MediaType } from '@server/constants/media';
+import {
+  MediaRequestStatus,
+  MediaStatus,
+  MediaType,
+} from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
+import { MediaRequest } from '@server/entity/MediaRequest';
+import SeasonRequest from '@server/entity/SeasonRequest';
 import { User } from '@server/entity/User';
 import { Watchlist } from '@server/entity/Watchlist';
 import { Permission } from '@server/lib/permissions';
@@ -73,6 +79,66 @@ async function loginAs(email: string, password: string) {
     settings.main.localLogin = priorLocalLogin;
   }
 }
+
+describe('GET /user/:id/requests', () => {
+  it('returns the requested page, season data and the full count', async () => {
+    const user = await getRepository(User).findOneOrFail({
+      where: { email: 'demo@seerr.dev' },
+    });
+    const media = await getRepository(Media).save(
+      [MediaType.TV, MediaType.MOVIE].map(
+        (mediaType, index) =>
+          new Media({
+            mediaType,
+            tmdbId: 12345 + index,
+            status: MediaStatus.UNKNOWN,
+            status4k: MediaStatus.UNKNOWN,
+          })
+      )
+    );
+    const requests = await getRepository(MediaRequest).save(
+      media.map(
+        (item) =>
+          new MediaRequest({
+            type: item.mediaType,
+            media: item,
+            requestedBy: user,
+            is4k: false,
+            status: MediaRequestStatus.PENDING,
+          })
+      ),
+      { listeners: false }
+    );
+    await getRepository(SeasonRequest).save(
+      [1, 2, 3].map(
+        (seasonNumber) =>
+          new SeasonRequest({ request: requests[0], seasonNumber })
+      )
+    );
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    const first = await agent.get(`/user/${user.id}/requests?take=1`);
+    assert.equal(first.status, 200);
+    assert.equal(first.body.pageInfo.results, 2);
+    assert.equal(first.body.results[0].id, requests[1].id);
+    assert.deepEqual(first.body.results[0].seasons, []);
+    const second = await agent.get(`/user/${user.id}/requests?take=1&skip=1`);
+    assert.equal(second.body.pageInfo.results, 2);
+    assert.equal(second.body.results[0].id, requests[0].id);
+    assert.equal(second.body.results[0].seasonCount, 3);
+    assert.deepEqual(
+      second.body.results[0].seasons
+        .map((season: SeasonRequest) => season.seasonNumber)
+        .sort(),
+      [1, 2, 3]
+    );
+    const partial = await agent.get(`/user/${user.id}/requests?take=3&skip=1`);
+    assert.equal(partial.body.pageInfo.results, 2);
+    assert.equal(partial.body.results[0].id, requests[0].id);
+    const beyond = await agent.get(`/user/${user.id}/requests?take=1&skip=100`);
+    assert.equal(beyond.body.pageInfo.results, 2);
+    assert.deepEqual(beyond.body.results, []);
+  });
+});
 
 describe('GET /user/:id/watchlist', () => {
   it('omits notification settings from every requestedBy in the page', async () => {

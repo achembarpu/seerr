@@ -31,6 +31,7 @@ import requestLock, {
   requestKey,
   userKey,
 } from '@server/utils/requestLock';
+import { getRequestPageAndCount } from '@server/utils/requestPagination';
 import { Router } from 'express';
 
 const requestRoutes = Router();
@@ -134,7 +135,6 @@ requestRoutes.get<Record<string, unknown>, RequestResultsResponse>(
       let query = getRepository(MediaRequest)
         .createQueryBuilder('request')
         .leftJoinAndSelect('request.media', 'media')
-        .leftJoinAndSelect('request.seasons', 'seasons')
         .leftJoinAndSelect('request.modifiedBy', 'modifiedBy')
         .leftJoinAndSelect('request.requestedBy', 'requestedBy')
         .where('request.status IN (:...requestStatus)', {
@@ -184,17 +184,18 @@ requestRoutes.get<Record<string, unknown>, RequestResultsResponse>(
           break;
       }
 
-      const [requests, requestCount] = await query
-        .orderBy(sortFilter, sortDirection)
-        .addOrderBy('request.id', sortDirection)
-        .take(pageSize)
-        .skip(skip)
-        .getManyAndCount();
+      const requestsPromise = getRequestPageAndCount(
+        query
+          .orderBy(sortFilter, sortDirection)
+          .addOrderBy('request.id', sortDirection),
+        pageSize,
+        skip
+      );
 
       const settings = getSettings();
 
       // get all quality profiles for every configured sonarr server
-      const sonarrServers = await Promise.all(
+      const sonarrServersPromise = Promise.all(
         settings.sonarr.map(async (sonarrSetting) => {
           const sonarr = new SonarrAPI({
             apiKey: sonarrSetting.apiKey,
@@ -209,7 +210,7 @@ requestRoutes.get<Record<string, unknown>, RequestResultsResponse>(
       );
 
       // get all quality profiles for every configured radarr server
-      const radarrServers = await Promise.all(
+      const radarrServersPromise = Promise.all(
         settings.radarr.map(async (radarrSetting) => {
           const radarr = new RadarrAPI({
             apiKey: radarrSetting.apiKey,
@@ -222,6 +223,13 @@ requestRoutes.get<Record<string, unknown>, RequestResultsResponse>(
           };
         })
       );
+
+      const [[requests, requestCount], sonarrServers, radarrServers] =
+        await Promise.all([
+          requestsPromise,
+          sonarrServersPromise,
+          radarrServersPromise,
+        ]);
 
       // add profile names to the media requests, with undefined if not found
       let mappedRequests = requests.map((r) => {
@@ -349,82 +357,61 @@ requestRoutes.get('/count', async (_req, res, next) => {
   const requestRepository = getRepository(MediaRequest);
 
   try {
-    const query = requestRepository
+    const counts = await requestRepository
       .createQueryBuilder('request')
-      .innerJoinAndSelect('request.media', 'media');
-
-    const totalCount = await query.getCount();
-
-    const movieCount = await query
-      .where('request.type = :requestType', {
-        requestType: MediaType.MOVIE,
-      })
-      .getCount();
-
-    const tvCount = await query
-      .where('request.type = :requestType', {
-        requestType: MediaType.TV,
-      })
-      .getCount();
-
-    const pendingCount = await query
-      .where('request.status = :requestStatus', {
-        requestStatus: MediaRequestStatus.PENDING,
-      })
-      .getCount();
-
-    const approvedCount = await query
-      .where('request.status = :requestStatus', {
-        requestStatus: MediaRequestStatus.APPROVED,
-      })
-      .getCount();
-
-    const declinedCount = await query
-      .where('request.status = :requestStatus', {
-        requestStatus: MediaRequestStatus.DECLINED,
-      })
-      .getCount();
-
-    const processingCount = await query
-      .where('request.status = :requestStatus', {
-        requestStatus: MediaRequestStatus.APPROVED,
-      })
-      .andWhere(
-        '((request.is4k = false AND media.status != :availableStatus) OR (request.is4k = true AND media.status4k != :availableStatus))',
-        {
-          availableStatus: MediaStatus.AVAILABLE,
-        }
+      .innerJoin('request.media', 'media')
+      .select('COUNT(*)', 'total')
+      .addSelect('COUNT(CASE WHEN request.type = :movie THEN 1 END)', 'movie')
+      .addSelect('COUNT(CASE WHEN request.type = :tv THEN 1 END)', 'tv')
+      .addSelect(
+        'COUNT(CASE WHEN request.status = :pending THEN 1 END)',
+        'pending'
       )
-      .getCount();
-
-    const availableCount = await query
-      .where('request.status = :requestStatus', {
-        requestStatus: MediaRequestStatus.APPROVED,
-      })
-      .andWhere(
-        '((request.is4k = false AND media.status = :availableStatus) OR (request.is4k = true AND media.status4k = :availableStatus))',
-        {
-          availableStatus: MediaStatus.AVAILABLE,
-        }
+      .addSelect(
+        'COUNT(CASE WHEN request.status = :approved THEN 1 END)',
+        'approved'
       )
-      .getCount();
-
-    const completedCount = await query
-      .where('request.status = :requestStatus', {
-        requestStatus: MediaRequestStatus.COMPLETED,
+      .addSelect(
+        'COUNT(CASE WHEN request.status = :declined THEN 1 END)',
+        'declined'
+      )
+      .addSelect(
+        'COUNT(CASE WHEN request.status = :approved AND ((request.is4k = false AND media.status != :available) OR (request.is4k = true AND media.status4k != :available)) THEN 1 END)',
+        'processing'
+      )
+      .addSelect(
+        'COUNT(CASE WHEN request.status = :approved AND ((request.is4k = false AND media.status = :available) OR (request.is4k = true AND media.status4k = :available)) THEN 1 END)',
+        'available'
+      )
+      .addSelect(
+        'COUNT(CASE WHEN request.status = :completed THEN 1 END)',
+        'completed'
+      )
+      .setParameters({
+        movie: MediaType.MOVIE,
+        tv: MediaType.TV,
+        pending: MediaRequestStatus.PENDING,
+        approved: MediaRequestStatus.APPROVED,
+        declined: MediaRequestStatus.DECLINED,
+        completed: MediaRequestStatus.COMPLETED,
+        available: MediaStatus.AVAILABLE,
       })
-      .getCount();
+      .getRawOne<Record<string, string | number>>();
+
+    if (!counts) {
+      throw new Error('Request counts query returned no result');
+    }
 
     return res.status(200).json({
-      total: totalCount,
-      movie: movieCount,
-      tv: tvCount,
-      pending: pendingCount,
-      approved: approvedCount,
-      declined: declinedCount,
-      processing: processingCount,
-      available: availableCount,
-      completed: completedCount,
+      total: Number(counts.total),
+      movie: Number(counts.movie),
+      tv: Number(counts.tv),
+      pending: Number(counts.pending),
+      approved: Number(counts.approved),
+      declined: Number(counts.declined),
+      processing: Number(counts.processing),
+      available: Number(counts.available),
+      completed: Number(counts.completed),
     });
   } catch (e) {
     logger.error('Something went wrong retrieving request counts', {

@@ -39,6 +39,10 @@ const Season = ({ seasonNumber, tvId }: SeasonProps) => {
           .slice()
           .reverse()
           .map((episode) => {
+            const stillPath = episode.stillPath?.replace(
+              /^https:\/\/image\.tmdb\.org\/t\/p\/original\/+/,
+              'https://image.tmdb.org/t/p/w780/'
+            );
             return (
               <div
                 className="flex flex-col space-y-4 py-4 xl:flex-row xl:space-x-4 xl:space-y-4"
@@ -55,12 +59,16 @@ const Season = ({ seasonNumber, tvId }: SeasonProps) => {
                   </div>
                   {episode.overview && <p>{episode.overview}</p>}
                 </div>
-                {episode.stillPath && (
+                {stillPath && (
                   <div className="relative aspect-video xl:h-32">
                     <CachedImage
-                      type="tmdb"
+                      type={
+                        stillPath.startsWith('https://artworks.thetvdb.com/')
+                          ? 'tvdb'
+                          : 'tmdb'
+                      }
                       className="rounded-lg object-contain"
-                      src={episode.stillPath}
+                      src={stillPath}
                       alt=""
                       fill
                     />

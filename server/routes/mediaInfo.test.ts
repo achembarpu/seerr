@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { before, describe, it } from 'node:test';
+import { before, describe, it, mock } from 'node:test';
 
 import TheMovieDb from '@server/api/themoviedb';
 import type {
   TmdbMovieDetails,
+  TmdbMovieSearchDetails,
   TmdbTvDetails,
+  TmdbTvSearchDetails,
 } from '@server/api/themoviedb/interfaces';
+import Tvdb from '@server/api/tvdb';
 import { IssueType } from '@server/constants/issue';
 import {
   MediaRequestStatus,
@@ -19,7 +22,7 @@ import Media from '@server/entity/Media';
 import { MediaRequest } from '@server/entity/MediaRequest';
 import { User } from '@server/entity/User';
 import { Permission } from '@server/lib/permissions';
-import { getSettings } from '@server/lib/settings';
+import { MetadataProviderType, getSettings } from '@server/lib/settings';
 import { checkUser, isAuthenticated } from '@server/middleware/auth';
 import { setupTestDb } from '@server/test/db';
 import type { Express } from 'express';
@@ -33,15 +36,29 @@ import tvRoutes from './tv';
 const OWNER_EMAIL = 'owner@seerr.dev';
 const OWNER_PLEX_ID = 918273;
 const COMMENT_BODY = 'Only visible to issue viewers';
+const tvShowCalls: { tvId: number; language?: string }[] = [];
+const movieCalls: { movieId: number; language?: string }[] = [];
+let missingOverviewLanguage: string | undefined;
+let metadataGate: Promise<void> | undefined;
+let returnedId: number | undefined;
 
 Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
   get() {
-    return async ({ movieId }: { movieId: number }) =>
-      ({
-        id: movieId,
+    return async ({
+      movieId,
+      language,
+    }: {
+      movieId: number;
+      language?: string;
+    }) => {
+      movieCalls.push({ movieId, language });
+      if (metadataGate) await metadataGate;
+      return {
+        id: returnedId ?? movieId,
         genres: [],
         original_language: 'en',
-        overview: 'overview',
+        overview:
+          language && language === missingOverviewLanguage ? '' : 'overview',
         keywords: { keywords: [] },
         external_ids: {},
         release_dates: { results: [] },
@@ -50,7 +67,8 @@ Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
         production_countries: [],
         spoken_languages: [],
         videos: { results: [] },
-      }) as unknown as TmdbMovieDetails;
+      } as unknown as TmdbMovieDetails;
+    };
   },
   set() {},
   configurable: true,
@@ -58,12 +76,15 @@ Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
 
 Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
   get() {
-    return async ({ tvId }: { tvId: number }) =>
-      ({
-        id: tvId,
+    return async ({ tvId, language }: { tvId: number; language?: string }) => {
+      tvShowCalls.push({ tvId, language });
+      if (metadataGate) await metadataGate;
+      return {
+        id: returnedId ?? tvId,
         genres: [],
         original_language: 'en',
-        overview: 'overview',
+        overview:
+          language && language === missingOverviewLanguage ? '' : 'overview',
         keywords: { results: [] },
         external_ids: {},
         content_ratings: { results: [] },
@@ -78,7 +99,8 @@ Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
         episode_run_time: [],
         created_by: [],
         videos: { results: [] },
-      }) as unknown as TmdbTvDetails;
+      } as unknown as TmdbTvDetails;
+    };
   },
   set() {},
   configurable: true,
@@ -121,6 +143,184 @@ before(async () => {
 });
 
 setupTestDb();
+
+describe('Title overview fallback', () => {
+  for (const type of ['movie', 'tv'] as const) {
+    it(`loads only default-language ${type} card details when its localized overview is missing`, async () => {
+      const settings = getSettings();
+      const originalLocale = settings.main.locale;
+      settings.main.locale = 'en';
+      missingOverviewLanguage = 'fr';
+      movieCalls.length = 0;
+      tvShowCalls.length = 0;
+      const movieFallback = mock.method(
+        TheMovieDb.prototype,
+        'getMovieSearchDetails',
+        async () =>
+          ({ overview: 'Fallback overview' }) as TmdbMovieSearchDetails
+      );
+      const tvFallback = mock.method(
+        TheMovieDb.prototype,
+        'getTvSearchDetails',
+        async () => ({ overview: 'Fallback overview' }) as TmdbTvSearchDetails
+      );
+      try {
+        const agent = await loginAs('admin@seerr.dev', 'test1234');
+        const res = await agent.get(`/${type}/12345?language=fr`);
+        assert.equal(res.status, 200);
+        assert.equal(res.body.overview, 'Fallback overview');
+        assert.deepEqual(
+          movieCalls,
+          type === 'movie' ? [{ movieId: 12345, language: 'fr' }] : []
+        );
+        assert.deepEqual(
+          tvShowCalls,
+          type === 'tv' ? [{ tvId: 12345, language: 'fr' }] : []
+        );
+        assert.equal(movieFallback.mock.callCount(), type === 'movie' ? 1 : 0);
+        assert.equal(tvFallback.mock.callCount(), type === 'tv' ? 1 : 0);
+        if (type === 'movie') {
+          assert.deepEqual(movieFallback.mock.calls[0].arguments, [
+            { movieId: 12345 },
+          ]);
+        } else {
+          assert.deepEqual(tvFallback.mock.calls[0].arguments, [
+            { tvId: 12345 },
+          ]);
+        }
+      } finally {
+        missingOverviewLanguage = undefined;
+        settings.main.locale = originalLocale;
+        movieFallback.mock.restore();
+        tvFallback.mock.restore();
+      }
+    });
+
+    it(`does not repeat a ${type} lookup when the default-language overview is missing`, async () => {
+      const settings = getSettings();
+      const originalLocale = settings.main.locale;
+      settings.main.locale = 'en';
+      missingOverviewLanguage = 'en';
+      movieCalls.length = 0;
+      tvShowCalls.length = 0;
+      const movieFallback = mock.method(
+        TheMovieDb.prototype,
+        'getMovieSearchDetails',
+        async () => {
+          throw new Error('Unexpected movie fallback');
+        }
+      );
+      const tvFallback = mock.method(
+        TheMovieDb.prototype,
+        'getTvSearchDetails',
+        async () => {
+          throw new Error('Unexpected TV fallback');
+        }
+      );
+      try {
+        const agent = await loginAs('admin@seerr.dev', 'test1234');
+        const res = await agent.get(`/${type}/12345?language=en`);
+        assert.equal(res.status, 200);
+        assert.equal(res.body.overview, '');
+        assert.equal(
+          type === 'movie' ? movieCalls.length : tvShowCalls.length,
+          1
+        );
+        assert.equal(movieFallback.mock.callCount(), 0);
+        assert.equal(tvFallback.mock.callCount(), 0);
+      } finally {
+        missingOverviewLanguage = undefined;
+        settings.main.locale = originalLocale;
+        movieFallback.mock.restore();
+        tvFallback.mock.restore();
+      }
+    });
+  }
+
+  it('uses the alternate TV provider for a missing overview', async () => {
+    const settings = getSettings();
+    const originalSettings = { ...settings.metadataSettings };
+    const providerCalls: { tvId: number; language?: string }[] = [];
+    const getInstance = mock.method(
+      Tvdb,
+      'getInstance',
+      async () =>
+        ({
+          getTvShow: async (args: { tvId: number; language?: string }) => {
+            providerCalls.push(args);
+            const data = await new TheMovieDb().getTvShow(args);
+            return {
+              ...data,
+              overview: args.language ? '' : 'Provider fallback',
+            };
+          },
+        }) as Tvdb
+    );
+    try {
+      settings.metadataSettings = {
+        ...originalSettings,
+        tv: MetadataProviderType.TVDB,
+      };
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      const res = await agent.get('/tv/12345?language=fr');
+      assert.equal(res.status, 200);
+      assert.equal(res.body.overview, 'Provider fallback');
+      assert.deepEqual(providerCalls, [
+        { tvId: 12345, language: 'fr' },
+        { tvId: 12345 },
+      ]);
+    } finally {
+      settings.metadataSettings = originalSettings;
+      getInstance.mock.restore();
+    }
+  });
+});
+
+describe('TV detail metadata', () => {
+  it('reuses the localized TMDB result when TMDB is the metadata provider', async () => {
+    const agent = await loginAs('admin@seerr.dev', 'test1234');
+    tvShowCalls.length = 0;
+
+    const res = await agent.get('/tv/12345?language=fr');
+
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(tvShowCalls, [{ tvId: 12345, language: 'fr' }]);
+  });
+
+  it('still uses the configured alternate provider for localized details', async () => {
+    const settings = getSettings();
+    const originalSettings = { ...settings.metadataSettings };
+    const providerCalls: { tvId: number; language?: string }[] = [];
+    const getInstance = mock.method(
+      Tvdb,
+      'getInstance',
+      async () =>
+        ({
+          getTvShow: async (args: { tvId: number; language?: string }) => {
+            providerCalls.push(args);
+            const data = await new TheMovieDb().getTvShow(args);
+            return { ...data, overview: 'Alternate provider overview' };
+          },
+        }) as Tvdb
+    );
+
+    try {
+      settings.metadataSettings = {
+        ...originalSettings,
+        tv: MetadataProviderType.TVDB,
+      };
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      const res = await agent.get('/tv/12345?language=fr');
+
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.overview, 'Alternate provider overview');
+      assert.deepStrictEqual(providerCalls, [{ tvId: 12345, language: 'fr' }]);
+    } finally {
+      settings.metadataSettings = originalSettings;
+      getInstance.mock.restore();
+    }
+  });
+});
 
 async function loginAs(email: string, password: string) {
   const settings = getSettings();
@@ -198,6 +398,64 @@ const routes = [
 
 for (const { path, tmdbId, mediaType } of routes) {
   describe(`GET ${path}/:id mediaInfo`, () => {
+    it('starts loading local media while title metadata is pending', async () => {
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      let releaseMetadata!: () => void;
+      let mediaStarted!: () => void;
+      metadataGate = new Promise<void>(
+        (resolve) => (releaseMetadata = resolve)
+      );
+      const started = new Promise<void>((resolve) => (mediaStarted = resolve));
+      const getMedia = mock.method(Media, 'getMedia', async () => {
+        mediaStarted();
+        return undefined;
+      });
+      const response = agent.get(`${path}/${tmdbId}`).then((res) => res);
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+
+      try {
+        await Promise.race([
+          started,
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(
+              () => reject(new Error('Media lookup did not start')),
+              2000
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+        releaseMetadata();
+        metadataGate = undefined;
+        await response;
+        getMedia.mock.restore();
+      }
+      assert.strictEqual((await response).status, 200);
+    });
+
+    it('loads the canonical title when the provider returns a different ID', async () => {
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      returnedId = tmdbId + 1;
+      const getMedia = mock.method(Media, 'getMedia', async () => undefined);
+      try {
+        const res = await agent.get(`${path}/${tmdbId}`);
+        assert.strictEqual(res.status, 200);
+        assert.deepStrictEqual(
+          getMedia.mock.calls.map((call) => call.arguments.slice(0, 2)),
+          [
+            [tmdbId, mediaType],
+            [tmdbId + 1, mediaType],
+          ]
+        );
+        assert.ok(
+          getMedia.mock.calls.every((call) => call.arguments[2]?.id === 1)
+        );
+      } finally {
+        returnedId = undefined;
+        getMedia.mock.restore();
+      }
+    });
+
     it('omits the requesting user’s email and plexId', async () => {
       await seedMedia(mediaType, tmdbId);
       await setViewerPermissions(Permission.REQUEST);

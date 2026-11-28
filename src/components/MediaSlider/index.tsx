@@ -18,7 +18,7 @@ import type {
   TvResult,
 } from '@server/models/Search';
 import Link from 'next/link';
-import { useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import useSWRInfinite from 'swr/infinite';
 
 interface MixedResult {
@@ -53,7 +53,7 @@ const MediaSlider = ({
   sliderKey,
   hideWhenEmpty = false,
   maxItems = 20,
-  initialSize = 2,
+  initialSize = 1,
   onNewTitles,
   emptyMessage,
   errorMessage,
@@ -62,13 +62,16 @@ const MediaSlider = ({
 }: MediaSliderProps) => {
   const settings = useSettings();
   const { hasPermission } = useUser();
+  const requestKey = `${url}?${extraParams ?? ''}`;
+  const [nearEndKey, setNearEndKey] = useState<string>();
+  const nearEnd = nearEndKey === requestKey;
+  const onNearEnd = useCallback(() => setNearEndKey(requestKey), [requestKey]);
   const { data, error, isValidating, mutate, setSize, size } =
     useSWRInfinite<MixedResult>(
       (pageIndex: number, previousPageData: MixedResult | null) => {
         if (previousPageData && pageIndex + 1 > previousPageData.totalPages) {
           return null;
         }
-
         return `${url}?page=${pageIndex + 1}${
           extraParams ? `&${extraParams}` : ''
         }`;
@@ -124,11 +127,14 @@ const MediaSlider = ({
   const visibleCount = visibleTitles.length;
   useEffect(() => {
     if (
-      visibleCount < 24 &&
+      data &&
+      data.length === size &&
+      (visibleCount < maxItems ||
+        (!!linkUrl && nearEnd && visibleCount < maxItems + 4)) &&
       size < 5 &&
       !isValidating &&
       !error &&
-      (data?.[0]?.totalPages ?? 0) > size
+      (data[data.length - 1]?.totalPages ?? 0) > size
     ) {
       setSize(size + 1);
     }
@@ -138,8 +144,18 @@ const MediaSlider = ({
       // at all for our purposes.
       onNewTitles(visibleCount);
     }
-  }, [visibleCount, setSize, size, data, error, isValidating, onNewTitles]);
-
+  }, [
+    visibleCount,
+    maxItems,
+    linkUrl,
+    nearEnd,
+    error,
+    isValidating,
+    setSize,
+    size,
+    data,
+    onNewTitles,
+  ]);
   if (hideWhenEmpty && !visibleTitles.length) return null;
   const isLoading =
     !error &&
@@ -256,6 +272,7 @@ const MediaSlider = ({
             }
             emptyMessage={emptyMessage?.(data?.[0]?.basis)}
             items={finalTitles}
+            onNearEnd={linkUrl ? onNearEnd : undefined}
           />
         )}
       </div>

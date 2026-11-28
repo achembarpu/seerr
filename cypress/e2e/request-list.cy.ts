@@ -27,6 +27,69 @@ describe('Request List', () => {
     cy.intercept('GET', '/api/v1/tv/*').as('getTv');
   });
 
+  it('loads saved request filters without fetching the default page first', () => {
+    cy.fixture('requests.json').then(stubRequests);
+    cy.visit('/requests', {
+      onBeforeLoad(win) {
+        win.localStorage.setItem(
+          'rl-filter-settings',
+          JSON.stringify({
+            currentFilter: 'all',
+            currentSort: 'modified',
+            currentPageSize: 20,
+            currentSortDirection: 'asc',
+          })
+        );
+      },
+    });
+    cy.wait('@getRequests').its('request.url').should('include', 'filter=all');
+    cy.contains('Minions: The Rise of Gru');
+    cy.get('@getRequests.all')
+      .should('have.length', 1)
+      .then(([call]) => {
+        const query = new URL(call.request.url).searchParams;
+        expect(query.get('sort')).to.equal('modified');
+        expect(query.get('take')).to.equal('20');
+        expect(query.get('sortDirection')).to.equal('asc');
+      });
+  });
+
+  it('uses the navigation filter instead of the saved filter on its first request', () => {
+    cy.fixture('requests.json').then(stubRequests);
+    cy.visit('/requests?filter=approved', {
+      onBeforeLoad(win) {
+        win.localStorage.setItem(
+          'rl-filter-settings',
+          JSON.stringify({
+            currentFilter: 'all',
+            currentSort: 'added',
+            currentPageSize: 10,
+            currentSortDirection: 'desc',
+          })
+        );
+      },
+    });
+    cy.wait('@getRequests')
+      .its('request.url')
+      .should('include', 'filter=approved');
+    cy.contains('Minions: The Rise of Gru');
+    cy.get('@getRequests.all').should('have.length', 1);
+  });
+
+  it('loads the default filter if saved filters are malformed', () => {
+    cy.fixture('requests.json').then(stubRequests);
+    cy.visit('/requests', {
+      onBeforeLoad(win) {
+        win.localStorage.setItem('rl-filter-settings', '{');
+      },
+    });
+    cy.wait('@getRequests')
+      .its('request.url')
+      .should('include', 'filter=pending');
+    cy.contains('Minions: The Rise of Gru');
+    cy.get('@getRequests.all').should('have.length', 1);
+  });
+
   it('does not refetch each request on load', () => {
     cy.fixture('requests.json').then(stubRequests);
     visitRequests();
@@ -77,7 +140,8 @@ describe('Request List', () => {
 
       stubRequests(pending);
       cy.visit('/');
-      cy.wait('@getRequest');
+      cy.wait('@getRequests');
+      cy.contains('Minions: The Rise of Gru');
 
       stubRequests(approved);
       // A full reload would empty the SWR cache the home page just filled
@@ -96,7 +160,7 @@ describe('Request List', () => {
     cy.contains('button', 'Decline').should('not.exist');
   });
 
-  it('polls a request with an active download', () => {
+  it('polls an active download and stops when it leaves the queue', () => {
     cy.clock(Date.now(), ['setTimeout', 'clearTimeout']);
     cy.fixture('requests.json').then((fixture) => {
       const requests = Cypress._.cloneDeep(fixture);
@@ -117,11 +181,90 @@ describe('Request List', () => {
     });
     visitRequests();
 
+    cy.fixture('requests.json').then((requests) => {
+      cy.intercept('GET', requestDetailUrl, requests.results[0]).as(
+        'finishedRequest'
+      );
+    });
+
     cy.tick(15000);
 
-    cy.wait('@getRequest')
+    cy.wait('@finishedRequest')
       .its('request.url')
       .should('match', /\/api\/v1\/request\/101$/);
-    cy.get('@getRequest.all').should('have.length', 1);
+    cy.tick(45000);
+    cy.get('@finishedRequest.all').should('have.length', 1);
+  });
+
+  it('pauses offscreen request polling and refreshes when a row returns', () => {
+    cy.clock(Date.now(), ['setTimeout', 'clearTimeout', 'Date']);
+    cy.viewport(1280, 600);
+    cy.fixture('requests.json').then((fixture) => {
+      const requests = Cypress._.cloneDeep(fixture);
+      requests.results = Array.from({ length: 10 }, (_, index) => {
+        const item = Cypress._.cloneDeep(fixture.results[0]);
+        item.id = 101 + index;
+        item.media.downloadStatus = [
+          {
+            mediaType: 'movie',
+            externalId: 1,
+            size: 1000,
+            sizeLeft: 500,
+            status: 'downloading',
+            timeLeft: '00:10:00',
+            estimatedCompletionTime: '2099-01-01T00:00:00.000Z',
+            title: 'Minions: The Rise of Gru',
+            downloadId: 'download-1',
+          },
+        ];
+        return item;
+      });
+      stubRequests(requests);
+      cy.visit('/requests');
+      cy.wait('@getRequests');
+      cy.contains('Minions: The Rise of Gru');
+      cy.tick(15000);
+      cy.wait('@getRequest');
+      cy.wait(300);
+      cy.get('@getRequest.all').then((calls) => {
+        expect(
+          calls.some((call) => call.request.url.endsWith('/110'))
+        ).to.equal(false);
+      });
+
+      cy.scrollTo('bottom');
+      cy.wait(300);
+      cy.tick(15000);
+      cy.get('@getRequest.all').should((calls) => {
+        expect(
+          calls.some((call) => call.request.url.endsWith('/110'))
+        ).to.equal(true);
+      });
+
+      cy.scrollTo('top');
+      cy.wait(300);
+      cy.get('@getRequest.all').then((calls) => {
+        const before = calls.filter((call) =>
+          call.request.url.endsWith('/110')
+        ).length;
+        cy.tick(30000);
+        cy.wait(300);
+        cy.get('@getRequest.all').then((later) => {
+          expect(
+            later.filter((call) => call.request.url.endsWith('/110')).length
+          ).to.equal(before);
+        });
+        cy.then(() => {
+          requests.results[9].media.downloadStatus = [];
+        });
+        cy.scrollTo('bottom');
+        cy.wait(300);
+        cy.get('@getRequest.all').should((later) => {
+          expect(
+            later.filter((call) => call.request.url.endsWith('/110')).length
+          ).to.equal(before + 1);
+        });
+      });
+    });
   });
 });

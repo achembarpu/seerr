@@ -4,10 +4,11 @@ import RTFresh from '@app/assets/rt_fresh.svg';
 import RTRotten from '@app/assets/rt_rotten.svg';
 import Spinner from '@app/assets/spinner.svg';
 import TmdbLogo from '@app/assets/tmdb_logo.svg';
-import BlocklistModal from '@app/components/BlocklistModal';
+import BlocklistModal from '@app/components/BlocklistModal/Deferred';
 import Badge from '@app/components/Common/Badge';
 import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
+import DeferredSlider from '@app/components/Common/DeferredSlider';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import type { PlayButtonLink } from '@app/components/Common/PlayButton';
@@ -17,7 +18,7 @@ import Tag from '@app/components/Common/Tag';
 import Tooltip from '@app/components/Common/Tooltip';
 import ExternalLinkBlock from '@app/components/ExternalLinkBlock';
 import IssueModal from '@app/components/IssueModal';
-import ManageSlideOver from '@app/components/ManageSlideOver';
+import ManageSlideOver from '@app/components/ManageSlideOver/Deferred';
 import MediaSlider from '@app/components/MediaSlider';
 import PersonCard from '@app/components/PersonCard';
 import RequestButton from '@app/components/RequestButton';
@@ -78,6 +79,7 @@ import {
 } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR from 'swr';
+import { buildSeasonLookups } from './seasonLookups';
 
 const messages = defineMessages('components.TvDetails', {
   firstAirDate: 'First Air Date',
@@ -147,9 +149,14 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
     mutate: revalidate,
   } = useSWR<TvDetailsType>(`/api/v1/tv/${router.query.tvId}`, {
     fallbackData: tv,
+    revalidateOnMount: !tv,
     refreshInterval: (latest) =>
       mediaRefreshInterval(latest?.mediaInfo, sawDownload, 15000),
   });
+
+  useEffect(() => {
+    if (tv) revalidate(tv, false);
+  }, [tv, revalidate]);
 
   const { data: ratingData } = useSWR<RTRating>(
     `/api/v1/tv/${router.query.tvId}/ratings`
@@ -158,6 +165,14 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
   const sortedCrew = useMemo(
     () => sortCrewPriority(data?.credits.crew ?? []),
     [data]
+  );
+  const seasonLookups = useMemo(
+    () =>
+      buildSeasonLookups(
+        data?.mediaInfo?.seasons ?? [],
+        data?.mediaInfo?.requests ?? []
+      ),
+    [data?.mediaInfo?.seasons, data?.mediaInfo?.requests]
   );
 
   useEffect(() => {
@@ -193,6 +208,17 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
   if (!data) {
     return <ErrorPage statusCode={404} />;
   }
+
+  const show4k =
+    settings.currentSettings.series4kEnabled &&
+    hasPermission(
+      [
+        Permission.MANAGE_REQUESTS,
+        Permission.REQUEST_4K,
+        Permission.REQUEST_4K_TV,
+      ],
+      { type: 'or' }
+    );
 
   const mediaLinks: PlayButtonLink[] = [];
 
@@ -655,6 +681,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
               >
                 <Button
                   buttonType={'ghost'}
+                  aria-label={intl.formatMessage(globalMessages.addToBlocklist)}
                   className="z-40 mr-2"
                   buttonSize={'md'}
                   onClick={() => setShowBlocklistModal(true)}
@@ -727,6 +754,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
               <Tooltip content={intl.formatMessage(messages.reportissue)}>
                 <Button
                   buttonType="warning"
+                  aria-label={intl.formatMessage(messages.reportissue)}
                   onClick={() => setShowIssueModal(true)}
                   className="ml-2 first:ml-0"
                 >
@@ -738,6 +766,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
             <Tooltip content={intl.formatMessage(messages.manageseries)}>
               <Button
                 buttonType="ghost"
+                aria-label={intl.formatMessage(messages.manageseries)}
                 onClick={() => setShowManager(true)}
                 className="relative ml-2 first:ml-0"
               >
@@ -833,52 +862,18 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                   season.seasonNumber !== 0
               )
               .map((season) => {
-                const show4k =
-                  settings.currentSettings.series4kEnabled &&
-                  hasPermission(
-                    [
-                      Permission.MANAGE_REQUESTS,
-                      Permission.REQUEST_4K,
-                      Permission.REQUEST_4K_TV,
-                    ],
-                    {
-                      type: 'or',
-                    }
-                  );
-                const mSeason = (data.mediaInfo?.seasons ?? []).find(
-                  (s) =>
-                    season.seasonNumber === s.seasonNumber &&
-                    s.status !== MediaStatus.UNKNOWN
+                const mSeason = seasonLookups.standardSeasons.get(
+                  season.seasonNumber
                 );
-                const mSeason4k = (data.mediaInfo?.seasons ?? []).find(
-                  (s) =>
-                    season.seasonNumber === s.seasonNumber &&
-                    s.status4k !== MediaStatus.UNKNOWN
+                const mSeason4k = seasonLookups.fourKSeasons.get(
+                  season.seasonNumber
                 );
-                const request = (data.mediaInfo?.requests ?? [])
-                  .filter(
-                    (r) =>
-                      !!r.seasons.find(
-                        (s) => s.seasonNumber === season.seasonNumber
-                      ) && !r.is4k
-                  )
-                  .sort(
-                    (a, b) =>
-                      new Date(b.createdAt).getTime() -
-                      new Date(a.createdAt).getTime()
-                  )[0];
-                const request4k = (data.mediaInfo?.requests ?? [])
-                  .filter(
-                    (r) =>
-                      !!r.seasons.find(
-                        (s) => s.seasonNumber === season.seasonNumber
-                      ) && r.is4k
-                  )
-                  .sort(
-                    (a, b) =>
-                      new Date(b.createdAt).getTime() -
-                      new Date(a.createdAt).getTime()
-                  )[0];
+                const request = seasonLookups.standardRequests.get(
+                  season.seasonNumber
+                )?.request;
+                const request4k = seasonLookups.fourKRequests.get(
+                  season.seasonNumber
+                )?.request;
 
                 if (season.episodeCount === 0) {
                   return null;
@@ -1389,18 +1384,20 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
           />
         </>
       )}
-      <MediaSlider
-        sliderKey="more-like-this"
-        maxItems={12}
-        linkUrl={`/tv/${data.id}/similar`}
-        title={intl.formatMessage(messages.moreLikeThis)}
-        url="/api/v1/search/smart/similar"
-        extraParams={`mediaType=tv&id=${data.id}&preview=true`}
-        initialSize={1}
-        loadingMessage={intl.formatMessage(globalMessages.loading)}
-        emptyMessage={() => intl.formatMessage(globalMessages.noresults)}
-        errorMessage={intl.formatMessage(globalMessages.error)}
-      />
+      <DeferredSlider>
+        <MediaSlider
+          sliderKey="more-like-this"
+          maxItems={12}
+          linkUrl={`/tv/${data.id}/similar`}
+          title={intl.formatMessage(messages.moreLikeThis)}
+          url="/api/v1/search/smart/similar"
+          extraParams={`mediaType=tv&id=${data.id}&preview=true`}
+          initialSize={1}
+          loadingMessage={intl.formatMessage(globalMessages.loading)}
+          emptyMessage={() => intl.formatMessage(globalMessages.noresults)}
+          errorMessage={intl.formatMessage(globalMessages.error)}
+        />
+      </DeferredSlider>
       <div className="extra-bottom-space relative" />
     </div>
   );

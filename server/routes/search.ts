@@ -463,22 +463,26 @@ searchRoutes.get('/suggestions', async (req, res) => {
     controller.signal.throwIfAborted();
     const tmdb = new TheMovieDb();
     const language = (req.query.language as string) ?? req.locale;
-    const localCards = new Map<string, MediaCard>();
-    const indexedCardsReady = Promise.all(
-      (['movie', 'tv'] as const).map(async (type) => {
-        const ids = matches
-          .filter(
-            (match) => match.source !== 'imdb' && match.mediaType === type
-          )
-          .map((match) => match.sourceId);
-        if (!ids.length) return;
-        const indexed = await smartSearch
-          .indexedTitleCards(type, ids, language ?? 'en')
-          .catch(() => []);
-        for (const { sourceId, card } of indexed)
-          localCards.set(`${type}:${sourceId}`, card as unknown as MediaCard);
-      })
-    );
+    const getIndexedCards = async (type: 'movie' | 'tv') => {
+      const ids = matches
+        .filter((match) => match.source !== 'imdb' && match.mediaType === type)
+        .map((match) => match.sourceId);
+      const indexed = ids.length
+        ? await smartSearch
+            .indexedTitleCards(type, ids, language ?? 'en')
+            .catch(() => [])
+        : [];
+      return new Map(
+        indexed.map(({ sourceId, card }) => [
+          sourceId,
+          card as unknown as MediaCard,
+        ])
+      );
+    };
+    const indexedCards = {
+      movie: getIndexedCards('movie'),
+      tv: getIndexedCards('tv'),
+    };
 
     const results: MediaCard[] = [];
     const scores: number[] = [];
@@ -499,9 +503,11 @@ searchRoutes.get('/suggestions', async (req, res) => {
           const key = JSON.stringify([language, source, id]);
           const cached = titleCards.get(key);
           if (cached !== undefined) return cached;
-          if (source !== 'imdb') await indexedCardsReady;
+          const local =
+            source !== 'imdb'
+              ? (await indexedCards[mediaType]).get(sourceId)
+              : undefined;
           controller.signal.throwIfAborted();
-          const local = source !== 'imdb' ? localCards.get(id) : undefined;
           // The indexed card is already current enough for search and needs no
           // per-title request. Don't cache it independently of the index.
           if (local) return local;
@@ -587,6 +593,7 @@ searchRoutes.get('/suggestions', async (req, res) => {
       .status(503)
       .json({ results: [], message: 'Local title search is unavailable.' });
   } finally {
+    controller.abort();
     res.off('close', abort);
   }
 });

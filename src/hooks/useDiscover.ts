@@ -2,7 +2,7 @@ import useToasts from '@app/hooks/useToasts';
 import globalMessages from '@app/i18n/globalMessages';
 import { isMediaAvailable } from '@app/utils/mediaAvailability';
 import { MediaStatus } from '@server/constants/media';
-import { useEffect } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useIntl } from 'react-intl';
 import useSWRInfinite from 'swr/infinite';
 import useSettings from './useSettings';
@@ -65,7 +65,7 @@ const useDiscover = <
     hideAvailable = true,
     hideBlocklisted = true,
     hideRequested = true,
-    initialSize = 3,
+    initialSize = 1,
     continueThroughHiddenPages = false,
   } = {}
 ): DiscoverResult<T, S> => {
@@ -73,7 +73,7 @@ const useDiscover = <
   const { hasPermission } = useUser();
   const { addToast } = useToasts();
   const intl = useIntl();
-  const { data, error, size, setSize, isValidating, mutate } = useSWRInfinite<
+  const { data, error, size, setSize, mutate } = useSWRInfinite<
     BaseSearchResult<T> & S
   >(
     (pageIndex: number, previousPageData) => {
@@ -103,69 +103,68 @@ const useDiscover = <
     }
   );
 
-  const resultIds = new Set<string>();
+  const fetchingMore = useRef(false);
 
-  const isLoadingInitialData = !data && !error;
+  const isLoadingFirstPage = !data && !error;
   const isLoadingMore =
-    isLoadingInitialData ||
-    (size > 0 &&
+    isLoadingFirstPage ||
+    (!error &&
       !!data &&
-      typeof data[size - 1] === 'undefined' &&
-      isValidating);
+      size > data.length &&
+      (data[data.length - 1]?.totalPages ?? 0) > data.length);
 
-  const fetchMore = () => {
-    setSize(size + 1);
-  };
-
-  let titles = (data ?? []).reduce((a, v) => {
-    const results: T[] = [];
-
-    for (const result of v.results) {
-      const key = `${result.mediaType}:${result.id}`;
-      if (!resultIds.has(key)) {
-        resultIds.add(key);
-        results.push(result);
-      }
-    }
-
-    return [...a, ...results];
-  }, [] as T[]);
-
-  if (settings.currentSettings.hideAvailable && hideAvailable) {
-    titles = titles.filter(
-      (i) =>
-        !(i.mediaType === 'movie' || i.mediaType === 'tv') ||
-        !isMediaAvailable(i.mediaInfo)
-    );
-  }
-
-  if (
+  const shouldHideAvailable =
+    settings.currentSettings.hideAvailable && hideAvailable;
+  const shouldHideBlocklisted =
     settings.currentSettings.hideBlocklisted &&
     hideBlocklisted &&
-    hasPermission(Permission.MANAGE_BLOCKLIST)
-  ) {
-    titles = titles.filter(
-      (i) =>
-        !(i.mediaType === 'movie' || i.mediaType === 'tv') ||
-        i.mediaInfo?.status !== MediaStatus.BLOCKLISTED
-    );
-  }
-
-  if (settings.currentSettings.hideRequested && hideRequested) {
-    titles = titles.filter((i) => {
-      if (i.mediaType !== 'movie' && i.mediaType !== 'tv') {
-        return true;
+    hasPermission(Permission.MANAGE_BLOCKLIST);
+  const shouldHideRequested =
+    settings.currentSettings.hideRequested && hideRequested;
+  const titles = useMemo(() => {
+    const resultIds = new Set<string>();
+    const results: T[] = [];
+    for (const page of data ?? []) {
+      for (const item of page.results) {
+        const key = `${item.mediaType}:${item.id}`;
+        if (resultIds.has(key)) continue;
+        resultIds.add(key);
+        if (item.mediaType === 'movie' || item.mediaType === 'tv') {
+          if (shouldHideAvailable && isMediaAvailable(item.mediaInfo)) continue;
+          if (
+            shouldHideBlocklisted &&
+            item.mediaInfo?.status === MediaStatus.BLOCKLISTED
+          )
+            continue;
+          if (shouldHideRequested && item.mediaInfo?.hasActiveRequest) continue;
+        }
+        results.push(item);
       }
+    }
+    return results;
+  }, [data, shouldHideAvailable, shouldHideBlocklisted, shouldHideRequested]);
 
-      return !i.mediaInfo?.hasActiveRequest;
-    });
-  }
-
-  const isEmpty = !isLoadingInitialData && titles?.length === 0;
   const isReachingEnd =
     (!continueThroughHiddenPages &&
-      (isEmpty || (!!data && (data.at(-1)?.results.length ?? 0) < 20))) ||
+      !!data &&
+      (data[data.length - 1]?.results.length ?? 0) < 20) ||
     (!!data && (data[data.length - 1]?.totalPages ?? 0) <= data.length);
+  const isLoadingInitialData =
+    isLoadingFirstPage || (titles.length === 0 && isLoadingMore);
+  const isEmpty = !isLoadingInitialData && titles.length === 0 && isReachingEnd;
+
+  const fetchMore = () => {
+    if (fetchingMore.current || isLoadingMore || isReachingEnd || error) return;
+    fetchingMore.current = true;
+    void setSize(size + 1).then(
+      () => {
+        fetchingMore.current = false;
+      },
+      () => {
+        fetchingMore.current = false;
+      }
+    );
+  };
 
   useEffect(() => {
     if (error && titles.length) {

@@ -72,7 +72,7 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
     const tmdb = new TheMovieDb();
 
     try {
-      const movie = await tmdb.getMovie({
+      const movie = await tmdb.getMovieBasicDetails({
         movieId: entity.media.tmdbId,
       });
 
@@ -145,7 +145,7 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
     const tmdb = new TheMovieDb();
 
     try {
-      const tv = await tmdb.getTvShow({ tvId: entity.media.tmdbId });
+      const tv = await tmdb.getTvBasicDetails({ tvId: entity.media.tmdbId });
 
       notificationManager.sendNotification(Notification.MEDIA_AVAILABLE, {
         event: `${entity.is4k ? '4K ' : ''}Series Request Now Available`,
@@ -401,7 +401,9 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
           apiKey: radarrSettings.apiKey,
           url: RadarrAPI.buildUrl(radarrSettings, '/api/v3'),
         });
-        const movie = await tmdb.getMovie({ movieId: entity.media.tmdbId });
+        const movie = await tmdb.getMovieBasicDetails({
+          movieId: entity.media.tmdbId,
+        });
 
         if (radarrSettings.tagRequests) {
           const radarrTags = await radarr.getTags();
@@ -655,7 +657,7 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
           apiKey: sonarrSettings.apiKey,
           url: SonarrAPI.buildUrl(sonarrSettings, '/api/v3'),
         });
-        const series = await tmdb.getTvShow({ tvId: media.tmdbId });
+        const series = await tmdb.getTvRequestDetails({ tvId: media.tmdbId });
         const tvdbId = series.external_ids.tvdb_id ?? media.tvdbId;
 
         if (!tvdbId) {

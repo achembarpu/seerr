@@ -3,6 +3,7 @@ import type { PermissionCheckOptions } from '@server/lib/permissions';
 import { hasPermission, Permission } from '@server/lib/permissions';
 import type { NotificationAgentKey } from '@server/lib/settings';
 import { useRouter } from 'next/router';
+import { useCallback } from 'react';
 import type { MutatorCallback } from 'swr';
 import useSWR from 'swr';
 
@@ -55,7 +56,12 @@ interface UserHookResponse {
 export const useUser = ({
   id,
   initialData,
-}: { id?: number; initialData?: User } = {}): UserHookResponse => {
+  monitorSession = false,
+}: {
+  id?: number;
+  initialData?: User;
+  monitorSession?: boolean;
+} = {}): UserHookResponse => {
   const router = useRouter();
   const isAuthPage = /^\/(login|setup|resetpassword(?:\/|$))/.test(
     router.pathname
@@ -67,20 +73,20 @@ export const useUser = ({
     mutate: revalidate,
   } = useSWR<User>(id ? `/api/v1/user/${id}` : `/api/v1/auth/me`, {
     fallbackData: initialData,
-    refreshInterval: !isAuthPage ? 30000 : 0,
+    refreshInterval: !isAuthPage && (id || monitorSession) ? 30000 : 0,
     revalidateOnFocus: !isAuthPage,
-    revalidateOnMount: !isAuthPage,
+    revalidateOnMount: !isAuthPage && (!!id || monitorSession),
     revalidateOnReconnect: !isAuthPage,
     errorRetryInterval: 30000,
     shouldRetryOnError: false,
   });
 
-  const checkPermission = (
-    permission: Permission | Permission[],
-    options?: PermissionCheckOptions
-  ): boolean => {
-    return hasPermission(permission, data?.permissions ?? 0, options);
-  };
+  const permissions = data?.permissions ?? 0;
+  const checkPermission = useCallback(
+    (permission: Permission | Permission[], options?: PermissionCheckOptions) =>
+      hasPermission(permission, permissions, options),
+    [permissions]
+  );
 
   return {
     user: data,
