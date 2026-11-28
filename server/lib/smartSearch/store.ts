@@ -886,20 +886,59 @@ export class SmartStore {
         const terms = [
           ...new Set([...phrases.keys()].flatMap((key) => key.split(' '))),
         ].slice(0, 256);
-        const frequencies = new Map(
+        // fts5vocab exposes indexed tokens after Porter stemming, not the
+        // original words. Tokenize with the same SQLite tokenizer before
+        // looking up document frequencies so rarity reflects the index.
+        await this.run(
+          `CREATE VIRTUAL TABLE IF NOT EXISTS temp.smart_keyword_tokenizer
+           USING fts5(token, tokenize='porter unicode61 remove_diacritics 2')`,
+          [],
+          connection
+        );
+        await this.run(
+          `CREATE VIRTUAL TABLE IF NOT EXISTS temp.smart_keyword_token_instances
+           USING fts5vocab('temp', 'smart_keyword_tokenizer', 'instance')`,
+          [],
+          connection
+        );
+        await this.run(
+          'DELETE FROM temp.smart_keyword_tokenizer',
+          [],
+          connection
+        );
+        await this.run(
+          `INSERT INTO temp.smart_keyword_tokenizer(rowid, token) VALUES ${terms.map(() => '(?, ?)').join(',')}`,
+          terms.flatMap((term, index) => [index + 1, term]),
+          connection
+        );
+        const tokens = new Map(
           (
-            await this.all<{ term: string; doc: number }>(
-              `SELECT term, doc FROM smart_keyword_terms WHERE term IN (${terms.map(() => '?').join(',')})`,
-              terms,
+            await this.all<{ doc: number; term: string }>(
+              'SELECT doc, term FROM temp.smart_keyword_token_instances',
+              [],
               connection
             )
-          ).map(({ term, doc }) => [term, doc])
+          ).map(({ doc, term }) => [terms[doc - 1], term])
+        );
+        const indexedTerms = [...new Set(tokens.values())];
+        const frequencies = new Map(
+          indexedTerms.length
+            ? (
+                await this.all<{ term: string; doc: number }>(
+                  `SELECT term, doc FROM smart_keyword_terms WHERE term IN (${indexedTerms.map(() => '?').join(',')})`,
+                  indexedTerms,
+                  connection
+                )
+              ).map(({ term, doc }) => [term, doc])
+            : []
         );
         const themes = [...phrases]
           .map(([key, label]) => {
             const words = [...new Set(key.split(' '))];
             const frequency = Math.min(
-              ...words.map((word) => frequencies.get(word) ?? 1200)
+              ...words.map(
+                (word) => frequencies.get(tokens.get(word) ?? '') ?? 1200
+              )
             );
             // Use frequency as a prior, with a lower ceiling for single words.
             const weight =

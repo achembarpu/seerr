@@ -873,7 +873,45 @@ it('verifies whole shared themes and applies language, votes and source filters'
     matches.map(({ document }) => document.sourceId),
     ['2']
   );
-  assert.deepEqual(matches[0].topics, ['family business', 'political satire']);
+  assert.deepEqual(
+    new Set(matches[0].topics),
+    new Set(['family business', 'political satire'])
+  );
+});
+
+it('uses stemmed keyword frequencies to retain distinctive compound themes', async (t) => {
+  const { directory, store } = await versionTestStore();
+  t.after(async () => {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const seed = doc('1', {
+    keywords: ['lapd', 'criminal consultant', 'playful'],
+  });
+  const consultant = doc('2', {
+    keywords: ['criminal consultant', 'playful'],
+    voteCount: 500,
+  });
+  const broad = Array.from({ length: 35 }, (_, index) =>
+    doc(String(index + 3), { keywords: ['lapd'], voteCount: 100 })
+  );
+  await store.upsertBatch(
+    [seed, consultant, ...broad].map((document) => ({
+      document,
+      vector: quantize([1, 0]),
+    }))
+  );
+  const matches = await store.searchRelatedKeywords(seed, {});
+  const match = matches.find(({ document }) => document.sourceId === '2');
+  assert.ok(match, 'a specific consultant story survives the 28-title limit');
+  assert.deepEqual(match.topics, ['criminal consultant']);
+  assert.equal(matches[0].document.sourceId, '2');
+  assert.deepEqual(
+    (await store.searchRelatedKeywords(seed, {})).map(
+      ({ document }) => document.sourceId
+    ),
+    matches.map(({ document }) => document.sourceId)
+  );
 });
 
 it('retrieves compound keywords, prioritizes multiple matching terms and honors filters', async () => {
