@@ -787,6 +787,7 @@ export class SmartSearchService {
         );
         if (results.every((result) => result.status === 'rejected')) break;
       }
+      if (stored) this.relatedContent.clear();
       if (entries.length === batchSize && stored > 0) retryAfter = 15000;
     })()
       .catch((error) => {
