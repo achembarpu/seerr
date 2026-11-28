@@ -787,12 +787,6 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     ).data;
   }
 
-  public async getSmartKeywords(
-    mediaType: 'movie' | 'tv',
-    id: number,
-    signal?: AbortSignal
-  ): Promise<TmdbKeyword[] | undefined> {
-    const { data } = await this.axios.get<{
   public async getSmartTranslations(
     mediaType: 'movie' | 'tv',
     id: number,
@@ -810,6 +804,12 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     return data.translations;
   }
 
+  public async getSmartKeywords(
+    mediaType: 'movie' | 'tv',
+    id: number,
+    signal?: AbortSignal
+  ): Promise<TmdbKeyword[] | undefined> {
+    const { data } = await this.axios.get<{
       keywords?: TmdbKeyword[];
       results?: TmdbKeyword[];
     }>(`/${mediaType}/${id}/keywords`, { signal, timeout: 30000 });
