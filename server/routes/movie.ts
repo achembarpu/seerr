@@ -15,24 +15,29 @@ const movieRoutes = Router();
 
 movieRoutes.get('/:id', async (req, res, next) => {
   const tmdb = new TheMovieDb();
+  const requestedId = Number(req.params.id);
 
   try {
-    const [tmdbMovie, onUserWatchlist] = await Promise.all([
+    const [tmdbMovie, onUserWatchlist, requestedMedia] = await Promise.all([
       tmdb.getMovie({
-        movieId: Number(req.params.id),
+        movieId: requestedId,
         language: (req.query.language as string) ?? req.locale,
       }),
       getRepository(Watchlist).exist({
         where: {
-          tmdbId: Number(req.params.id),
+          tmdbId: requestedId,
           mediaType: MediaType.MOVIE,
           requestedBy: {
             id: req.user?.id,
           },
         },
       }),
+      Media.getMedia(requestedId, MediaType.MOVIE),
     ]);
-    const media = await Media.getMedia(tmdbMovie.id, MediaType.MOVIE);
+    const media =
+      tmdbMovie.id === requestedId
+        ? requestedMedia
+        : await Media.getMedia(tmdbMovie.id, MediaType.MOVIE);
 
     const data = mapMovieDetails(
       tmdbMovie,

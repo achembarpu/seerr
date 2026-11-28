@@ -35,12 +35,15 @@ const OWNER_EMAIL = 'owner@seerr.dev';
 const OWNER_PLEX_ID = 918273;
 const COMMENT_BODY = 'Only visible to issue viewers';
 const tvShowCalls: { tvId: number; language?: string }[] = [];
+let metadataGate: Promise<void> | undefined;
+let returnedId: number | undefined;
 
 Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
   get() {
-    return async ({ movieId }: { movieId: number }) =>
-      ({
-        id: movieId,
+    return async ({ movieId }: { movieId: number }) => {
+      if (metadataGate) await metadataGate;
+      return {
+        id: returnedId ?? movieId,
         genres: [],
         original_language: 'en',
         overview: 'overview',
@@ -52,7 +55,8 @@ Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
         production_countries: [],
         spoken_languages: [],
         videos: { results: [] },
-      }) as unknown as TmdbMovieDetails;
+      } as unknown as TmdbMovieDetails;
+    };
   },
   set() {},
   configurable: true,
@@ -62,8 +66,9 @@ Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
   get() {
     return async ({ tvId, language }: { tvId: number; language?: string }) => {
       tvShowCalls.push({ tvId, language });
+      if (metadataGate) await metadataGate;
       return {
-        id: tvId,
+        id: returnedId ?? tvId,
         genres: [],
         original_language: 'en',
         overview: 'overview',
@@ -248,6 +253,61 @@ const routes = [
 
 for (const { path, tmdbId, mediaType } of routes) {
   describe(`GET ${path}/:id mediaInfo`, () => {
+    it('starts loading local media while title metadata is pending', async () => {
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      let releaseMetadata!: () => void;
+      let mediaStarted!: () => void;
+      metadataGate = new Promise<void>(
+        (resolve) => (releaseMetadata = resolve)
+      );
+      const started = new Promise<void>((resolve) => (mediaStarted = resolve));
+      const getMedia = mock.method(Media, 'getMedia', async () => {
+        mediaStarted();
+        return undefined;
+      });
+      const response = agent.get(`${path}/${tmdbId}`).then((res) => res);
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+
+      try {
+        await Promise.race([
+          started,
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(
+              () => reject(new Error('Media lookup did not start')),
+              2000
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+        releaseMetadata();
+        metadataGate = undefined;
+        await response;
+        getMedia.mock.restore();
+      }
+      assert.strictEqual((await response).status, 200);
+    });
+
+    it('loads the canonical title when the provider returns a different ID', async () => {
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      returnedId = tmdbId + 1;
+      const getMedia = mock.method(Media, 'getMedia', async () => undefined);
+      try {
+        const res = await agent.get(`${path}/${tmdbId}`);
+        assert.strictEqual(res.status, 200);
+        assert.deepStrictEqual(
+          getMedia.mock.calls.map((call) => call.arguments),
+          [
+            [tmdbId, mediaType],
+            [tmdbId + 1, mediaType],
+          ]
+        );
+      } finally {
+        returnedId = undefined;
+        getMedia.mock.restore();
+      }
+    });
+
     it('omits the requesting user’s email and plexId', async () => {
       await seedMedia(mediaType, tmdbId);
       await setViewerPermissions(Permission.REQUEST);

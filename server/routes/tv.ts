@@ -16,20 +16,22 @@ const tvRoutes = Router();
 
 tvRoutes.get('/:id', async (req, res, next) => {
   const tmdb = new TheMovieDb();
+  const requestedId = Number(req.params.id);
 
   try {
     const language = (req.query.language as string) ?? req.locale;
-    const [tmdbTv, onUserWatchlist] = await Promise.all([
-      tmdb.getTvShow({ tvId: Number(req.params.id), language }),
+    const [tmdbTv, onUserWatchlist, requestedMedia] = await Promise.all([
+      tmdb.getTvShow({ tvId: requestedId, language }),
       getRepository(Watchlist).exist({
         where: {
-          tmdbId: Number(req.params.id),
+          tmdbId: requestedId,
           mediaType: MediaType.TV,
           requestedBy: {
             id: req.user?.id,
           },
         },
       }),
+      Media.getMedia(requestedId, MediaType.TV),
     ]);
     const metadataProvider = tmdbTv.keywords.results.some(
       (keyword: TmdbKeyword) => keyword.id === ANIME_KEYWORD_ID
@@ -40,10 +42,13 @@ tvRoutes.get('/:id', async (req, res, next) => {
       metadataProvider instanceof TheMovieDb
         ? tmdbTv
         : await metadataProvider.getTvShow({
-            tvId: Number(req.params.id),
+            tvId: requestedId,
             language,
           });
-    const media = await Media.getMedia(tv.id, MediaType.TV);
+    const media =
+      tv.id === requestedId
+        ? requestedMedia
+        : await Media.getMedia(tv.id, MediaType.TV);
 
     const data = mapTvDetails(tv, media?.filter(req.user), onUserWatchlist);
 
