@@ -1368,3 +1368,100 @@ it('applies plot filters before limiting the ranked candidate pool', async () =>
     await store.close();
   }
 });
+
+it('loads independently enriched keywords with an indexed recommendation seed', async () => {
+  const store = new SmartStore(':memory:');
+  try {
+    await store.initialize();
+    const seed = doc('seed');
+    const vector = quantize([1, 0]);
+    await store.upsert(seed, vector);
+    assert.equal(
+      (await store.find('tmdb', 'movie', 'seed'))?.document.keywords,
+      undefined
+    );
+    await store.setKeywords('tmdb', 'movie', 'seed', [
+      'media empire',
+      'family business',
+    ]);
+    assert.deepEqual(
+      (await store.find('tmdb', 'movie', 'seed'))?.document.keywords,
+      ['media empire', 'family business']
+    );
+    await store.setKeywords('tmdb', 'movie', 'seed', []);
+    assert.deepEqual(
+      (await store.find('tmdb', 'movie', 'seed'))?.document.keywords,
+      []
+    );
+  } finally {
+    await store.close();
+  }
+});
+
+it('keeps specific shared themes visible alongside adaptation labels', async () => {
+  const store = new SmartStore(':memory:');
+  try {
+    await store.initialize();
+    const seed = doc('seed', {
+      keywords: [
+        'based on graphic novel',
+        'murder investigation',
+        'family secrets',
+      ],
+    });
+    const match = doc('candidate', {
+      keywords: [
+        'based on graphic novel',
+        'murder investigation',
+        'family secrets',
+      ],
+    });
+    const vector = quantize([1, 0]);
+    await store.upsertBatch([
+      { document: seed, vector },
+      { document: match, vector },
+    ]);
+    const results = await store.searchRelatedKeywords(seed, {
+      mediaType: 'movie',
+    });
+    assert.deepEqual(results[0].topics, [
+      'murder investigation',
+      'family secrets',
+      'based on graphic novel',
+    ]);
+  } finally {
+    await store.close();
+  }
+});
+
+it('finds exact multiword themes beyond partial keyword matches', async () => {
+  const store = new SmartStore(':memory:');
+  try {
+    await store.initialize();
+    const seed = doc('seed', { keywords: ['family business'] });
+    const vector = quantize([1, 0]);
+    await store.upsertBatch([
+      { document: seed, vector },
+      ...Array.from({ length: 350 }, (_, index) => ({
+        document: doc(`partial-${index}`, {
+          keywords: ['family', 'business'],
+        }),
+        vector,
+      })),
+      {
+        document: doc('exact-theme', { keywords: ['family business'] }),
+        vector,
+      },
+    ]);
+    const results = await store.searchRelatedKeywords(seed, {
+      mediaType: 'movie',
+    });
+    assert.deepEqual(
+      results.map(({ document }) => document.sourceId),
+      ['exact-theme']
+    );
+    assert.deepEqual(results[0].topics, ['family business']);
+  } finally {
+    await store.close();
+  }
+});

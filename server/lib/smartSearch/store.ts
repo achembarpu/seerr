@@ -819,7 +819,7 @@ export class SmartStore {
           SELECT smart_keywords.rowid AS id, smart_keywords.rank AS rank
           FROM smart_keywords CROSS JOIN smart_documents d ON d.id = smart_keywords.rowid
           WHERE smart_keywords MATCH ? AND d.source = ? AND ${clauses.join(' AND ')}
-          ORDER BY rank, smart_keywords.rowid LIMIT 256
+          ORDER BY rank, smart_keywords.rowid LIMIT 1024
         )
         SELECT d.document, k.keywords FROM ranked r
         CROSS JOIN smart_documents d ON d.id = r.id
@@ -853,7 +853,12 @@ export class SmartStore {
               .filter(
                 ({ words, label }) => words.length > 1 && !label.includes(',')
               )
-              .slice(0, 2)
+              .sort(
+                (a, b) =>
+                  Number(/^based on /iu.test(a.label)) -
+                  Number(/^based on /iu.test(b.label))
+              )
+              .slice(0, 3)
               .map(({ label }) => label),
           },
         ];
@@ -1220,16 +1225,19 @@ export class SmartStore {
   ): Promise<{ document: SmartDocument; vector: Buffer } | undefined> {
     const row = (
       await this.all<Row>(
-        'SELECT id, document, vector, hash FROM smart_documents WHERE source=? AND mediaType=? AND sourceId=?',
+        `SELECT d.id, d.document, d.vector, d.hash, k.keywords
+         FROM smart_documents d LEFT JOIN smart_keywords k ON k.rowid = d.id
+         WHERE d.source=? AND d.mediaType=? AND d.sourceId=?`,
         [source, type, id]
       )
-    )[0];
-    return (
-      row && {
-        document: JSON.parse(row.document) as SmartDocument,
-        vector: row.vector,
-      }
-    );
+    )[0] as (Row & { keywords: string | null }) | undefined;
+    if (!row) return undefined;
+    const document = JSON.parse(row.document) as SmartDocument;
+    // Enrichment updates the keyword index independently of the document and
+    // its embedding. Give seed scoring the same current tags as retrieval.
+    if (row.keywords !== null)
+      document.keywords = row.keywords ? row.keywords.split('\n') : [];
+    return { document, vector: row.vector };
   }
   async findDocuments(
     source: string,
