@@ -1873,6 +1873,9 @@ export class SmartSearchService {
     let relatedLookup: Promise<RelatedDocument[]> | undefined;
     const relatedFromSource = () =>
       (relatedLookup ??= loadRelated().catch(() => []));
+    // Related mode always uses the provider for an indexed seed. Fetch it
+    // while local retrieval runs rather than putting the network behind it.
+    if (mode === 'related' && !indexedOnly) void relatedFromSource();
     const seed =
       this.enabled() && !this.closing
         ? await withDeadline(
@@ -1901,6 +1904,17 @@ export class SmartSearchService {
       };
     }
 
+    const provider =
+      mode === 'related'
+        ? relatedFromSource().then(async (remote) => ({
+            remote,
+            vectors: remote.length
+              ? await this.embedRelated(store, type, remote, true).catch(
+                  () => []
+                )
+              : [],
+          }))
+        : undefined;
     const [indexedNeighbors, catalog, content] = await Promise.all([
       store
         .searchNeighbors(
@@ -1943,25 +1957,25 @@ export class SmartSearchService {
       (local[19]?.score >= 0.56 &&
         local.slice(0, 20).filter(({ document }) => document.voteCount >= 30)
           .length >= 10);
-    const [vectors, remote] = await Promise.all([
+    const [vectors, related] = await Promise.all([
       this.candidateVectors(store, [pool]).catch(
         () => new Map<string, Buffer>()
       ),
-      corroborated && mode === 'similar' ? [] : relatedFromSource(),
+      provider ??
+        (async () => {
+          const remote = corroborated ? [] : await relatedFromSource();
+          const vectors = remote.length
+            ? await this.embedRelated(store, type, remote, true).catch(() => [])
+            : [];
+          return { remote, vectors };
+        })(),
     ]);
-    pool.remote = remote;
-    if (remote.length) {
-      // Retain the subset whose synopsis matches the catalog even if some
-      // provider cards lack vectors and the model is idle.
-      const indexed = await this.embedRelated(store, type, remote, true).catch(
-        () => []
-      );
-      remote.forEach((doc, index) => {
-        const key = recommendationKey(doc.mediaType, doc.sourceId);
-        const vector = indexed[index];
-        if (vector) vectors.set(key, vector);
-      });
-    }
+    pool.remote = related.remote;
+    related.remote.forEach((doc, index) => {
+      const vector = related.vectors[index];
+      if (vector)
+        vectors.set(recommendationKey(doc.mediaType, doc.sourceId), vector);
+    });
 
     const rank = createRecommendationRanker([pool], vectors, [], mode);
     let refinement: Promise<SmartMatch[]> | undefined;
@@ -2189,20 +2203,21 @@ export class SmartSearchService {
         supplementalSeeds.set(key, title);
       excluded.add(key);
     }
-    const find = async (entry: RecommendationSeed) => ({
+    const primary = [...unique.values()].slice(0, recommendationSeedLookback);
+    const entries = [
+      ...primary,
+      ...[...supplementalSeeds.values()].slice(
+        0,
+        2 * recommendationSeedLookback
+      ),
+    ];
+    const indexed = await store.findSeeds(this.source.id, entries);
+    const resolved = entries.map((entry, index) => ({
       ...entry,
-      indexed: await store.find(this.source.id, entry.type, entry.id),
-    });
-    const [recent, additional] = await Promise.all([
-      Promise.all(
-        [...unique.values()].slice(0, recommendationSeedLookback).map(find)
-      ),
-      Promise.all(
-        [...supplementalSeeds.values()]
-          .slice(0, 2 * recommendationSeedLookback)
-          .map(find)
-      ),
-    ]);
+      indexed: indexed[index],
+    }));
+    const recent = resolved.slice(0, primary.length);
+    const additional = resolved.slice(primary.length);
     const personal = selectRecommendationSeeds(recent, 7);
     const discovery = selectRecommendationSeeds(
       additional.filter(({ indexed }) => indexed),

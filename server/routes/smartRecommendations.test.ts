@@ -81,6 +81,13 @@ it('only uses the current user’s request history for recommendations', async (
   await request(app).get('/search/smart/recommendations').expect(200);
   assert.deepEqual(options, {
     where: { requestedBy: { id: 42 } },
+    select: {
+      id: true,
+      createdAt: true,
+      media: { id: true, tmdbId: true, mediaType: true },
+    },
+    relations: { media: true },
+    loadEagerRelations: false,
     order: { createdAt: 'DESC', id: 'DESC' },
     take: 24,
   });
@@ -396,6 +403,12 @@ it('serves one ranked movie or TV list across the related title routes', async (
     ['movie', 'similar', 'similar'],
     ['tv', 'similar', 'similar'],
   ]) {
+    const first = await request(app)
+      .get(`/${type}/99/${path}?page=1`)
+      .expect(200);
+    assert.equal(first.body.results.length, 20);
+    assert.equal(first.body.totalPages, 2);
+    assert.equal(ranked.mock.calls.at(-1)?.arguments[4]?.limit, 21);
     const { body } = await request(app)
       .get(`/${type}/99/${path}?page=2`)
       .expect(200);
@@ -411,7 +424,7 @@ it('serves one ranked movie or TV list across the related title routes', async (
       '99',
       {},
       'fr',
-      { mode, indexedOnly: true, limit: 90 },
+      { mode, indexedOnly: true, limit: 41 },
     ]);
     const end = await request(app)
       .get(`/${type}/99/${path}?page=3`)

@@ -239,6 +239,7 @@ export class SmartStore {
   private lexicalError?: string;
   private readonly activeSearches = new Set<Promise<void>>();
   private idleDenseReader?: sqlite3.Database;
+  private readonly idleSearchReaders: sqlite3.Database[] = [];
   private readonly nativeReaders = new WeakSet<sqlite3.Database>();
   private readonly neighbors = new LRUCache<string, NeighborPool>({
     max: 48,
@@ -298,7 +299,8 @@ export class SmartStore {
 
   private async read<T>(
     query: (connection: sqlite3.Database, transient: boolean) => Promise<T>,
-    dense = false
+    dense = false,
+    snapshot = dense
   ): Promise<T> {
     if (this.closing) throw new Error('Search index is closing');
     // In-memory and temporary databases cannot be reopened by filename.
@@ -317,10 +319,13 @@ export class SmartStore {
     let completed = false;
     try {
       if (transient) connection = this.db;
-      else if (dense && this.idleDenseReader) {
+      else if (dense) {
         connection = this.idleDenseReader;
         this.idleDenseReader = undefined;
       } else {
+        connection = this.idleSearchReaders.pop();
+      }
+      if (!connection) {
         connection = await new Promise<sqlite3.Database>((resolve, reject) => {
           const reader: sqlite3.Database = new sqlite3.Database(
             this.filename,
@@ -336,7 +341,7 @@ export class SmartStore {
           connection
         ).catch(() => undefined);
       }
-      if (dense && !transient) {
+      if (snapshot && !transient) {
         await this.run('BEGIN', [], connection);
         began = true;
       }
@@ -347,16 +352,21 @@ export class SmartStore {
       try {
         if (!transient && connection) {
           const reset =
-            began &&
+            !began ||
             (await this.run('ROLLBACK', [], connection).then(
               () => true,
               () => false
             ));
-          // A cleared snapshot can be lent to the next scan. Keep only one
-          // idle handle and discard any connection that encountered an error.
-          if (completed && reset && !this.closing && !this.idleDenseReader) {
-            this.idleDenseReader = connection;
-          } else await this.closeConnection(connection);
+          if (completed && reset && !this.closing) {
+            if (dense && !this.idleDenseReader) {
+              this.idleDenseReader = connection;
+              connection = undefined;
+            } else if (!dense && this.idleSearchReaders.length < 4) {
+              this.idleSearchReaders.push(connection);
+              connection = undefined;
+            }
+          }
+          if (connection) await this.closeConnection(connection);
         }
       } finally {
         this.activeSearches.delete(active);
@@ -371,25 +381,42 @@ export class SmartStore {
     );
   }
 
+  private readSearch<T>(
+    query: (connection: sqlite3.Database) => Promise<T>,
+    signal?: AbortSignal,
+    snapshot = false
+  ): Promise<T> {
+    return this.read(
+      async (connection, transient) => {
+        signal?.throwIfAborted();
+        const interrupt = () => connection.interrupt();
+        if (!transient)
+          signal?.addEventListener('abort', interrupt, { once: true });
+        try {
+          const result = await query(connection);
+          signal?.throwIfAborted();
+          return result;
+        } catch (error) {
+          signal?.throwIfAborted();
+          throw error;
+        } finally {
+          if (!transient) signal?.removeEventListener('abort', interrupt);
+        }
+      },
+      false,
+      snapshot
+    );
+  }
+
   private readSearchRows<T>(
     sql: string,
     params: (string | number)[],
     signal?: AbortSignal
   ): Promise<T[]> {
-    return this.read(async (connection, transient) => {
-      signal?.throwIfAborted();
-      const interrupt = () => connection.interrupt();
-      if (!transient)
-        signal?.addEventListener('abort', interrupt, { once: true });
-      try {
-        return await this.all<T>(sql, params, connection);
-      } catch (error) {
-        signal?.throwIfAborted();
-        throw error;
-      } finally {
-        if (!transient) signal?.removeEventListener('abort', interrupt);
-      }
-    });
+    return this.readSearch(
+      (connection) => this.all<T>(sql, params, connection),
+      signal
+    );
   }
 
   async initialize(): Promise<void> {
@@ -685,67 +712,74 @@ export class SmartStore {
   ): Promise<SmartMatch[]> {
     const words = relatedPlotTerms(seed);
     if (words.length < 2) return [];
-    const frequencies = await this.readSearchRows<{ term: string }>(
-      `SELECT term FROM smart_plot_terms
+    return this.readSearch(
+      async (connection) => {
+        const frequencies = await this.all<{ term: string }>(
+          `SELECT term FROM smart_plot_terms
        WHERE col = 'overview' AND term IN (${words.map(() => '?').join(',')})
          AND doc BETWEEN ? AND ?
        ORDER BY doc, term LIMIT 9`,
-      [
-        ...words,
-        Math.min(12, Math.max(2, Math.floor(this.lexicalCount / 20000))),
-        Math.max(100, Math.floor(this.lexicalCount * 0.035)),
-      ],
-      signal
-    );
-    if (frequencies.length < 2) return [];
-    const terms = frequencies.map(({ term }) => term);
-    const { clauses, values } = metadataConditions({
-      ...filters,
-      minVotes: Math.max(10, filters.minVotes ?? 0),
-    });
-    const filtered =
-      filters.mediaType !== undefined ||
-      filters.language !== undefined ||
-      filters.yearFrom !== undefined ||
-      filters.yearTo !== undefined ||
-      filters.genre !== undefined ||
-      filters.minRating !== undefined ||
-      filters.minVotes !== undefined;
-    const rows = await this.readSearchRows<{ document: string }>(
-      filtered
-        ? `SELECT d.document FROM smart_fts
+          [
+            ...words,
+            Math.min(12, Math.max(2, Math.floor(this.lexicalCount / 20000))),
+            Math.max(100, Math.floor(this.lexicalCount * 0.035)),
+          ],
+          connection
+        );
+        if (frequencies.length < 2) return [];
+        signal?.throwIfAborted();
+        const terms = frequencies.map(({ term }) => term);
+        const { clauses, values } = metadataConditions({
+          ...filters,
+          minVotes: Math.max(10, filters.minVotes ?? 0),
+        });
+        const filtered =
+          filters.mediaType !== undefined ||
+          filters.language !== undefined ||
+          filters.yearFrom !== undefined ||
+          filters.yearTo !== undefined ||
+          filters.genre !== undefined ||
+          filters.minRating !== undefined ||
+          filters.minVotes !== undefined;
+        const rows = await this.all<{ document: string }>(
+          filtered
+            ? `SELECT d.document FROM smart_fts
            CROSS JOIN smart_documents d ON d.id = smart_fts.rowid
            WHERE smart_fts MATCH ? AND d.source = ? AND ${clauses.join(' AND ')}
            ORDER BY bm25(smart_fts, 0.0, 1.0), smart_fts.rowid LIMIT 72`
-        : `WITH ranked AS MATERIALIZED (
+            : `WITH ranked AS MATERIALIZED (
              SELECT rowid AS id, bm25(smart_fts, 0.0, 1.0) AS rank
              FROM smart_fts WHERE smart_fts MATCH ? ORDER BY rank, id LIMIT 320
            )
-           SELECT d.document FROM ranked r JOIN smart_documents d ON d.id = r.id
+           SELECT d.document FROM ranked r CROSS JOIN smart_documents d ON d.id = r.id
            WHERE d.source = ? AND ${clauses.join(' AND ')} ORDER BY r.rank, r.id LIMIT 72`,
-      [`overview : (${ftsTerms(terms)})`, seed.source, ...values],
-      signal
+          [`overview : (${ftsTerms(terms)})`, seed.source, ...values],
+          connection
+        );
+        return rows
+          .flatMap(({ document }, rank): SmartMatch[] => {
+            const item = JSON.parse(document) as SmartDocument;
+            if (
+              item.sourceId === seed.sourceId &&
+              item.mediaType === seed.mediaType
+            )
+              return [];
+            const synopsis = new Set(wordsIn(foldText(item.overview)));
+            const shared = terms.filter((term) => synopsis.has(term)).length;
+            return shared >= 2
+              ? [
+                  {
+                    document: item,
+                    score: Math.min(1, shared / 3) / (1 + rank / 30),
+                  },
+                ]
+              : [];
+          })
+          .slice(0, 16);
+      },
+      signal,
+      true
     );
-    return rows
-      .flatMap(({ document }, rank): SmartMatch[] => {
-        const item = JSON.parse(document) as SmartDocument;
-        if (
-          item.sourceId === seed.sourceId &&
-          item.mediaType === seed.mediaType
-        )
-          return [];
-        const synopsis = new Set(wordsIn(foldText(item.overview)));
-        const shared = terms.filter((term) => synopsis.has(term)).length;
-        return shared >= 2
-          ? [
-              {
-                document: item,
-                score: Math.min(1, shared / 3) / (1 + rank / 30),
-              },
-            ]
-          : [];
-      })
-      .slice(0, 16);
   }
 
   /** Retrieve whole shared themes. Posting terms narrow the read, then exact tags verify it. */
@@ -754,120 +788,144 @@ export class SmartStore {
     filters: SmartFilters,
     signal?: AbortSignal
   ): Promise<SmartMatch[]> {
-    const row = (
-      await this.readSearchRows<{ keywords: string }>(
-        `SELECT k.keywords FROM smart_documents d JOIN smart_keywords k ON k.rowid = d.id
+    return this.readSearch(
+      async (connection) => {
+        const row = (
+          await this.all<{ id: number; keywords: string }>(
+            `SELECT d.id, k.keywords FROM smart_documents d JOIN smart_keywords k ON k.rowid = d.id
        WHERE d.source = ? AND d.mediaType = ? AND d.sourceId = ?`,
-        [seed.source, seed.mediaType, seed.sourceId],
-        signal
-      )
-    )[0];
-    const tagKey = (value: string) => wordsIn(foldText(value)).join(' ');
-    const labels = (row?.keywords.split('\n') ?? seed.keywords ?? []).slice(
-      0,
-      maxKeywords
-    );
-    const phrases = new Map(
-      labels.flatMap((label) => {
-        const key = tagKey(label);
-        return key.length >= 4 ? [[key, label] as const] : [];
-      })
-    );
-    if (!phrases.size) return [];
-    const terms = [
-      ...new Set([...phrases.keys()].flatMap((key) => key.split(' '))),
-    ].slice(0, 256);
-    const frequencies = new Map(
-      (
-        await this.readSearchRows<{ term: string; doc: number }>(
-          `SELECT term, doc FROM smart_keyword_terms WHERE term IN (${terms.map(() => '?').join(',')})`,
-          terms,
-          signal
-        )
-      ).map(({ term, doc }) => [term, doc])
-    );
-    const themes = [...phrases]
-      .map(([key, label]) => {
-        const words = [...new Set(key.split(' '))];
-        const frequency = Math.min(
-          ...words.map((word) => frequencies.get(word) ?? 1200)
+            [seed.source, seed.mediaType, seed.sourceId],
+            connection
+          )
+        )[0];
+        const tagKey = (value: string) => wordsIn(foldText(value)).join(' ');
+        const labels = (row?.keywords.split('\n') ?? seed.keywords ?? []).slice(
+          0,
+          maxKeywords
         );
-        // Use frequency as a prior, with a lower ceiling for single words.
-        const weight =
-          Math.min(
-            words.length > 1 ? 0.78 : 0.56,
-            Math.max(0, Math.log(6000 / (frequency + 80)) / 6.5)
-          ) * (label.includes(',') ? 0.64 : 1);
-        return { key, label, words, weight };
-      })
-      .filter(({ weight }) => weight >= 0.22)
-      .sort((a, b) => b.weight - a.weight)
-      .slice(0, 12);
-    if (!themes.length) return [];
-    const query = themes
-      .map(({ words }) => `(${words.map((word) => `"${word}"`).join(' AND ')})`)
-      .join(' OR ');
-    const { clauses, values } = metadataConditions({
-      ...filters,
-      minVotes: Math.max(5, filters.minVotes ?? 0),
-    });
-    const rows = await this.readSearchRows<{
-      document: string;
-      keywords: string;
-    }>(
-      `WITH ranked AS MATERIALIZED (
-          SELECT smart_keywords.rowid AS id, smart_keywords.rank AS rank
+        const phrases = new Map(
+          labels.flatMap((label) => {
+            const key = tagKey(label);
+            return key.length >= 4 ? [[key, label] as const] : [];
+          })
+        );
+        if (!phrases.size) return [];
+        const terms = [
+          ...new Set([...phrases.keys()].flatMap((key) => key.split(' '))),
+        ].slice(0, 256);
+        const frequencies = new Map(
+          (
+            await this.all<{ term: string; doc: number }>(
+              `SELECT term, doc FROM smart_keyword_terms WHERE term IN (${terms.map(() => '?').join(',')})`,
+              terms,
+              connection
+            )
+          ).map(({ term, doc }) => [term, doc])
+        );
+        const themes = [...phrases]
+          .map(([key, label]) => {
+            const words = [...new Set(key.split(' '))];
+            const frequency = Math.min(
+              ...words.map((word) => frequencies.get(word) ?? 1200)
+            );
+            // Use frequency as a prior, with a lower ceiling for single words.
+            const weight =
+              Math.min(
+                words.length > 1 ? 0.78 : 0.56,
+                Math.max(0, Math.log(6000 / (frequency + 80)) / 6.5)
+              ) * (label.includes(',') ? 0.64 : 1);
+            return { key, label, words, weight };
+          })
+          .filter(({ weight }) => weight >= 0.22)
+          .sort((a, b) => b.weight - a.weight)
+          .slice(0, 12);
+        if (!themes.length) return [];
+        signal?.throwIfAborted();
+        const query = themes
+          .map(
+            ({ words }) => `(${words.map((word) => `"${word}"`).join(' AND ')})`
+          )
+          .join(' OR ');
+        const { clauses, values } = metadataConditions({
+          ...filters,
+          minVotes: Math.max(5, filters.minVotes ?? 0),
+        });
+        const rows = await this.all<{
+          id: number;
+          voteCount: number;
+          keywords: string;
+        }>(
+          `WITH ranked AS MATERIALIZED (
+          SELECT smart_keywords.rowid AS id, smart_keywords.rank AS rank, d.voteCount
           FROM smart_keywords CROSS JOIN smart_documents d ON d.id = smart_keywords.rowid
           WHERE smart_keywords MATCH ? AND d.source = ? AND ${clauses.join(' AND ')}
           ORDER BY rank, smart_keywords.rowid LIMIT 1024
         )
-        SELECT d.document, k.keywords FROM ranked r
-        CROSS JOIN smart_documents d ON d.id = r.id
-        CROSS JOIN smart_keywords k ON k.rowid = d.id`,
-      [query, seed.source, ...values],
-      signal
-    );
-    return rows
-      .flatMap(({ document, keywords }): SmartMatch[] => {
-        const candidate = JSON.parse(document) as SmartDocument;
-        if (
-          candidate.mediaType === seed.mediaType &&
-          candidate.sourceId === seed.sourceId
-        )
-          return [];
-        const tags = new Set(keywords.split('\n').map(tagKey));
-        const shared = themes.filter(({ key }) => tags.has(key));
-        if (!shared.length) return [];
-        const [first, second, third] = shared;
-        const score = Math.min(
-          1,
-          first.weight * 0.72 +
-            (second?.weight ?? 0) * 0.43 +
-            (third?.weight ?? 0) * 0.18
+        SELECT r.id, r.voteCount, k.keywords FROM ranked r
+        CROSS JOIN smart_keywords k ON k.rowid = r.id
+        ORDER BY r.rank, r.id`,
+          [query, seed.source, ...values],
+          connection
         );
-        return [
-          {
-            document: candidate,
-            score,
-            topics: shared
-              .filter(
-                ({ words, label }) => words.length > 1 && !label.includes(',')
-              )
-              .sort(
-                (a, b) =>
-                  Number(/^based on /iu.test(a.label)) -
-                  Number(/^based on /iu.test(b.label))
-              )
-              .slice(0, 3)
-              .map(({ label }) => label),
-          },
-        ];
-      })
-      .sort(
-        (a, b) =>
-          b.score - a.score || b.document.voteCount - a.document.voteCount
-      )
-      .slice(0, 28);
+        const matches = rows
+          .flatMap(({ id, voteCount, keywords }) => {
+            if (id === row?.id) return [];
+            const tags = new Set(keywords.split('\n').map(tagKey));
+            const shared = themes.filter(({ key }) => tags.has(key));
+            if (!shared.length) return [];
+            const [first, second, third] = shared;
+            const score = Math.min(
+              1,
+              first.weight * 0.72 +
+                (second?.weight ?? 0) * 0.43 +
+                (third?.weight ?? 0) * 0.18
+            );
+            return [
+              {
+                id,
+                voteCount,
+                score,
+                topics: shared
+                  .filter(
+                    ({ words, label }) =>
+                      words.length > 1 && !label.includes(',')
+                  )
+                  .sort(
+                    (a, b) =>
+                      Number(/^based on /iu.test(a.label)) -
+                      Number(/^based on /iu.test(b.label))
+                  )
+                  .slice(0, 3)
+                  .map(({ label }) => label),
+              },
+            ];
+          })
+          .sort((a, b) => b.score - a.score || b.voteCount - a.voteCount)
+          .slice(0, 28);
+        signal?.throwIfAborted();
+        if (!matches.length) return [];
+        // The FTS pool can contain 1,024 rows. Copy complete cards only for
+        // the exact keyword matches that survived verification and reranking.
+        const documents = new Map(
+          (
+            await this.all<{ id: number; document: string }>(
+              `SELECT id, document FROM smart_documents WHERE id IN (${matches.map(() => '?').join(',')})`,
+              matches.map(({ id }) => id),
+              connection
+            )
+          ).map(({ id, document }) => [
+            id,
+            JSON.parse(document) as SmartDocument,
+          ])
+        );
+        return matches.flatMap(({ id, score, topics }): SmartMatch[] => {
+          const document = documents.get(id);
+          return document ? [{ document, score, topics }] : [];
+        });
+      },
+      signal,
+      true
+    );
   }
 
   async searchKeywords(
@@ -895,8 +953,8 @@ export class SmartStore {
         WHERE ${conditions.join(' AND ')} ORDER BY smart_keywords.rank LIMIT ?
       )
       SELECT r.id, r.rank, d.document, d.voteCount AS votes, k.keywords
-      FROM ranked r JOIN smart_documents d ON d.id = r.id
-      JOIN smart_keywords k ON k.rowid = r.id`,
+      FROM ranked r CROSS JOIN smart_documents d ON d.id = r.id
+      CROSS JOIN smart_keywords k ON k.rowid = r.id`,
       [ftsTerms(words, true), ...values, Math.max(100, limit * 4)],
       signal
     );
@@ -1223,22 +1281,39 @@ export class SmartStore {
     type: SmartMediaType,
     id: string
   ): Promise<{ document: SmartDocument; vector: Buffer } | undefined> {
-    const row = (
-      await this.all<Row>(
-        `SELECT d.id, d.document, d.vector, d.hash, k.keywords
-         FROM smart_documents d LEFT JOIN smart_keywords k ON k.rowid = d.id
-         WHERE d.source=? AND d.mediaType=? AND d.sourceId=?`,
-        [source, type, id]
-      )
-    )[0] as (Row & { keywords: string | null }) | undefined;
-    if (!row) return undefined;
-    const document = JSON.parse(row.document) as SmartDocument;
-    // Enrichment updates the keyword index independently of the document and
-    // its embedding. Give seed scoring the same current tags as retrieval.
-    if (row.keywords !== null)
-      document.keywords = row.keywords ? row.keywords.split('\n') : [];
-    return { document, vector: row.vector };
+    return (await this.findSeeds(source, [{ type, id }]))[0];
   }
+
+  async findSeeds(
+    source: string,
+    seeds: readonly { type: SmartMediaType; id: string }[]
+  ): Promise<({ document: SmartDocument; vector: Buffer } | undefined)[]> {
+    if (!seeds.length) return [];
+    const rows = await this.all<{
+      position: number;
+      document: string;
+      vector: Buffer;
+      keywords: string | null;
+    }>(
+      `WITH wanted(position, mediaType, sourceId) AS (VALUES ${seeds.map(() => '(?, ?, ?)').join(', ')})
+       SELECT w.position, d.document, d.vector, k.keywords
+       FROM wanted w CROSS JOIN smart_documents d
+         ON d.source = ? AND d.mediaType = w.mediaType AND d.sourceId = w.sourceId
+       LEFT JOIN smart_keywords k ON k.rowid = d.id`,
+      [...seeds.flatMap(({ type, id }, index) => [index, type, id]), source]
+    );
+    const indexed: ({ document: SmartDocument; vector: Buffer } | undefined)[] =
+      Array.from({ length: seeds.length });
+    for (const { position, document: raw, vector, keywords } of rows) {
+      const document = JSON.parse(raw) as SmartDocument;
+      // Enrichment updates keywords independently of the embedding.
+      if (keywords !== null)
+        document.keywords = keywords ? keywords.split('\n') : [];
+      indexed[position] = { document, vector };
+    }
+    return indexed;
+  }
+
   async findDocuments(
     source: string,
     type: SmartMediaType,
@@ -1900,6 +1975,9 @@ export class SmartStore {
     await Promise.all([
       this.closeConnection(this.db),
       idle && this.closeConnection(idle),
+      ...this.idleSearchReaders
+        .splice(0)
+        .map((reader) => this.closeConnection(reader)),
     ]);
   }
 }
