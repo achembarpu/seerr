@@ -208,6 +208,8 @@ test('recovers reverse links and independent paths without admitting single-hop 
   assert.ok(entries.get('2')!.strength > entries.get('3')!.strength);
   assert.equal(entries.get('4')!.direct, false);
   assert.equal(entries.get('6')!.direct, false);
+  assert.equal(entries.get('6')!.reverse, true);
+  assert.equal(entries.get('4')!.reverse, false);
 });
 
 test('keeps underrepresented catalog languages eligible even when they miss the global cutoff', async (t) => {

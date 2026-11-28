@@ -445,3 +445,32 @@ it('serves one ranked movie or TV list across the related title routes', async (
     assert.deepEqual(end.body.results, []);
   }
 });
+
+it('carries the time of explicit feedback into the local recommendation profile', async () => {
+  feedbackRows = [
+    {
+      mediaType: 'tv',
+      tmdbId: 15,
+      preference: 'more',
+      updated: '2025-10-07T00:00:00.000Z',
+    },
+  ];
+  try {
+    const previous = recommendations.mock.calls.length;
+    await request(app).get('/search/smart/recommendations').expect(200);
+    assert.deepEqual(recommendations.mock.calls[previous].arguments[0], [
+      {
+        type: 'tv',
+        id: '15',
+        basis: 'feedback',
+        recordedAt: Date.parse('2025-10-07T00:00:00.000Z') / 1000,
+      },
+    ]);
+    assert.equal(
+      (feedbackQuery as { select: { updated: boolean } }).select.updated,
+      true
+    );
+  } finally {
+    feedbackRows = [];
+  }
+});

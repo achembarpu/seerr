@@ -2501,3 +2501,66 @@ it('starts the required related-title provider while indexed retrieval is pendin
   });
   assert.equal(matches[0]?.document.sourceId, '2');
 });
+
+it('recommends from local reverse links for a watched title missing from the index', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const candidate = {
+    ...document,
+    sourceId: 'neighbor',
+    title: 'Related show',
+  };
+  await store.upsert(candidate, quantize([1, 0]));
+  await store.setState(
+    'catalogRecommendations:tmdb:movie:neighbor',
+    JSON.stringify({ refreshedAt: Date.now(), ids: ['missing'] })
+  );
+  const source: MetadataSource = {
+    id: 'tmdb',
+    async fetchOne() {
+      throw new Error('Private seeds must remain local');
+    },
+    async fetchPage() {
+      return { documents: [], totalPages: 0 };
+    },
+    async fetchRelated() {
+      throw new Error('Private seeds must remain local');
+    },
+  };
+  const service = new SmartSearchService(() => true, undefined, source);
+  (service as unknown as { store: SmartStore }).store = store;
+  t.after(() => service.close());
+
+  const matches = await service.recommendations(
+    [{ type: 'movie', id: 'missing', basis: 'history' }],
+    {},
+    'en',
+    { localOnly: true }
+  );
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['neighbor']
+  );
+  assert.equal(matches[0].seedBasis, 'history');
+});
+
+it('merges feedback and playback on the same title before selecting seeds', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const service = new SmartSearchService(() => true);
+  (service as unknown as { store: SmartStore }).store = store;
+  t.after(() => service.close());
+  const read = t.mock.method(store, 'findSeeds');
+  await service.recommendations(
+    [
+      { type: 'movie', id: 'same', basis: 'feedback', recordedAt: 10 },
+      { type: 'movie', id: 'same', basis: 'history', viewedAt: 50 },
+    ],
+    {},
+    'en',
+    { localOnly: true }
+  );
+  assert.deepEqual(read.mock.calls[0].arguments[1], [
+    { type: 'movie', id: 'same', basis: 'feedback', recordedAt: 50 },
+  ]);
+});

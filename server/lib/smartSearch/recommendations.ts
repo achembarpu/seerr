@@ -69,12 +69,11 @@ export function selectRecommendationSeeds(
   recent: (RecommendationSeed & { indexed?: Seed })[],
   limit: number
 ) {
-  const ageFrom = Math.max(
-    0,
-    ...recent.map(({ viewedAt, recordedAt }) => viewedAt ?? recordedAt ?? 0)
-  );
+  const lastActivity = ({ viewedAt, recordedAt }: RecommendationSeed) =>
+    Math.max(viewedAt ?? 0, recordedAt ?? 0);
+  const ageFrom = Math.max(0, ...recent.map(lastActivity));
   const remaining = recent.map((entry, index) => {
-    const time = entry.viewedAt ?? entry.recordedAt;
+    const time = lastActivity(entry);
     return {
       ...entry,
       recency: time
@@ -452,7 +451,10 @@ function scoreRecommendationPools(
           semantic !== undefined &&
           semantic >= Math.max(0.35, (neighborhood ?? 0.45) - 0.14) &&
           fit >= -0.045;
-        const trustedLink = link && (link.direct || agrees) ? link : undefined;
+        const trustedLink =
+          link && (link.direct || agrees || (!seed && link.reverse))
+            ? link
+            : undefined;
         if (
           !match &&
           !trustedLink &&
@@ -609,6 +611,7 @@ function scoreRecommendationPools(
           discoveryOnly:
             discoveryOnly ||
             (mode === 'discover' && companion) ||
+            (!seed && !!trustedLink?.reverse && trustedLink.strength < 0.3) ||
             (!!extra &&
               !match &&
               !trustedLink &&

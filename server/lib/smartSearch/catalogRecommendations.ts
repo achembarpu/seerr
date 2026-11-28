@@ -24,6 +24,7 @@ export interface CatalogRecommendation {
   document: SmartDocument;
   strength: number;
   direct: boolean;
+  reverse?: boolean;
 }
 
 const graphs = new WeakMap<
@@ -122,7 +123,14 @@ export async function readCatalogRecommendations(
       const indirect = paths.length > 1 ? 0.27 * (paths[0] + paths[1]) : 0;
       const strength =
         direct * 0.68 + reverse * (direct ? 0.24 : 0.48) + indirect;
-      return [{ target, strength: Math.min(1, strength), direct: !!direct }];
+      return [
+        {
+          target,
+          strength: Math.min(1, strength),
+          direct: !!direct,
+          reverse: !!reverse,
+        },
+      ];
     })
     .sort(
       (a, b) => b.strength - a.strength || Number(b.direct) - Number(a.direct)
@@ -137,9 +145,9 @@ export async function readCatalogRecommendations(
   );
   const byId = new Map(docs.map((doc) => [doc.sourceId, doc]));
   return ranked
-    .flatMap(({ target, strength, direct }) => {
+    .flatMap(({ target, strength, direct, reverse }) => {
       const document = byId.get(target);
-      return document ? [{ document, strength, direct }] : [];
+      return document ? [{ document, strength, direct, reverse }] : [];
     })
     .slice(0, 36);
 }

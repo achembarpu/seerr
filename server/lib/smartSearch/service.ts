@@ -2189,7 +2189,19 @@ export class SmartSearchService {
     const unique = new Map<string, RecommendationSeed>();
     for (const seed of seeds) {
       const key = recommendationKey(seed.type, seed.id);
-      if (!rejected.has(key) && !unique.has(key)) unique.set(key, seed);
+      if (rejected.has(key)) continue;
+      const previous = unique.get(key);
+      if (!previous) {
+        unique.set(key, seed);
+        continue;
+      }
+      const latest = Math.max(
+        previous.viewedAt ?? 0,
+        previous.recordedAt ?? 0,
+        seed.viewedAt ?? 0,
+        seed.recordedAt ?? 0
+      );
+      if (latest) unique.set(key, { ...previous, recordedAt: latest });
     }
     const excluded = new Set([
       ...unique.keys(),
