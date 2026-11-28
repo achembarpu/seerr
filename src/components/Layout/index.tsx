@@ -26,13 +26,13 @@ const Layout = ({ children }: LayoutProps) => {
   const { currentSettings } = useSettings();
   const { setLocale } = useLocale();
   const { data: requestResponse, mutate: revalidateRequestsCount } = useSWR(
-    '/api/v1/request/count',
+    hasPermission(Permission.MANAGE_REQUESTS) ? '/api/v1/request/count' : null,
     {
       revalidateOnMount: true,
     }
   );
   const { data: issueResponse, mutate: revalidateIssueCount } = useSWR(
-    '/api/v1/issue/count',
+    hasPermission(Permission.MANAGE_ISSUES) ? '/api/v1/issue/count' : null,
     {
       revalidateOnMount: true,
     }
