@@ -586,11 +586,27 @@ function scoreRecommendationPools(
             : 0;
         const adaptationOnly =
           labels.length > 0 && labels.every(adaptationTopic);
-        const topicBonus = Math.min(
-          0.28,
-          (adaptationOnly ? 0.06 : 0.18) * tagSupport +
-            0.2 * Math.sqrt(tagSupport) * specificity
-        );
+        // A lone shared tag can describe background rather than the central
+        // story. Discount it gradually when neither plot nor public links
+        // corroborate it and the synopsis is far outside the neighborhood.
+        const weakSingleTopic =
+          labels.length === 1 &&
+          (theme?.sharedThemeCount ?? labels.length) === 1 &&
+          !adaptationOnly &&
+          semantic !== undefined &&
+          neighborhood !== undefined &&
+          plot < 0.3 &&
+          publicAffinity < 0.05;
+        const topicConfidence = weakSingleTopic
+          ? 1 - 0.5 * unit((neighborhood - semantic - 0.1) / 0.15)
+          : 1;
+        const topicBonus =
+          topicConfidence *
+          Math.min(
+            0.28,
+            (adaptationOnly ? 0.06 : 0.18) * tagSupport +
+              0.2 * Math.sqrt(tagSupport) * specificity
+          );
         const detail =
           Math.max(plotBonus, topicBonus) +
           0.25 * Math.min(plotBonus, topicBonus);

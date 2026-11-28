@@ -840,6 +840,108 @@ it('finds plot neighbors with several distinctive terms and preserves media filt
   }
 });
 
+it('counts singular and plural as one shared plot concept while retaining both variants', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const seed = doc('1', {
+    overview: 'A bureaucrat and bureaucrats manage a hospital.',
+  });
+  const vector = quantize([1, 0]);
+  await store.upsertBatch(
+    [
+      seed,
+      doc('2', { overview: 'A bureaucrat confronts bureaucrats.' }),
+      doc('3', { overview: 'A bureaucrat manages a hospital.' }),
+      doc('4', { overview: 'The bureaucrats manage a hospital.' }),
+    ].map((document) => ({ document, vector }))
+  );
+  const matches = await store.searchRelatedPlots(seed, {});
+  assert.deepEqual(matches.map(({ document }) => document.sourceId).sort(), [
+    '3',
+    '4',
+  ]);
+});
+
+it('keeps a ninth distinct plot concept when two earlier terms are plural variants', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const vector = quantize([1, 0]);
+  const words = [
+    'alpha',
+    'bravo',
+    'bureaucrat',
+    'bureaucrats',
+    'charlie',
+    'delta',
+    'echo',
+    'hotel',
+    'india',
+    'juliet',
+    'kilo',
+  ];
+  const seed = doc('1', { overview: words.join(' ') });
+  await store.upsertBatch(
+    [
+      seed,
+      doc('2', { overview: 'bureaucrat juliet' }),
+      ...words
+        .filter((word) => word !== 'bureaucrat' && word !== 'juliet')
+        .map((word, index) => doc(String(index + 10), { overview: word })),
+    ].map((document) => ({ document, vector }))
+  );
+  assert.deepEqual(
+    (await store.searchRelatedPlots(seed, {})).map(
+      ({ document }) => document.sourceId
+    ),
+    ['2']
+  );
+});
+
+it('keeps plot results and ordering when the covering metadata index is unavailable', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const vector = quantize([1, 0]);
+  const seed = doc('1', {
+    overview: 'A conglomerate faces a succession crisis.',
+  });
+  await store.upsertBatch(
+    [
+      seed,
+      doc('2', { overview: 'A conglomerate faces a succession crisis.' }),
+      doc('3', { overview: 'A conglomerate confronts a succession dispute.' }),
+      doc('4', {
+        overview: 'A conglomerate has a succession dispute.',
+        voteCount: 2,
+      }),
+      doc('5', {
+        overview: 'A conglomerate has a succession dispute.',
+        source: 'imdb',
+      }),
+    ].map((document) => ({ document, vector }))
+  );
+  const summarize = async () =>
+    (await store.searchRelatedPlots(seed, {})).map(({ document, score }) => [
+      document.sourceId,
+      score,
+    ]);
+  const indexed = await summarize();
+  assert.deepEqual(
+    indexed.map(([id]) => id),
+    ['2', '3']
+  );
+  const internal = store as unknown as {
+    relatedMetadataAvailable: boolean;
+    run(sql: string): Promise<number>;
+  };
+  assert.equal(internal.relatedMetadataAvailable, true);
+  await internal.run('DROP INDEX smart_related_metadata');
+  internal.relatedMetadataAvailable = false;
+  assert.deepEqual(await summarize(), indexed);
+});
+
 it('finds whole multilingual plot terms that SQLite splits into fragments', async (t) => {
   const store = new SmartStore(':memory:');
   t.after(() => store.close());
@@ -895,6 +997,44 @@ it('continues past multilingual plot fragments in filtered and unfiltered search
       ['2']
     );
   }
+  const internal = store as unknown as {
+    relatedMetadataAvailable: boolean;
+    run(sql: string): Promise<number>;
+  };
+  await internal.run('DROP INDEX smart_related_metadata');
+  internal.relatedMetadataAvailable = false;
+  assert.deepEqual(
+    (await store.searchRelatedPlots(seed, {})).map(
+      ({ document }) => document.sourceId
+    ),
+    ['2']
+  );
+});
+
+it('counts non-displayed shared themes from the keyword index', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const seed = doc('1');
+  await store.upsertBatch(
+    [seed, doc('2')].map((document) => ({
+      document,
+      vector: quantize([1, 0]),
+    }))
+  );
+  const tags = [
+    'family business',
+    'banker',
+    'based on comic',
+    'chicago, illinois',
+  ];
+  await store.setKeywords('tmdb', 'movie', '1', tags);
+  await store.setKeywords('tmdb', 'movie', '2', tags);
+  const matches = await store.searchRelatedKeywords(seed, {});
+  assert.equal(matches[0]?.document.sourceId, '2');
+  assert.equal(matches[0]?.sharedThemeCount, 2);
+  assert.ok(matches[0]?.topics?.includes('family business'));
+  assert.ok(!matches[0]?.topics?.includes('banker'));
 });
 
 it('verifies whole shared themes and applies language, votes and source filters', async (t) => {
