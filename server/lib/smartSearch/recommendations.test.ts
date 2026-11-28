@@ -108,6 +108,100 @@ it('compares good neighbors across seeds with different cosine baselines', () =>
   );
 });
 
+it('calibrates 19 and 20 similar neighbors consistently', () => {
+  const vector = quantize([1, 0]);
+  const pool = (
+    name: string,
+    best: number,
+    neighbor: number,
+    count: number
+  ) => ({
+    seed: { document: document(`${name} seed`), vector },
+    recency: 1,
+    remote: [],
+    local: [
+      { document: document(`${name} best`), score: best },
+      ...Array.from({ length: count - 1 }, (_, index) => ({
+        document: document(`${name} filler ${index}`),
+        score: neighbor,
+      })),
+    ],
+  });
+  const ranked = (count: number) =>
+    rankRecommendationPools(
+      [pool('A', 0.74, 0.66, count), pool('B', 0.61, 0.52, 24)],
+      new Map(),
+      50
+    );
+  const small = ranked(19);
+  const large = ranked(20);
+  assert.equal(small[0].document.sourceId, 'A best');
+  assert.equal(large[0].document.sourceId, 'A best');
+  const score = (matches: typeof small) =>
+    matches.find(({ document }) => document.sourceId === 'A best')!
+      .relevanceScore!;
+  assert.ok(Math.abs(score(small) - score(large)) < 0.01);
+});
+
+it('shrinks neighborhood calibration smoothly when very few matches exist', () => {
+  const seed = {
+    document: document('seed'),
+    vector: quantize([1, 0]),
+  };
+  const score = (count: number) => {
+    const matches = rankRecommendationPools(
+      [
+        {
+          seed,
+          recency: 1,
+          remote: [],
+          local: Array.from({ length: count }, (_, index) => ({
+            document: document(`candidate ${index}`),
+            score: 0.9,
+          })),
+        },
+      ],
+      new Map(),
+      count,
+      [],
+      'similar'
+    );
+    return matches.find(({ document }) => document.sourceId === 'candidate 0')!
+      .relevanceScore!;
+  };
+  const one = score(1);
+  const two = score(2);
+  const twenty = score(20);
+  assert.ok(one > two && one - two < 0.01);
+  assert.ok(one - twenty > 0.1 && one - twenty < 0.12);
+});
+
+it('keeps the 20th-neighbor calibration when a full sample is available', () => {
+  const seed = { document: document('seed'), vector: quantize([1, 0]) };
+  const score = (tail: number) => {
+    const values = [0.9, ...Array(18).fill(0.7), 0.6, ...Array(4).fill(tail)];
+    const matches = rankRecommendationPools(
+      [
+        {
+          seed,
+          recency: 1,
+          remote: [],
+          local: values.map((value, index) => ({
+            document: document(`candidate ${index}`),
+            score: value,
+          })),
+        },
+      ],
+      new Map(),
+      1,
+      [],
+      'similar'
+    );
+    return matches[0].relevanceScore!;
+  };
+  assert.equal(score(0.5), score(0.2));
+});
+
 it('checks upstream candidates against indexed plots and keeps strong sparse matches', () => {
   const ranked = rankRecommendationPools(
     [
@@ -973,6 +1067,66 @@ it('prefers same-format near ties while allowing stronger cross-format stories',
     );
   assert.equal(ranked(0.605)[0].document.sourceId, 'series');
   assert.equal(ranked(0.65)[0].document.sourceId, 'movie');
+});
+
+it('uses explicit horror tone for close matches without excluding stronger or unknown matches', () => {
+  const seed = document('seed', {
+    mediaType: 'tv',
+    keywords: ['superhero', 'vigilante'],
+  });
+  const sameTone = document('same tone', { mediaType: 'tv' });
+  const horror = document('horror', {
+    mediaType: 'tv',
+    keywords: ['Horror'],
+  });
+  const ranked = (seedDocument: SmartDocument, horrorScore: number) =>
+    rankRecommendationPools(
+      [
+        {
+          seed: { document: seedDocument, vector: quantize([1, 0]) },
+          recency: 1,
+          remote: [],
+          local: [
+            { document: sameTone, score: 0.6 },
+            { document: horror, score: horrorScore },
+          ],
+        },
+      ],
+      new Map(),
+      2,
+      [],
+      'similar'
+    );
+  assert.equal(ranked(seed, 0.62)[0].document.sourceId, 'same tone');
+  assert.equal(ranked(seed, 0.7)[0].document.sourceId, 'horror');
+  assert.equal(
+    ranked({ ...seed, keywords: ['horror'] }, 0.62)[0].document.sourceId,
+    'horror'
+  );
+  assert.equal(
+    ranked({ ...seed, keywords: [] }, 0.62)[0].document.sourceId,
+    'horror'
+  );
+  const horrorMovie = document('horror movie', { genreIds: [80, 9648, 27] });
+  const nonHorrorMovie = document('other movie');
+  const movies = rankRecommendationPools(
+    [
+      {
+        seed: { document: document('movie seed'), vector: quantize([1, 0]) },
+        recency: 1,
+        remote: [],
+        local: [
+          { document: nonHorrorMovie, score: 0.6 },
+          { document: horrorMovie, score: 0.62 },
+        ],
+      },
+    ],
+    new Map(),
+    2,
+    [],
+    'similar'
+  );
+  assert.equal(movies[0].document.sourceId, 'other movie');
 });
 
 it('uses tone to separate weak neighbors without suppressing corroborated drama', () => {
