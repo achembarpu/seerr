@@ -784,3 +784,62 @@ it('uses tone to separate weak neighbors without suppressing corroborated drama'
   assert.ok(pos('close drama') < pos('same tone'));
   assert.ok(pos('corroborated drama') < pos('different tone'));
 });
+
+it('uses reverse catalog links for an unindexed seed and keeps weak links deeper', () => {
+  const links = [
+    {
+      document: document('strong'),
+      strength: 0.52,
+      direct: false,
+      reverse: true,
+    },
+    { document: document('weak'), strength: 0.2, direct: false, reverse: true },
+    {
+      document: document('indirect'),
+      strength: 0.9,
+      direct: false,
+      reverse: false,
+    },
+  ];
+  const pool = {
+    basis: 'history' as const,
+    recency: 1,
+    local: [],
+    remote: [],
+    catalog: links,
+  };
+  const matches = rankRecommendationPools([pool], new Map(), 12);
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['strong', 'weak']
+  );
+  assert.deepEqual(matches[0].methods, ['tmdb-recommendation']);
+
+  // When the seed is indexed, reverse links still need a compatible plot.
+  const indexed = {
+    ...pool,
+    seed: { document: document('seed'), vector: quantize([1, 0]) },
+  };
+  assert.deepEqual(rankRecommendationPools([indexed], new Map()), []);
+});
+
+it('uses the most recent activity when a seed has both watch and feedback times', () => {
+  const entries = [
+    {
+      type: 'movie' as const,
+      id: 'old',
+      basis: 'feedback' as const,
+      recordedAt: 1,
+    },
+    {
+      type: 'tv' as const,
+      id: 'both',
+      basis: 'feedback' as const,
+      viewedAt: 1,
+      recordedAt: 90 * 86400,
+    },
+  ];
+  const selected = selectRecommendationSeeds(entries, 2);
+  assert.equal(selected[0].id, 'both');
+  assert.ok(selected[0].recency > selected[1].recency);
+});

@@ -232,7 +232,12 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       plexWatchHistory.titles(req.user),
       getRepository(RecommendationFeedback).find({
         where: { userId: req.user.id },
-        select: { mediaType: true, tmdbId: true, preference: true },
+        select: {
+          mediaType: true,
+          tmdbId: true,
+          preference: true,
+          updated: true,
+        },
         order: { updated: 'DESC', mediaType: 'ASC', tmdbId: 'ASC' },
       }),
       requestedTitles(),
@@ -263,10 +268,15 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
     const intended = [...interests.values()];
     const liked: RecommendationSeed[] = [];
     const dismissed: RecommendationSeed[] = [];
-    for (const { mediaType, tmdbId, preference } of feedback) {
+    for (const { mediaType, tmdbId, preference, updated } of feedback) {
       const title = { type: mediaType, id: String(tmdbId) };
-      if (preference === 'more') liked.push(title);
-      else dismissed.push(title);
+      if (preference === 'more') {
+        const recordedAt = Date.parse(updated) / 1000;
+        liked.push({
+          ...title,
+          ...(Number.isFinite(recordedAt) && recordedAt > 0 && { recordedAt }),
+        });
+      } else dismissed.push(title);
     }
     const personal: RecommendationSeed[] = [
       ...liked
