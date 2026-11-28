@@ -217,7 +217,7 @@ tvRoutes.get('/:id/ratings', async (req, res, next) => {
   const rtapi = new RottenTomatoes();
 
   try {
-    const tv = await tmdb.getTvRatingsDetails({
+    const tv = await tmdb.getTvBasicDetails({
       tvId: Number(req.params.id),
     });
 

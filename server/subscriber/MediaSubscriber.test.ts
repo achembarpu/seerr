@@ -37,6 +37,16 @@ Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
   configurable: true,
 });
 
+Object.defineProperty(TheMovieDb.prototype, 'getMovieBasicDetails', {
+  value: async ({ movieId }: { movieId: number }) => ({ id: movieId }),
+  configurable: true,
+});
+
+Object.defineProperty(TheMovieDb.prototype, 'getTvBasicDetails', {
+  value: async ({ tvId }: { tvId: number }) => ({ id: tvId }),
+  configurable: true,
+});
+
 setupTestDb();
 
 describe('MediaSubscriber', () => {

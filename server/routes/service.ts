@@ -200,7 +200,7 @@ serviceRoutes.get<{ tmdbId: string }>(
     });
 
     try {
-      const tv = await tmdb.getTvShow({
+      const tv = await tmdb.getTvBasicDetails({
         tvId: Number(req.params.tmdbId),
         language: 'en',
       });

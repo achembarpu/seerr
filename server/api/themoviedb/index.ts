@@ -163,7 +163,8 @@ const SCAN_TTL = 900;
 const TV_DETAILS_APPEND_TO_RESPONSE =
   'aggregate_credits,credits,external_ids,keywords,videos,content_ratings,watch/providers';
 
-const TV_SCAN_APPEND_TO_RESPONSE = 'keywords,external_ids';
+const REQUEST_APPEND_TO_RESPONSE = 'keywords,external_ids';
+const TV_SCAN_APPEND_TO_RESPONSE = REQUEST_APPEND_TO_RESPONSE;
 
 const tvDetailsConfig = (
   language: string | undefined,
@@ -376,8 +377,8 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     );
   }
 
-  /** Reuse full details when available, otherwise fetch the smaller response. */
-  public async getMovieRatingsDetails({
+  /** Reuse cached details when available, otherwise fetch the basic response. */
+  public async getMovieBasicDetails({
     movieId,
     language = this.locale,
   }: {
@@ -388,7 +389,11 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
       this.getCached<TmdbMovieDetails>(
         `/movie/${movieId}`,
         movieDetailsConfig(language)
-      ) ?? this.getMovieSearchDetails({ movieId, language })
+      ) ??
+      this.getCached<TmdbMovieSearchDetails>(`/movie/${movieId}`, {
+        params: { language, append_to_response: REQUEST_APPEND_TO_RESPONSE },
+      }) ??
+      this.getMovieSearchDetails({ movieId, language })
     );
   }
 
@@ -407,7 +412,9 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
       ) ??
       this.get<TmdbMovieRequestDetails>(
         `/movie/${movieId}`,
-        { params: { language, append_to_response: 'keywords,external_ids' } },
+        {
+          params: { language, append_to_response: REQUEST_APPEND_TO_RESPONSE },
+        },
         43200
       )
     );
@@ -428,8 +435,8 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     );
   }
 
-  /** Reuse full details when available, otherwise fetch the smaller response. */
-  public async getTvRatingsDetails({
+  /** Reuse cached details when available, otherwise fetch the basic response. */
+  public async getTvBasicDetails({
     tvId,
     language = this.locale,
   }: {
@@ -440,7 +447,12 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
       this.getCached<TmdbTvDetails>(
         `/tv/${tvId}`,
         tvDetailsConfig(language, TV_DETAILS_APPEND_TO_RESPONSE, language)
-      ) ?? this.getTvSearchDetails({ tvId, language })
+      ) ??
+      this.getCached<TmdbTvSearchDetails>(
+        `/tv/${tvId}`,
+        tvDetailsConfig(language, REQUEST_APPEND_TO_RESPONSE)
+      ) ??
+      this.getTvSearchDetails({ tvId, language })
     );
   }
 
@@ -460,7 +472,7 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
       this.getTvShowDetails<TmdbTvRequestDetails>({
         tvId,
         language,
-        appendToResponse: 'keywords,external_ids',
+        appendToResponse: REQUEST_APPEND_TO_RESPONSE,
         ttl: TV_DETAILS_TTL,
       })
     );
@@ -474,10 +486,15 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     tvId: number;
     language?: string;
   }): Promise<TmdbKeyword[]> {
-    const cached = this.getCached<TmdbTvDetails>(
-      `/tv/${tvId}`,
-      tvDetailsConfig(language, TV_DETAILS_APPEND_TO_RESPONSE, language)
-    );
+    const cached =
+      this.getCached<TmdbTvDetails>(
+        `/tv/${tvId}`,
+        tvDetailsConfig(language, TV_DETAILS_APPEND_TO_RESPONSE, language)
+      ) ??
+      this.getCached<TmdbTvRequestDetails>(
+        `/tv/${tvId}`,
+        tvDetailsConfig(language, REQUEST_APPEND_TO_RESPONSE)
+      );
     if (cached) return cached.keywords.results;
     const keywords = await this.get<{ results: TmdbKeyword[] }>(
       `/tv/${tvId}/keywords`,
