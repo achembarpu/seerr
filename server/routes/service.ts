@@ -50,9 +50,11 @@ serviceRoutes.get<{ radarrId: string }>(
       url: RadarrAPI.buildUrl(radarrSettings, '/api/v3'),
     });
 
-    const profiles = await radarr.getProfiles();
-    const rootFolders = await radarr.getRootFolders();
-    const tags = await radarr.getTags();
+    const [profiles, rootFolders, tags] = await Promise.all([
+      radarr.getProfiles(),
+      radarr.getRootFolders(),
+      radarr.getTags(),
+    ]);
 
     return res.status(200).json({
       server: {
@@ -123,14 +125,21 @@ serviceRoutes.get<{ sonarrId: string }>(
     });
 
     try {
-      const systemStatus = await sonarr.getSystemStatus();
-      const sonarrMajorVersion = Number(systemStatus.version.split('.')[0]);
-
-      const profiles = await sonarr.getProfiles();
-      const rootFolders = await sonarr.getRootFolders();
-      const languageProfiles =
-        sonarrMajorVersion <= 3 ? await sonarr.getLanguageProfiles() : null;
-      const tags = await sonarr.getTags();
+      const languageProfilesPromise = sonarr
+        .getSystemStatus()
+        .then((status) =>
+          Number(status.version.split('.')[0]) <= 3
+            ? sonarr.getLanguageProfiles()
+            : null
+        );
+      const [profiles, rootFolders, languageProfiles, tags] = await Promise.all(
+        [
+          sonarr.getProfiles(),
+          sonarr.getRootFolders(),
+          languageProfilesPromise,
+          sonarr.getTags(),
+        ]
+      );
 
       return res.status(200).json({
         server: {
