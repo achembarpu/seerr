@@ -1,6 +1,6 @@
 import CachedImage from '@app/components/Common/CachedImage';
 import type { ForwardRefRenderFunction, HTMLAttributes } from 'react';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 interface ImageFaderProps extends HTMLAttributes<HTMLDivElement> {
   backgroundImages: string[];
@@ -21,6 +21,15 @@ const ImageFader: ForwardRefRenderFunction<HTMLDivElement, ImageFaderProps> = (
   },
   ref
 ) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const setContainerRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      containerRef.current = node;
+      if (typeof ref === 'function') ref(node);
+      else if (ref) ref.current = node;
+    },
+    [ref]
+  );
   const [{ activeIndex, previousIndex }, setIndex] = useState<{
     activeIndex: number;
     previousIndex?: number;
@@ -34,8 +43,10 @@ const ImageFader: ForwardRefRenderFunction<HTMLDivElement, ImageFaderProps> = (
     }
 
     let interval: ReturnType<typeof setInterval> | undefined;
+    let onScreen = true;
+    let active = true;
     const updateVisibility = () => {
-      if (document.hidden) {
+      if (document.hidden || !onScreen) {
         clearInterval(interval);
         interval = undefined;
       } else if (interval === undefined) {
@@ -48,11 +59,25 @@ const ImageFader: ForwardRefRenderFunction<HTMLDivElement, ImageFaderProps> = (
       }
     };
 
+    // The fader's children are absolutely positioned, so its own box has no
+    // height. Its parent defines the area covered by the background instead.
+    const parent = containerRef.current?.parentElement;
+    const observer =
+      parent && typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(([entry]) => {
+            if (!active) return;
+            onScreen = entry.isIntersecting;
+            updateVisibility();
+          })
+        : undefined;
+    if (parent) observer?.observe(parent);
     document.addEventListener('visibilitychange', updateVisibility);
     updateVisibility();
 
     return () => {
+      active = false;
       clearInterval(interval);
+      observer?.disconnect();
       document.removeEventListener('visibilitychange', updateVisibility);
     };
   }, [imageCount, rotationSpeed]);
@@ -74,7 +99,7 @@ const ImageFader: ForwardRefRenderFunction<HTMLDivElement, ImageFaderProps> = (
   }
 
   return (
-    <div ref={ref}>
+    <div ref={setContainerRef}>
       {backgroundImages.map((imageUrl, i) =>
         i === currentIndex ||
         i === (currentIndex + 1) % imageCount ||
