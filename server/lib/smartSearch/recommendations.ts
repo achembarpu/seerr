@@ -80,17 +80,23 @@ export function selectRecommendationSeeds(
         ? 0.55 + 0.45 * Math.exp(-(ageFrom - time) / (35 * 86400))
         : 1 / (1 + 0.035 * index),
       family: titleFamily(normalizeTitle(entry.indexed?.document.title ?? '')),
+      fullTitle: titleKey(normalizeTitle(entry.indexed?.document.title ?? '')),
       similarity: 0,
     };
   });
   const selected: typeof remaining = [];
   const families = new Set<string>();
+  const titles = new Set<string>();
   const formats = { movie: 0, tv: 0 };
   const priority = (entry: (typeof remaining)[number]) =>
     entry.recency * 0.52 +
     sourceConfidence(entry.basis) * 0.48 +
     (entry.indexed ? 0.15 : 0) -
-    (families.has(entry.family) ? 0.18 : 0) -
+    (titles.has(entry.fullTitle) ||
+    (families.has(entry.family) &&
+      (titles.has(entry.family) || entry.fullTitle === entry.family))
+      ? 0.18
+      : 0) -
     0.05 * formats[entry.type] -
     0.6 * Math.max(0, entry.similarity - 0.65);
 
@@ -102,6 +108,7 @@ export function selectRecommendationSeeds(
     selected.push(entry);
     formats[entry.type]++;
     if (entry.family) families.add(entry.family);
+    if (entry.fullTitle) titles.add(entry.fullTitle);
     if (!entry.indexed) continue;
     const similarity = prepareCosine(entry.indexed.vector);
     for (const other of remaining) {
@@ -304,6 +311,7 @@ type Evidence = {
 type Candidate = {
   evidence: Evidence[];
   families: string[];
+  titles: string[];
   facets: string[];
   vector?: Buffer;
   redundancy: number;
@@ -386,6 +394,7 @@ function scoreRecommendationPools(
       const seedTitleLength = seedTitle.trim().length;
       const exactSeedTitle = titleKey(seedTitle);
       const seedAliases = seed ? titleAliases(seed.document) : [];
+      const seedAliasKeys = seedAliases.map(titleKey);
       const seedFamilies = seedAliases
         .map(titleFamily)
         .filter((title) => title.length >= 4);
@@ -564,13 +573,19 @@ function scoreRecommendationPools(
         const families = aliases
           .map(titleFamily)
           .filter((family) => family.length >= 4);
+        const aliasKeys = aliases.map(titleKey);
         const companion =
           seedTitleWords.length > 0 &&
           isCompanionTitle(aliases, seedTitleWords);
         const derivative =
           titleOverlap ||
           (exactSeedTitle.length >= 4 && titleKey(title) === exactSeedTitle) ||
-          families.some((family) => seedFamilies.includes(family));
+          aliasKeys.some((key) => seedAliasKeys.includes(key)) ||
+          families.some(
+            (family) =>
+              seedFamilies.includes(family) &&
+              (seedAliasKeys.includes(family) || aliasKeys.includes(family))
+          );
         const derivativePenalty = titleRelated ? 0.19 : 0.13;
         const titlePenalty = companion
           ? 0.29
@@ -641,6 +656,7 @@ function scoreRecommendationPools(
           candidates.set(id, {
             evidence: [evidence],
             families,
+            titles: aliasKeys,
             facets: facetsFor(document),
             vector,
             redundancy: 0,
@@ -690,6 +706,7 @@ export function createRecommendationRanker(
   const maxFacetWeight = Math.max(1, ...facetWeights.values());
   const selected: SmartMatch[] = [];
   const selectedFamilies = new Set<string>();
+  const selectedTitles = new Set<string>();
   const selectedVectors: ReturnType<typeof prepareCosine>[] = [];
   const primary = ({ evidence }: Candidate) =>
     evidence.some(({ discoveryOnly }) => !discoveryOnly);
@@ -750,8 +767,15 @@ export function createRecommendationRanker(
         // before doing comparisons with newly selected vectors.
         if (!canBeatBest(upper - redundancyPenalty(candidate.redundancy)))
           continue;
-        if (candidate.families.some((family) => selectedFamilies.has(family)))
-          candidate.redundancy = 1;
+        const sameTitle = candidate.titles.some((title) =>
+          selectedTitles.has(title)
+        );
+        const rootedFamily = candidate.families.some(
+          (family) =>
+            selectedFamilies.has(family) &&
+            (selectedTitles.has(family) || candidate.titles.includes(family))
+        );
+        if (sameTitle || rootedFamily) candidate.redundancy = 1;
         else if (candidate.vector) {
           for (let i = candidate.compared; i < selectedVectors.length; i++)
             candidate.redundancy = Math.max(
@@ -775,6 +799,7 @@ export function createRecommendationRanker(
         score: bestScore,
       });
       for (const family of candidate.families) selectedFamilies.add(family);
+      for (const title of candidate.titles) selectedTitles.add(title);
       for (const facet of candidate.facets)
         facetCoverage.set(facet, (facetCoverage.get(facet) ?? 0) + 1);
       const covered = new Set([groups[evidence.pool]]);

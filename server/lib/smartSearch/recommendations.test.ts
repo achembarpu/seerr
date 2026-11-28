@@ -469,6 +469,138 @@ it('deduplicates translated title families and preserves a relevance gap', () =>
   assert.ok(third.relevanceScore! > second.relevanceScore!);
 });
 
+it('does not treat unrelated titles with the same colon prefix as duplicates', () => {
+  const first = document('airbender', { title: 'Avatar: The Last Airbender' });
+  const second = document('water', { title: 'Avatar: The Way of Water' });
+  const weaker = document('other', { title: 'Another story' });
+  const matches = rankRecommendationPools(
+    [
+      {
+        recency: 1,
+        local: [
+          { document: first, score: 0.9 },
+          { document: second, score: 0.86 },
+          { document: weaker, score: 0.72 },
+        ],
+        remote: [],
+      },
+    ],
+    new Map([
+      ['movie:airbender', quantize([1, 0, 0])],
+      ['movie:water', quantize([0, 1, 0])],
+      ['movie:other', quantize([0, 0, 1])],
+    ]),
+    3,
+    [],
+    'similar'
+  );
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['airbender', 'water', 'other']
+  );
+});
+
+it('does not demote a similar-title candidate solely for sharing a colon prefix with the seed', () => {
+  const seed = {
+    document: document('airbender', { title: 'Avatar: The Last Airbender' }),
+    vector: quantize([1, 0]),
+  };
+  const matches = rankRecommendationPools(
+    [
+      {
+        seed,
+        recency: 1,
+        local: [
+          {
+            document: document('water', { title: 'Avatar: The Way of Water' }),
+            score: 0.8,
+          },
+          { document: document('other'), score: 0.7 },
+        ],
+        remote: [],
+      },
+    ],
+    new Map(),
+    2,
+    [],
+    'similar'
+  );
+  assert.equal(matches[0].document.sourceId, 'water');
+});
+
+it('does not penalize distinct seed titles solely for sharing a colon prefix', () => {
+  const seeds = [
+    {
+      type: 'movie' as const,
+      id: 'airbender',
+      basis: 'history' as const,
+      viewedAt: 100,
+      indexed: {
+        document: document('airbender', {
+          title: 'Avatar: The Last Airbender',
+        }),
+        vector: quantize([1, 0, 0]),
+      },
+    },
+    {
+      type: 'movie' as const,
+      id: 'water',
+      basis: 'history' as const,
+      viewedAt: 100,
+      indexed: {
+        document: document('water', { title: 'Avatar: The Way of Water' }),
+        vector: quantize([0, 1, 0]),
+      },
+    },
+    {
+      type: 'movie' as const,
+      id: 'other',
+      basis: 'history' as const,
+      indexed: { document: document('other'), vector: quantize([0, 0, 1]) },
+    },
+  ];
+  assert.deepEqual(
+    selectRecommendationSeeds(seeds, 2).map(({ id }) => id),
+    ['airbender', 'water']
+  );
+  seeds[1].indexed.document.title = seeds[0].indexed.document.title;
+  assert.deepEqual(
+    selectRecommendationSeeds(seeds, 2).map(({ id }) => id),
+    ['airbender', 'other']
+  );
+});
+
+it('recognizes exact translated aliases of the seed even when both have a colon', () => {
+  const seed = {
+    document: document('seed', {
+      title: 'English: A Story',
+      card: { originalTitle: 'Original: A Story' },
+    }),
+    vector: quantize([1, 0]),
+  };
+  const matches = rankRecommendationPools(
+    [
+      {
+        seed,
+        recency: 1,
+        local: [
+          {
+            document: document('duplicate', { title: 'Original: A Story' }),
+            score: 0.9,
+          },
+          { document: document('distinct'), score: 0.83 },
+        ],
+        remote: [],
+      },
+    ],
+    new Map(),
+    2,
+    [],
+    'similar'
+  );
+  assert.equal(matches[0].document.sourceId, 'distinct');
+});
+
 it('shrinks sparse ratings and gives the cold catalog a soft locale preference', () => {
   const noisy = document('noisy', { voteAverage: 10, voteCount: 1 });
   const english = document('english', {
