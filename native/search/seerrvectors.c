@@ -340,6 +340,35 @@ static void vote_bonus(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     sqlite3_result_double(ctx, bonus_for_votes(votes, values));
 }
 
+static void read_ahead(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    sqlite3_int64 start = sqlite3_value_int64(argv[0]);
+    sqlite3_int64 limit = sqlite3_value_int64(argv[1]);
+    sqlite3 *db = sqlite3_context_db_handle(ctx);
+    sqlite3_file *file = NULL;
+    sqlite3_int64 end;
+    /* Reuse SQLite's handle. Opening and closing a second file descriptor
+       in this process could release SQLite's POSIX locks. */
+    if (start < 0 || limit <= 0 ||
+        sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &file) != SQLITE_OK ||
+        !file || !file->pMethods || file->pMethods->xFileSize(file, &end) != SQLITE_OK ||
+        end <= start || end - start > limit) {
+        sqlite3_result_int64(ctx, 0);
+        return;
+    }
+    const int chunk = 2 * 1024 * 1024;
+    void *buffer = sqlite3_malloc(chunk);
+    if (!buffer) return;
+    sqlite3_int64 offset = start;
+    while (offset < end) {
+        int size = end - offset < chunk ? (int)(end - offset) : chunk;
+        if (file->pMethods->xRead(file, buffer, size, offset) != SQLITE_OK) break;
+        offset += size;
+    }
+    sqlite3_free(buffer);
+    sqlite3_result_int64(ctx, offset - start);
+}
+
 int sqlite3_seerrvectors_init(sqlite3 *db, char **error,
                             const sqlite3_api_routines *api) {
     (void)error;
@@ -355,6 +384,9 @@ int sqlite3_seerrvectors_init(sqlite3 *db, char **error,
     rc = sqlite3_create_function_v2(db, "seerr_top_batch", 7,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, NULL,
         batch_step, batch_final, NULL);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_create_function_v2(db, "seerr_read_ahead", 2,
+        SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, read_ahead, NULL, NULL, NULL);
     if (rc != SQLITE_OK) return rc;
     return sqlite3_create_function_v2(db, "seerr_top", 5,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, NULL,
