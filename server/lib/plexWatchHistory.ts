@@ -183,6 +183,9 @@ async function resolveTitles(
 }
 
 export class PlexWatchHistorySync {
+  private readonly indexingRevoked = new Set<(userId: number) => void>();
+  private readonly indexingEnabled = new Set<(userId: number) => void>();
+  private readonly revokingIndexing = new Set<number>();
   private readonly active = new Map<
     number,
     { controller: AbortController; done: Promise<void> }
@@ -226,10 +229,17 @@ export class PlexWatchHistorySync {
       identity && (await getRepository(PlexWatchHistory).findOneBy({ userId }));
     const available = !!(identity && user?.plexToken);
     if (!profile || !this.matches(profile, identity))
-      return { available, enabled: false, state: 'off', count: 0 };
+      return {
+        available,
+        enabled: false,
+        indexWithTmdb: false,
+        state: 'off',
+        count: 0,
+      };
     return {
       available,
       enabled: true,
+      indexWithTmdb: profile.indexWithTmdb,
       state: this.active.has(userId)
         ? 'syncing'
         : profile.failed
@@ -269,8 +279,91 @@ export class PlexWatchHistorySync {
   }
 
   async disable(userId: number) {
-    this.active.get(userId)?.controller.abort();
-    await getRepository(PlexWatchHistory).delete({ userId });
+    this.revokingIndexing.add(userId);
+    try {
+      this.revokeIndexing(userId);
+      this.active.get(userId)?.controller.abort();
+      await getRepository(PlexWatchHistory).delete({ userId });
+    } finally {
+      this.revokingIndexing.delete(userId);
+    }
+  }
+
+  onIndexingRevoked(listener: (userId: number) => void): () => void {
+    this.indexingRevoked.add(listener);
+    return () => this.indexingRevoked.delete(listener);
+  }
+
+  onIndexingEnabled(listener: (userId: number) => void): () => void {
+    this.indexingEnabled.add(listener);
+    return () => this.indexingEnabled.delete(listener);
+  }
+
+  private revokeIndexing(userId: number): void {
+    for (const listener of this.indexingRevoked) {
+      try {
+        listener(userId);
+      } catch {
+        logger.warn('Could not cancel watch history indexing', {
+          label: 'Plex Watch History',
+        });
+      }
+    }
+  }
+
+  private scheduleIndexing(userId: number): void {
+    for (const listener of this.indexingEnabled) {
+      try {
+        listener(userId);
+      } catch {
+        logger.warn('Could not schedule watch history indexing', {
+          label: 'Plex Watch History',
+        });
+      }
+    }
+  }
+
+  async setIndexWithTmdb(userId: number, enabled: boolean): Promise<boolean> {
+    const user = await this.user(userId);
+    const identity = this.linked(user);
+    const repository = getRepository(PlexWatchHistory);
+    const profile = identity && (await repository.findOneBy({ userId }));
+    if (!profile || !this.matches(profile, identity)) return false;
+    if (!enabled) this.revokingIndexing.add(userId);
+    try {
+      if (!enabled) this.revokeIndexing(userId);
+      const result = await repository.update(
+        { userId, revision: profile.revision },
+        { indexWithTmdb: enabled }
+      );
+      if (enabled && result.affected) this.scheduleIndexing(userId);
+      return !!result.affected;
+    } finally {
+      if (!enabled) this.revokingIndexing.delete(userId);
+    }
+  }
+
+  async indexingUsers(): Promise<number[]> {
+    const profiles = await getRepository(PlexWatchHistory).find({
+      where: { indexWithTmdb: true },
+      select: { userId: true },
+    });
+    return profiles
+      .map(({ userId }) => userId)
+      .filter((userId) => !this.revokingIndexing.has(userId));
+  }
+
+  async indexableTitles(userId: number): Promise<WatchedTitle[]> {
+    if (this.revokingIndexing.has(userId)) return [];
+    const user = await this.user(userId);
+    const identity = this.linked(user);
+    const profile =
+      identity && (await getRepository(PlexWatchHistory).findOneBy({ userId }));
+    return !this.revokingIndexing.has(userId) &&
+      profile?.indexWithTmdb &&
+      this.matches(profile, identity)
+      ? recentTitles(profile.titles)
+      : [];
   }
 
   async titles(user: Pick<User, 'id' | 'plexId' | 'plexUsername'>) {
@@ -312,6 +405,7 @@ export class PlexWatchHistorySync {
     const user = await this.user(userId);
     const guard = { userId, revision: profile.revision };
     if (!this.matches(profile, this.linked(user))) {
+      this.revokeIndexing(userId);
       await repository.delete(guard);
       return;
     }
@@ -377,6 +471,8 @@ export class PlexWatchHistorySync {
         lastSyncAt: new Date(started).toISOString(),
         failed: false,
       });
+      if (titles.length && (await this.indexableTitles(userId)).length)
+        this.scheduleIndexing(userId);
     } catch {
       if (controller.aborted) return;
       await repository.update(guard, {

@@ -14,6 +14,9 @@ const messages = defineMessages(
     enable: 'Use my watch history for recommendations',
     description:
       'Seerr keeps the last 90 days of watch history and checks for new plays every hour. Turning this off clears the history imported into Seerr.',
+    indexWithTmdb: 'Index missing watched titles for recommendations',
+    indexWithTmdbDescription:
+      'When a watched title is missing from the smart search index, Seerr may send its title ID to TMDB to fetch its synopsis. Your Plex account ID and viewing times are not sent.',
     loading: 'Checking sync status…',
     unavailable: 'Sign in with Plex to make watch history available.',
     loadError: 'Could not load Plex watch history settings.',
@@ -48,6 +51,30 @@ const PlexWatchHistorySettings = ({ userId }: { userId: number }) => {
       await mutate(
         async () =>
           (await axios.put<PlexWatchHistoryStatus>(endpoint, { enabled })).data,
+        { revalidate: false }
+      );
+    } catch {
+      addToast(intl.formatMessage(messages.saveError), {
+        appearance: 'error',
+        autoDismiss: true,
+      });
+      void mutate();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const setIndexWithTmdb = async (enabled: boolean) => {
+    setSaving(true);
+    try {
+      await mutate(
+        async () =>
+          (
+            await axios.put<PlexWatchHistoryStatus>(
+              `${endpoint}/tmdb-indexing`,
+              { enabled }
+            )
+          ).data,
         { revalidate: false }
       );
     } catch {
@@ -123,6 +150,28 @@ const PlexWatchHistorySettings = ({ userId }: { userId: number }) => {
               </p>
             )}
           </div>
+        </div>
+      </div>
+      <div className="mt-3 flex items-start gap-3">
+        <input
+          type="checkbox"
+          id="plexWatchHistoryTmdbIndexing"
+          checked={data?.indexWithTmdb ?? false}
+          disabled={saving || !data?.enabled}
+          aria-describedby="plex-watch-history-tmdb-description"
+          className="shrink-0"
+          onChange={(event) => void setIndexWithTmdb(event.target.checked)}
+        />
+        <div>
+          <label
+            htmlFor="plexWatchHistoryTmdbIndexing"
+            className="checkbox-label text-gray-200"
+          >
+            {intl.formatMessage(messages.indexWithTmdb)}
+          </label>
+          <p id="plex-watch-history-tmdb-description" className="description">
+            {intl.formatMessage(messages.indexWithTmdbDescription)}
+          </p>
         </div>
       </div>
     </section>

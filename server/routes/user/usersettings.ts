@@ -71,6 +71,34 @@ userSettingsRoutes.put<
   }
 });
 
+userSettingsRoutes.put<
+  { id: string },
+  PlexWatchHistoryStatus,
+  { enabled?: unknown }
+>(
+  '/plex-watch-history/tmdb-indexing',
+  isOwnProfile(),
+  async (req, res, next) => {
+    try {
+      if (typeof req.body?.enabled !== 'boolean')
+        return next({
+          status: 400,
+          message: 'A boolean enabled setting is required.',
+        });
+      const userId = Number(req.params.id);
+      if (!(await plexWatchHistory.setIndexWithTmdb(userId, req.body.enabled)))
+        return next({
+          status: 409,
+          message: 'Enable watch history for the linked Plex account first.',
+        });
+      res.set('Cache-Control', 'private, no-store');
+      return res.json(await plexWatchHistory.status(userId));
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
 userSettingsRoutes.get<{ id: string }, UserSettingsGeneralResponse>(
   '/main',
   isOwnProfileOrAdmin(),

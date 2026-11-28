@@ -155,6 +155,7 @@ it('requires the user’s own opt-in, imports 90 days and advances an incrementa
   await ownGet().expect(200, {
     available: true,
     enabled: false,
+    indexWithTmdb: false,
     state: 'off',
     count: 0,
   });
@@ -190,10 +191,54 @@ it('requires the user’s own opt-in, imports 90 days and advances an incrementa
     { type: 'tv', id: '200', viewedAt: now - 500 },
     { type: 'movie', id: '100', viewedAt: now - 1000 },
   ]);
+  assert.equal((await ownGet()).body.indexWithTmdb, false);
+  assert.deepEqual(await plexWatchHistory.indexableTitles(viewer.id), []);
+  const indexingUrl = `${ownUrl}/tmdb-indexing`;
+  let scheduled = 0;
+  const unsubscribeEnabled = plexWatchHistory.onIndexingEnabled((userId) => {
+    assert.equal(userId, viewer.id);
+    scheduled++;
+  });
+  await request(app)
+    .put(indexingUrl)
+    .set('test-user', '1')
+    .send({ enabled: true })
+    .expect(403);
+  await request(app)
+    .put(indexingUrl)
+    .set('test-user', String(viewer.id))
+    .send({ enabled: true })
+    .expect(200);
+  assert.equal((await ownGet()).body.indexWithTmdb, true);
+  assert.equal(scheduled, 1);
+  assert.deepEqual(await plexWatchHistory.indexingUsers(), [viewer.id]);
+  assert.equal((await plexWatchHistory.indexableTitles(viewer.id)).length, 2);
+  getSettings().plex.machineId = 'another-server';
+  assert.deepEqual(await plexWatchHistory.indexableTitles(viewer.id), []);
+  getSettings().plex.machineId = 'our-plex';
+  let revoked = 0;
+  const unsubscribe = plexWatchHistory.onIndexingRevoked((userId) => {
+    assert.equal(userId, viewer.id);
+    revoked++;
+  });
+  await request(app)
+    .put(indexingUrl)
+    .set('test-user', String(viewer.id))
+    .send({ enabled: false })
+    .expect(200);
+  assert.equal(revoked, 1);
+  assert.deepEqual(await plexWatchHistory.indexableTitles(viewer.id), []);
+  await request(app)
+    .put(indexingUrl)
+    .set('test-user', String(viewer.id))
+    .send({ enabled: true })
+    .expect(200);
 
   plays = [play({ ratingKey: '400', viewedAt: now - 20 })];
   await plexWatchHistory.sync(viewer.id);
   assert.ok(historyRequests.at(-1)!.since >= now - 300);
+  assert.equal(scheduled, 3);
+  assert.equal((await ownGet()).body.indexWithTmdb, true);
   assert.equal((await plexWatchHistory.titles(viewer))[0].id, '400');
   assert.equal((await ownGet().expect(200)).body.count, 3);
 
@@ -216,10 +261,14 @@ it('requires the user’s own opt-in, imports 90 days and advances an incrementa
   await ownPut(false).expect(200, {
     available: true,
     enabled: false,
+    indexWithTmdb: false,
     state: 'off',
     count: 0,
   });
   await active;
+  assert.equal(revoked, 2);
+  unsubscribe();
+  unsubscribeEnabled();
   assert.deepEqual(await plexWatchHistory.titles(viewer), []);
   assert.equal(await getRepository(PlexWatchHistory).count(), 0);
 });

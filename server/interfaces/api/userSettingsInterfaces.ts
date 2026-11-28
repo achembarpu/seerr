@@ -3,6 +3,7 @@ import type { NotificationAgentKey } from '@server/lib/settings';
 export interface PlexWatchHistoryStatus {
   available: boolean;
   enabled: boolean;
+  indexWithTmdb: boolean;
   state: 'off' | 'pending' | 'syncing' | 'ready' | 'error';
   lastSyncAt?: string;
   count: number;

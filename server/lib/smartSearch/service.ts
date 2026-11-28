@@ -1,3 +1,4 @@
+import plexWatchHistory from '@server/lib/plexWatchHistory';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { appDataPath } from '@server/utils/appDataVolume';
@@ -10,6 +11,7 @@ import {
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
 import { EmbeddingEngine } from './engine';
+import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
 import {
   catalogRelevance,
@@ -345,6 +347,27 @@ export class SmartSearchService {
   private error?: string;
   private nextRefreshAt?: string;
   private inFlight?: Promise<void>;
+  private readonly historyReconciliation = new HistoryReconciliation(
+    plexWatchHistory
+  );
+  private historyRefreshRequested = false;
+  private readonly unsubscribeHistoryEnabled =
+    plexWatchHistory.onIndexingEnabled(() => {
+      if (
+        this.closing ||
+        !this.enabled() ||
+        getSettings().main.smartSearchRefreshInterval === 'manual'
+      )
+        return;
+      if (this.controller) {
+        this.historyRefreshRequested = true;
+        return;
+      }
+      if (this.timer) clearTimeout(this.timer);
+      this.timer = undefined;
+      this.nextRefreshAt = undefined;
+      this.start();
+    });
 
   status() {
     return {
@@ -1085,6 +1108,28 @@ export class SmartSearchService {
     }
   }
 
+  private async reconcileHistoryIndex(store: SmartStore, signal: AbortSignal) {
+    try {
+      return await this.historyReconciliation.run({
+        store,
+        source: this.source,
+        signal,
+        indexDocuments: async (type, documents, requestSignal) => {
+          await this.indexDocuments(store, type, documents, requestSignal);
+          this.recommendationLists.clear();
+          this.similarLists.clear();
+          await this.updateCount(store);
+        },
+      });
+    } catch {
+      signal.throwIfAborted();
+      logger.warn('Could not reconcile opted-in watch history', {
+        label: 'Smart Search',
+      });
+      return retryInterval;
+    }
+  }
+
   private async refresh(rescan = false, force = false): Promise<void> {
     const controller = new AbortController();
     this.controller = controller;
@@ -1101,6 +1146,12 @@ export class SmartSearchService {
     try {
       store = await this.open();
       nextRun = await this.reconcileLibraryIndex(store, controller.signal);
+      const historyWait = await this.reconcileHistoryIndex(
+        store,
+        controller.signal
+      );
+      if (historyWait !== undefined)
+        nextRun = Math.min(nextRun ?? Infinity, historyWait);
       try {
         await this.indexPopular(store, controller.signal);
       } catch (error) {
@@ -1156,11 +1207,23 @@ export class SmartSearchService {
           };
       let nextChangeCheck = 0;
       let nextLibraryCheck = Date.now() + (nextRun ?? interval);
+      let nextHistoryCheck = Date.now() + (historyWait ?? interval);
       while (this.cursor.year >= firstYear) {
         controller.signal.throwIfAborted();
         if (Date.now() >= nextLibraryCheck) {
-          const wait = await this.reconcileLibraryIndex(store, controller.signal);
+          const wait = await this.reconcileLibraryIndex(
+            store,
+            controller.signal
+          );
           nextLibraryCheck = Date.now() + (wait ?? interval);
+        }
+        if (this.historyRefreshRequested || Date.now() >= nextHistoryCheck) {
+          this.historyRefreshRequested = false;
+          const wait = await this.reconcileHistoryIndex(
+            store,
+            controller.signal
+          );
+          nextHistoryCheck = Date.now() + (wait ?? interval);
         }
         if (this.source.fetchChanges && Date.now() >= nextChangeCheck) {
           pendingPage?.controller.abort();
@@ -1280,6 +1343,10 @@ export class SmartSearchService {
       }
     } finally {
       pendingPage?.controller.abort();
+      if (this.historyRefreshRequested) {
+        nextRun = Math.min(nextRun ?? Infinity, 30_000);
+        this.historyRefreshRequested = false;
+      }
       if (store) await this.updateCount(store, true).catch(() => undefined);
       this.controller = undefined;
       this.unloadWhenIdle();
@@ -1788,6 +1855,7 @@ export class SmartSearchService {
               errorMessage: String(error),
             });
           }
+          this.seedCache.set(`${type}:${id}`, seed);
           if (this.seedCache.size > 50)
             this.seedCache.delete(this.seedCache.keys().next().value!);
         }
@@ -1855,7 +1923,6 @@ export class SmartSearchService {
     );
   }
 
-          this.seedCache.set(`${type}:${id}`, seed);
   async similar(
     type: SmartMediaType,
     id: string,
@@ -1945,6 +2012,11 @@ export class SmartSearchService {
                 ? store.find(this.source.id, type, id)
                 : this.seed(type, id, this.engine.phase !== 'ready', () => {
                     void relatedFromSource();
+                    // Return provider results promptly when inference is cold,
+                    // while preparing this explicitly requested title for
+                    // later local recommendations.
+                    if (this.engine.phase !== 'ready')
+                      void this.seed(type, id).catch(() => undefined);
                   })
             ),
             1800
@@ -2012,11 +2084,6 @@ export class SmartSearchService {
       keywords: content.keywords.filter(({ document }) => eligible(document)),
     };
     const corroborated =
-                    // Return provider results promptly when inference is cold,
-                    // while preparing this explicitly requested title for
-                    // later local recommendations.
-                    if (this.engine.phase !== 'ready')
-                      void this.seed(type, id).catch(() => undefined);
       catalog.filter(({ direct }) => direct).length >= 6 ||
       (local[19]?.score >= 0.46 &&
         (content.keywords.length >= 5 || content.lexical.length >= 5)) ||
@@ -2519,6 +2586,8 @@ export class SmartSearchService {
     this.catalogCandidates.clear();
     this.similarLists.clear();
     this.closing = true;
+    this.unsubscribeHistoryEnabled();
+    this.historyReconciliation.close();
     if (this.timer) clearTimeout(this.timer);
     this.stopKeywordEnrichment();
     this.stopCatalogRefresh();
