@@ -2040,7 +2040,7 @@ export class SmartSearchService {
       };
     }
 
-    if (mode === 'related') void relatedFromSource();
+    if (mode === 'related' && !indexedOnly) void relatedFromSource();
     const neighborhood = store
       .searchNeighbors(
         [seed.vector],
@@ -2070,7 +2070,7 @@ export class SmartSearchService {
       (matches ?? []).slice(0, similarPreviewNeighbors).filter(keep)
     );
     const needsProvider = async () => {
-      if (!this.source.fetchRelated) return false;
+      if (indexedOnly || !this.source.fetchRelated) return false;
       if (mode === 'related') return true;
       const [local, catalog] = await Promise.all([localNeighbors, localLinks]);
       if (catalog.filter(({ direct }) => direct).length >= 6) return false;
