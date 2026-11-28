@@ -91,6 +91,30 @@ const barrier = () => {
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe('External API request caching', () => {
+  it('shares concurrent discovery-style requests with an absent signal', async () => {
+    const cache = new TestCache();
+    const gate = barrier();
+    let calls = 0;
+    const client = new TestExternalAPI(cache, async () => {
+      calls++;
+      await gate.wait;
+      return { nested: { value: 'ok' } };
+    });
+    const requests = Array.from({ length: 10 }, (_, index) =>
+      client.load({
+        params: { language: 'en' },
+        ...(index % 2 ? {} : { signal: undefined }),
+      })
+    );
+    await nextTurn();
+    assert.equal(calls, 1);
+    gate.release();
+    const results = await Promise.all(requests);
+    assert.equal(results.length, 10);
+    results[0].nested.value = 'changed';
+    assert.equal(results[1].nested.value, 'ok');
+  });
+
   it('shares concurrent misses across clients and keeps their results independent', async () => {
     const cache = new TestCache();
     const gate = barrier();
