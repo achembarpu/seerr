@@ -10,6 +10,7 @@ import {
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
 import { EmbeddingEngine } from './engine';
+import { reconcileLibrary } from './libraryReconciliation';
 import {
   catalogRelevance,
   createRecommendationRanker,
@@ -1051,6 +1052,39 @@ export class SmartSearchService {
     }
   }
 
+  private async reconcileLibraryIndex(
+    store: SmartStore,
+    signal: AbortSignal
+  ): Promise<number | undefined> {
+    try {
+      // Bound one pass so a very large library does not monopolize startup.
+      for (let page = 0; page < 20; page++) {
+        const result = await reconcileLibrary({
+          store,
+          source: this.source,
+          signal,
+          indexDocuments: (type, documents) =>
+            this.indexDocuments(store, type, documents, signal),
+        });
+        if (result.indexed) {
+          this.recommendationLists.clear();
+          this.similarLists.clear();
+          await this.updateCount(store);
+        }
+        if (result.complete) return undefined;
+        if (!result.scanned && result.retryable) return retryInterval;
+      }
+      return 30_000;
+    } catch (error) {
+      signal.throwIfAborted();
+      logger.warn('Could not reconcile the smart search library index', {
+        label: 'Smart Search',
+        errorMessage: String(error),
+      });
+      return retryInterval;
+    }
+  }
+
   private async refresh(rescan = false, force = false): Promise<void> {
     const controller = new AbortController();
     this.controller = controller;
@@ -1066,6 +1100,7 @@ export class SmartSearchService {
       | undefined;
     try {
       store = await this.open();
+      nextRun = await this.reconcileLibraryIndex(store, controller.signal);
       try {
         await this.indexPopular(store, controller.signal);
       } catch (error) {
@@ -1092,7 +1127,7 @@ export class SmartSearchService {
           age < cadence &&
           !(await store.getState('changesCursor'))
         ) {
-          nextRun = cadence - age;
+          nextRun = Math.min(nextRun ?? Infinity, cadence - age);
           return;
         }
         await this.updateChanges(store, lastUpdated, controller.signal);
@@ -1120,8 +1155,13 @@ export class SmartSearchService {
             page: 1,
           };
       let nextChangeCheck = 0;
+      let nextLibraryCheck = Date.now() + (nextRun ?? interval);
       while (this.cursor.year >= firstYear) {
         controller.signal.throwIfAborted();
+        if (Date.now() >= nextLibraryCheck) {
+          const wait = await this.reconcileLibraryIndex(store, controller.signal);
+          nextLibraryCheck = Date.now() + (wait ?? interval);
+        }
         if (this.source.fetchChanges && Date.now() >= nextChangeCheck) {
           pendingPage?.controller.abort();
           pendingPage = undefined;
