@@ -1465,3 +1465,27 @@ it('finds exact multiword themes beyond partial keyword matches', async () => {
     await store.close();
   }
 });
+
+it('looks up both seed types in input order, preserving misses and enriched tags', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await store.upsertBatch([
+    { document: doc('1'), vector: quantize([1, 0]) },
+    { document: doc('1', { mediaType: 'tv' }), vector: quantize([0, 1]) },
+    { document: doc('2', { source: 'other' }), vector: quantize([1, 0]) },
+  ]);
+  await store.setKeywords('tmdb', 'tv', '1', ['creative work']);
+  const result = await store.findSeeds('tmdb', [
+    { type: 'tv', id: '1' },
+    { type: 'movie', id: '2' },
+    { type: 'movie', id: '1' },
+    { type: 'tv', id: '1' },
+  ]);
+  assert.deepEqual(
+    result.map((entry) => entry?.document.mediaType),
+    ['tv', undefined, 'movie', 'tv']
+  );
+  assert.deepEqual(result[0]?.document.keywords, ['creative work']);
+  assert.deepEqual(result[0], result[3]);
+});

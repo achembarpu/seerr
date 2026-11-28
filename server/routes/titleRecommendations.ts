@@ -23,16 +23,16 @@ export async function rankedTitlePage(
 ) {
   if (!smartSearch.status().enabled || !Number.isSafeInteger(page) || page < 1)
     return undefined;
+  const offset = (page - 1) * pageSize;
   const matches = await smartSearch
     .similar(type, id, {}, language, {
       mode,
       indexedOnly: true,
-      limit: recommendationLimit,
+      limit: Math.min(recommendationLimit, offset + pageSize + 1),
     })
     .catch(() => []);
   if (!matches.length) return undefined;
 
-  const offset = (page - 1) * pageSize;
   const results = matches.slice(offset, offset + pageSize).map((match) => ({
     ...(match.document.card as unknown as MovieResult | TvResult),
     matchExplanation: explainMatch(match),

@@ -1994,7 +1994,7 @@ it('uses ratings only to resolve close library-recommendation matches', async ()
   const service = new SmartSearchService(() => true, engine, source);
   const internal = service as unknown as {
     store: {
-      find: () => Promise<{ document: SmartDocument; vector: Buffer }>;
+      findSeeds: SmartStore['findSeeds'];
       searchNeighbors: SmartStore['searchNeighbors'];
       vectorForNeighbor: SmartStore['vectorForNeighbor'];
       existing: SmartStore['existing'];
@@ -2005,11 +2005,13 @@ it('uses ratings only to resolve close library-recommendation matches', async ()
     async existing() {
       return new Map();
     },
-    async find() {
-      return {
-        document: { ...document, sourceId: 'seed' },
-        vector: quantize([1, 0]),
-      };
+    async findSeeds() {
+      return [
+        {
+          document: { ...document, sourceId: 'seed' },
+          vector: quantize([1, 0]),
+        },
+      ];
     },
     async searchNeighbors(vectors) {
       assert.equal(vectors.length, 1);
@@ -2458,4 +2460,44 @@ it('shares one indexed plan across consecutive More Like This shelf and browse r
   assert.equal(scans.mock.callCount(), 1);
   assert.equal(browse.length, 31);
   assert.deepEqual(preview, browse.slice(0, 12));
+});
+
+it('starts the required related-title provider while indexed retrieval is pending', async (t) => {
+  const store = new SmartStore(':memory:');
+  const anchor = { ...document, sourceId: '1' };
+  const peer = { ...document, sourceId: '2' };
+  await store.initialize();
+  await store.upsert(anchor, quantize([1, 0]));
+  let providerCalled = false;
+  t.mock.method(store, 'searchNeighbors', async () => {
+    assert.equal(providerCalled, true);
+    return [[{ document: peer, score: 0.75 }]];
+  });
+  const source: MetadataSource = {
+    id: 'tmdb',
+    fetchOne: async () => undefined,
+    fetchPage: async () => ({ documents: [], totalPages: 0 }),
+    fetchRelated: async () => {
+      providerCalled = true;
+      return [];
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    undefined,
+    source,
+    () => store
+  );
+  t.after(() => service.close());
+  const unknown = await service.similar('movie', '999', {}, undefined, {
+    mode: 'related',
+    indexedOnly: true,
+  });
+  assert.deepEqual(unknown, []);
+  assert.equal(providerCalled, false);
+  const matches = await service.similar('movie', '1', {}, undefined, {
+    mode: 'related',
+    indexedOnly: true,
+  });
+  assert.equal(matches[0]?.document.sourceId, '2');
 });
