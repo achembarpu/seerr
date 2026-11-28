@@ -89,6 +89,115 @@ it('retains appended movie keywords when only the localized details have a synop
   );
 });
 
+it('indexes an available translation when English and the original language have no synopsis', async (context) => {
+  const tmdb = new TheMovieDb();
+  context.mock.method(
+    tmdb,
+    'getSmartMovieDetails',
+    async (_id: number, language: string) => ({
+      id: 12,
+      title: language === 'en-US' ? 'English title' : 'Original title',
+      original_title: 'Original title',
+      original_language: 'ja',
+      overview: '',
+      genres: [],
+      adult: false,
+      keywords: { keywords: [{ id: 1, name: 'espionage' }] },
+    })
+  );
+  context.mock.method(tmdb, 'getSmartTranslations', async () => [
+    { iso_639_1: 'fr', iso_3166_1: 'FR', data: { overview: 'French text' } },
+    { iso_639_1: 'en', iso_3166_1: 'GB', data: { overview: 'English text' } },
+  ]);
+  const document = await new TmdbMetadataSource(tmdb).fetchOne('movie', '12');
+  assert.equal(document?.title, 'English title');
+  assert.equal(document?.overview, 'English text');
+  assert.deepEqual(document?.keywords, ['espionage']);
+});
+
+it('uses translations for discovery results with no English or original synopsis', async (context) => {
+  const tmdb = new TheMovieDb();
+  context.mock.method(
+    tmdb,
+    'getSmartDiscover',
+    async () =>
+      ({
+        page: 1,
+        total_pages: 1,
+        total_results: 2,
+        results: [
+          {
+            id: 1,
+            title: 'One',
+            original_language: 'en',
+            overview: '',
+            adult: false,
+          },
+          {
+            id: 2,
+            title: 'Adult',
+            original_language: 'en',
+            overview: '',
+            adult: true,
+          },
+        ],
+      }) as TmdbSearchMovieResponse
+  );
+  const translations = context.mock.method(
+    tmdb,
+    'getSmartTranslations',
+    async () => [
+      { iso_639_1: 'es', iso_3166_1: 'ES', data: { overview: 'Una historia' } },
+    ]
+  );
+  const page = await new TmdbMetadataSource(tmdb).fetchPage(
+    'movie',
+    '2020-01-01',
+    '2020-12-31',
+    1
+  );
+  assert.deepEqual(
+    page.documents.map(({ title, overview }) => [title, overview]),
+    [['One', 'Una historia']]
+  );
+  assert.equal(translations.mock.callCount(), 1);
+});
+
+it('retries a discovery page when translation lookup fails', async (context) => {
+  const tmdb = new TheMovieDb();
+  context.mock.method(
+    tmdb,
+    'getSmartDiscover',
+    async () =>
+      ({
+        page: 1,
+        total_pages: 1,
+        total_results: 1,
+        results: [
+          {
+            id: 1,
+            title: 'One',
+            original_language: 'en',
+            overview: '',
+            adult: false,
+          },
+        ],
+      }) as TmdbSearchMovieResponse
+  );
+  context.mock.method(tmdb, 'getSmartTranslations', async () => {
+    throw new Error('temporary provider failure');
+  });
+  await assert.rejects(
+    new TmdbMetadataSource(tmdb).fetchPage(
+      'movie',
+      '2020-01-01',
+      '2020-12-31',
+      1
+    ),
+    /temporary provider failure/
+  );
+});
+
 it('uses the TV keyword list and preserves an empty list', async (context) => {
   const tmdb = new TheMovieDb();
   context.mock.method(tmdb, 'getSmartTvDetails', async (id: number) => ({

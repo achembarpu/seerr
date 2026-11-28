@@ -113,6 +113,36 @@ export class TmdbMetadataSource implements MetadataSource {
     };
   }
 
+  private async translatedOverview(
+    item: TmdbMovieResult | TmdbTvResult,
+    mediaType: SmartMediaType,
+    signal?: AbortSignal
+  ): Promise<TmdbMovieResult | TmdbTvResult> {
+    if (item.overview?.trim() || ('adult' in item && item.adult)) return item;
+    const translations = await this.tmdb.getSmartTranslations(
+      mediaType,
+      item.id,
+      signal
+    );
+    signal?.throwIfAborted();
+    // Prefer English, then the original language, and choose consistently
+    // among the remaining translations regardless of provider ordering.
+    const usable = translations
+      .filter((translation) => translation.data?.overview?.trim())
+      .sort((a, b) => {
+        const priority = (language: string) =>
+          language === 'en' ? 0 : language === item.original_language ? 1 : 2;
+        return (
+          priority(a.iso_639_1) - priority(b.iso_639_1) ||
+          a.iso_639_1.localeCompare(b.iso_639_1, 'en') ||
+          a.iso_3166_1.localeCompare(b.iso_3166_1, 'en')
+        );
+      });
+    return usable.length
+      ? { ...item, overview: usable[0].data.overview! }
+      : item;
+  }
+
   async fetchOne(
     mediaType: SmartMediaType,
     id: string,
@@ -136,13 +166,22 @@ export class TmdbMetadataSource implements MetadataSource {
         item.original_language,
         signal
       );
+      const translated = await this.translatedOverview(
+        localized.item.overview?.trim() ? localized.item : item,
+        mediaType,
+        signal
+      );
       return this.document(
-        localized.item,
+        translated,
         mediaType,
         keywords ?? localized.keywords
       );
     }
-    return this.document(item, mediaType, keywords);
+    return this.document(
+      await this.translatedOverview(item, mediaType, signal),
+      mediaType,
+      keywords
+    );
   }
 
   async fetchKeywords(
@@ -430,18 +469,31 @@ export class TmdbMetadataSource implements MetadataSource {
       ([index, item]) =>
         !documents[index] &&
         !('adult' in item && item.adult) &&
-        !item.overview?.trim() &&
-        item.original_language &&
-        item.original_language !== 'en'
+        !item.overview?.trim()
     );
     for (let offset = 0; offset < untranslated.length; offset += 3) {
       signal?.throwIfAborted();
       const started = performance.now();
       const part = untranslated.slice(offset, offset + 3);
       const localized = await Promise.allSettled(
-        part.map(([, item]) =>
-          this.load(mediaType, item.id, item.original_language, signal)
-        )
+        part.map(async ([, item]) => {
+          const localized =
+            item.original_language && item.original_language !== 'en'
+              ? await this.load(
+                  mediaType,
+                  item.id,
+                  item.original_language,
+                  signal
+                )
+              : undefined;
+          const candidate = localized?.item.overview?.trim()
+            ? localized.item
+            : item;
+          return {
+            item: await this.translatedOverview(candidate, mediaType, signal),
+            keywords: localized?.keywords,
+          };
+        })
       );
       signal?.throwIfAborted();
       for (const [index, result] of localized.entries()) {
