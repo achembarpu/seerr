@@ -34,6 +34,19 @@ import Season from './Season';
 @Entity()
 @Index(['tmdbId', 'mediaType'])
 class Media {
+  private static canViewIssues(user?: User): boolean {
+    return (
+      user?.hasPermission(
+        [
+          Permission.MANAGE_ISSUES,
+          Permission.VIEW_ISSUES,
+          Permission.CREATE_ISSUES,
+        ],
+        { type: 'or' }
+      ) ?? false
+    );
+  }
+
   public static async getRelatedMedia(
     user: User | undefined,
     items: { tmdbId: number; mediaType: string }[],
@@ -103,7 +116,8 @@ class Media {
 
   public static async getMedia(
     id: number,
-    mediaType: MediaType
+    mediaType: MediaType,
+    user?: User
   ): Promise<Media | undefined> {
     const mediaRepository = getRepository(Media);
 
@@ -130,13 +144,15 @@ class Media {
           .leftJoinAndSelect('request.seasons', 'requestSeasons')
           .where('request.media = :mediaId', { mediaId: media.id })
           .getMany(),
-        getRepository(Issue)
-          .createQueryBuilder('issue')
-          .leftJoinAndSelect('issue.media', 'issueMedia')
-          .leftJoinAndSelect('issue.createdBy', 'createdBy')
-          .leftJoinAndSelect('issue.modifiedBy', 'issueModifiedBy')
-          .where('issue.media = :mediaId', { mediaId: media.id })
-          .getMany(),
+        Media.canViewIssues(user)
+          ? getRepository(Issue)
+              .createQueryBuilder('issue')
+              .leftJoinAndSelect('issue.media', 'issueMedia')
+              .leftJoinAndSelect('issue.createdBy', 'createdBy')
+              .leftJoinAndSelect('issue.modifiedBy', 'issueModifiedBy')
+              .where('issue.media = :mediaId', { mediaId: media.id })
+              .getMany()
+          : Promise.resolve([]),
       ]);
 
       media.requests = requests;
@@ -516,16 +532,6 @@ class Media {
   }
 
   public filter(user?: User): Media {
-    const canViewIssues =
-      user?.hasPermission(
-        [
-          Permission.MANAGE_ISSUES,
-          Permission.VIEW_ISSUES,
-          Permission.CREATE_ISSUES,
-        ],
-        { type: 'or' }
-      ) ?? false;
-
     return {
       ...this,
       requests: (this.requests ?? []).map((request) => ({
@@ -534,7 +540,7 @@ class Media {
         modifiedBy: request.modifiedBy?.filter(),
       })),
       // the detail pages call issues.filter() without a null check
-      issues: canViewIssues
+      issues: Media.canViewIssues(user)
         ? (this.issues ?? []).map(
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
             ({ comments, problemSeason, problemEpisode, ...issue }) => ({

@@ -16,6 +16,7 @@ import Season from '@server/entity/Season';
 import SeasonRequest from '@server/entity/SeasonRequest';
 import { User } from '@server/entity/User';
 import { Watchlist } from '@server/entity/Watchlist';
+import { Permission } from '@server/lib/permissions';
 import { getSettings } from '@server/lib/settings';
 import { setupTestDb } from '@server/test/db';
 
@@ -101,6 +102,41 @@ describe('Media.getRelatedMedia', () => {
 });
 
 describe('Media.getMedia', () => {
+  it('only queries issues when the viewer can see them', async () => {
+    const owner = await getRepository(User).findOneByOrFail({ id: 1 });
+    const viewer = await getRepository(User).findOneByOrFail({ id: 2 });
+    viewer.permissions = Permission.REQUEST;
+    const media = await getRepository(Media).save(
+      new Media({ mediaType: MediaType.MOVIE, tmdbId: 6789 }),
+      { listeners: false }
+    );
+    await getRepository(Issue).save(
+      new Issue({ media, createdBy: owner, issueType: IssueType.VIDEO }),
+      { listeners: false }
+    );
+    const query = mock.method(getRepository(Issue), 'createQueryBuilder');
+    try {
+      const restricted = await Media.getMedia(
+        media.tmdbId,
+        MediaType.MOVIE,
+        viewer
+      );
+      assert.deepStrictEqual(restricted?.issues, []);
+      assert.strictEqual(query.mock.callCount(), 0);
+
+      viewer.permissions |= Permission.VIEW_ISSUES;
+      const permitted = await Media.getMedia(
+        media.tmdbId,
+        MediaType.MOVIE,
+        viewer
+      );
+      assert.strictEqual(permitted?.issues.length, 1);
+      assert.strictEqual(query.mock.callCount(), 1);
+    } finally {
+      query.mock.restore();
+    }
+  });
+
   it('loads title seasons, requests and issues without loading issue comments', async () => {
     const user = await getRepository(User).findOneByOrFail({ id: 1 });
     const media = await getRepository(Media).save(
@@ -140,7 +176,7 @@ describe('Media.getMedia', () => {
       );
     }
 
-    const result = await Media.getMedia(media.tmdbId, MediaType.TV);
+    const result = await Media.getMedia(media.tmdbId, MediaType.TV, user);
     assert.ok(result);
     assert.deepStrictEqual(
       result.seasons.map((season) => season.seasonNumber).sort(),

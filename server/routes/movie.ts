@@ -32,12 +32,12 @@ movieRoutes.get('/:id', async (req, res, next) => {
           },
         },
       }),
-      Media.getMedia(requestedId, MediaType.MOVIE),
+      Media.getMedia(requestedId, MediaType.MOVIE, req.user),
     ]);
     const media =
       tmdbMovie.id === requestedId
         ? requestedMedia
-        : await Media.getMedia(tmdbMovie.id, MediaType.MOVIE);
+        : await Media.getMedia(tmdbMovie.id, MediaType.MOVIE, req.user);
 
     const data = mapMovieDetails(
       tmdbMovie,

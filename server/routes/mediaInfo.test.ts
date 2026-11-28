@@ -296,11 +296,14 @@ for (const { path, tmdbId, mediaType } of routes) {
         const res = await agent.get(`${path}/${tmdbId}`);
         assert.strictEqual(res.status, 200);
         assert.deepStrictEqual(
-          getMedia.mock.calls.map((call) => call.arguments),
+          getMedia.mock.calls.map((call) => call.arguments.slice(0, 2)),
           [
             [tmdbId, mediaType],
             [tmdbId + 1, mediaType],
           ]
+        );
+        assert.ok(
+          getMedia.mock.calls.every((call) => call.arguments[2]?.id === 1)
         );
       } finally {
         returnedId = undefined;

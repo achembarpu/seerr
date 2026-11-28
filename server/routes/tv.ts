@@ -32,7 +32,7 @@ tvRoutes.get('/:id', async (req, res, next) => {
           },
         },
       }),
-      Media.getMedia(requestedId, MediaType.TV),
+      Media.getMedia(requestedId, MediaType.TV, req.user),
     ]);
     const metadataProvider = tmdbTv.keywords.results.some(
       (keyword: TmdbKeyword) => keyword.id === ANIME_KEYWORD_ID
@@ -49,7 +49,7 @@ tvRoutes.get('/:id', async (req, res, next) => {
     const media =
       tv.id === requestedId
         ? requestedMedia
-        : await Media.getMedia(tv.id, MediaType.TV);
+        : await Media.getMedia(tv.id, MediaType.TV, req.user);
 
     const data = mapTvDetails(tv, media?.filter(req.user), onUserWatchlist);
 
