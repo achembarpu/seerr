@@ -238,7 +238,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       requestedTitles(),
       getRepository(Watchlist).find({
         where: { requestedBy: { id: userId } },
-        select: { mediaType: true, tmdbId: true, createdAt: true },
+        select: { id: true, mediaType: true, tmdbId: true, createdAt: true },
         loadEagerRelations: false,
         order: { createdAt: 'DESC', id: 'DESC' },
         take: recommendationSeedLookback,
