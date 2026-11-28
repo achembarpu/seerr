@@ -599,6 +599,12 @@ it('does not penalize distinct seed titles solely for sharing a colon prefix', (
     selectRecommendationSeeds(seeds, 2).map(({ id }) => id),
     ['airbender', 'other']
   );
+  seeds[0].indexed.document.title = 'Up';
+  seeds[1].indexed.document.title = 'Up';
+  assert.deepEqual(
+    selectRecommendationSeeds(seeds, 2).map(({ id }) => id),
+    ['airbender', 'water']
+  );
 });
 
 it('recognizes exact translated aliases of the seed even when both have a colon', () => {
