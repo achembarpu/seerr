@@ -1,7 +1,12 @@
 import logger from '@server/logger';
 import { setTimeout as delay } from 'node:timers/promises';
 import sqlite3 from 'sqlite3';
-import { normalizeTitle, prepareTitleSimilarity, titleRank } from './ranking';
+import {
+  normalizeTitle,
+  prepareTitleSimilarity,
+  titleRank,
+  TitleSimilarityCache,
+} from './ranking';
 
 export { normalizeTitle } from './ranking';
 
@@ -117,6 +122,7 @@ export class SearchIndex {
   private importing?: IndexSource;
   private revision = 0;
   private readonly searchCache = new Map<string, TitleMatch[]>();
+  private readonly titleSimilarityCache = new TitleSimilarityCache();
   private readonly pendingSearches = new Map<string, PendingSearch>();
   private searchQueue = Promise.resolve();
 
@@ -731,7 +737,10 @@ export class SearchIndex {
       );
     }
     signal.throwIfAborted();
-    const similarity = prepareTitleSimilarity(normalized);
+    const similarity = prepareTitleSimilarity(
+      normalized,
+      this.titleSimilarityCache
+    );
     return candidates
       .map(({ searchTitle, searchOriginalTitle, ...candidate }) => {
         const titleScore = similarity(searchTitle);
