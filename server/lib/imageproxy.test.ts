@@ -198,6 +198,141 @@ describe('ImageProxy cache size limit', () => {
     }
   });
 
+  it('does not evict an image while its cached file is being refreshed', async () => {
+    const uncapped = new ImageProxy('refresh-eviction', baseUrl);
+    await uncapped.getImage('/stale.jpg');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await uncapped.getImage('/refresh-existing.jpg');
+
+    const proxy = new ImageProxy('refresh-eviction', baseUrl, {
+      maxCacheSize: MAX_CACHE_SIZE,
+    });
+    const index = await proxy['getCacheIndex']();
+    const staleDirectory = join(
+      configDirectory,
+      'cache/images/refresh-eviction',
+      proxy['getCacheKey']('/stale.jpg')
+    );
+    const originalWrite = proxy['writeToCacheDir'].bind(proxy);
+    let notifyWritten!: () => void;
+    let releaseWrite!: () => void;
+    const written = new Promise<void>((resolve) => {
+      notifyWritten = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    proxy['writeToCacheDir'] = async (...args) => {
+      await originalWrite(...args);
+      if (args[0] === staleDirectory) {
+        notifyWritten();
+        await released;
+      }
+    };
+
+    await proxy.getImage('/stale.jpg');
+    try {
+      await Promise.race([
+        written,
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error('refresh did not start')),
+            2000
+          );
+          timer.unref();
+        }),
+      ]);
+      await proxy.getImage('/refresh-new.jpg');
+    } finally {
+      releaseWrite();
+      await Promise.all(proxy['pendingWrites'].values());
+    }
+
+    const { imageCount, size } =
+      await ImageProxy.getImageStats('refresh-eviction');
+    assert.equal(imageCount, 2);
+    assert.equal(size, 2 * IMAGE_SIZE);
+    assert.equal(index.totalSize, 2 * (IMAGE_SIZE + 8192));
+  });
+
+  it(
+    'waits for an ongoing eviction before rewriting that image',
+    { timeout: 5000 },
+    async () => {
+      const uncapped = new ImageProxy('eviction-before-refresh', baseUrl);
+      await uncapped.getImage('/stale.jpg');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await uncapped.getImage('/eviction-existing.jpg');
+      const proxy = new ImageProxy('eviction-before-refresh', baseUrl, {
+        maxCacheSize: MAX_CACHE_SIZE,
+      });
+      const index = await proxy['getCacheIndex']();
+      const staleKey = proxy['getCacheKey']('/stale.jpg');
+      const staleDirectory = join(
+        configDirectory,
+        'cache/images/eviction-before-refresh',
+        staleKey
+      );
+      let evictionStarted!: () => void;
+      let releaseEviction!: () => void;
+      let reserveStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        evictionStarted = resolve;
+      });
+      const released = new Promise<void>((resolve) => {
+        releaseEviction = resolve;
+      });
+      const reserving = new Promise<void>((resolve) => {
+        reserveStarted = resolve;
+      });
+      const originalReserve = index.reserve.bind(index);
+      index.reserve = async (key) => {
+        if (key === staleKey) reserveStarted();
+        await originalReserve(key);
+      };
+      const originalWrite = proxy['writeToCacheDir'].bind(proxy);
+      let rewriteStarted = false;
+      proxy['writeToCacheDir'] = async (...args) => {
+        if (args[0] === staleDirectory) rewriteStarted = true;
+        await originalWrite(...args);
+      };
+      const originalRm = fs.rm.bind(fs);
+      let blocked = false;
+      const rmMock = mock.method(
+        fs,
+        'rm',
+        async (...args: Parameters<typeof fs.rm>) => {
+          const [path, options] = args;
+          if (path === staleDirectory && !blocked) {
+            blocked = true;
+            evictionStarted();
+            await released;
+          }
+          return originalRm(path, options);
+        }
+      );
+      const newImage = proxy.getImage('/eviction-new.jpg');
+      try {
+        await started;
+        await proxy.getImage('/stale.jpg');
+        await reserving;
+        assert.equal(rewriteStarted, false);
+      } finally {
+        releaseEviction();
+        await newImage;
+        await Promise.all(proxy['pendingWrites'].values());
+        rmMock.mock.restore();
+      }
+      assert.equal(rewriteStarted, true);
+      const { imageCount, size } = await ImageProxy.getImageStats(
+        'eviction-before-refresh'
+      );
+      assert.equal(imageCount, 2);
+      assert.equal(size, 2 * IMAGE_SIZE);
+      assert.equal(index.totalSize, 2 * (IMAGE_SIZE + 8192));
+    }
+  );
+
   it('retries an image after a failed fetch', async () => {
     const proxy = new ImageProxy('retry', baseUrl, {
       maxCacheSize: MAX_CACHE_SIZE,
@@ -237,6 +372,108 @@ describe('ImageProxy freshness', () => {
 });
 
 describe('ImageProxy cleanup', () => {
+  it(
+    'keeps an image refreshed after cleanup read its old expiry',
+    { timeout: 5000 },
+    async () => {
+      const proxy = new ImageProxy('cleanup-finished-refresh', baseUrl, {
+        maxCacheSize: MAX_CACHE_SIZE,
+      });
+      await proxy.getImage('/stale.jpg');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const index = await proxy['getCacheIndex']();
+      const staleDirectory = join(
+        configDirectory,
+        'cache/images/cleanup-finished-refresh',
+        proxy['getCacheKey']('/stale.jpg')
+      );
+      let notifyRead!: () => void;
+      let releaseRead!: () => void;
+      const read = new Promise<void>((resolve) => {
+        notifyRead = resolve;
+      });
+      const released = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      const filesystem = fs as unknown as {
+        readdir: (
+          directory: string,
+          options?: { withFileTypes: boolean }
+        ) => Promise<(string | Dirent)[]>;
+      };
+      const originalReaddir = filesystem.readdir.bind(filesystem);
+      let blocked = false;
+      const readdirMock = mock.method(
+        filesystem,
+        'readdir',
+        async (directory: string, options?: { withFileTypes: boolean }) => {
+          const entries = await originalReaddir(directory, options);
+          if (directory === staleDirectory && !blocked) {
+            blocked = true;
+            notifyRead();
+            await released;
+          }
+          return entries;
+        }
+      );
+      const cleanup = ImageProxy.clearCache('cleanup-finished-refresh');
+      try {
+        await read;
+        await proxy.getImage('/stale.jpg');
+        await Promise.all(proxy['pendingWrites'].values());
+      } finally {
+        releaseRead();
+        await cleanup;
+        readdirMock.mock.restore();
+      }
+      assert.equal(
+        (await ImageProxy.getImageStats('cleanup-finished-refresh')).imageCount,
+        1
+      );
+      assert.equal(index.totalSize, IMAGE_SIZE + 8192);
+    }
+  );
+
+  it(
+    'leaves a stale image alone while its refresh is writing',
+    { timeout: 5000 },
+    async () => {
+      const proxy = new ImageProxy('cleanup-refresh', baseUrl, {
+        maxCacheSize: MAX_CACHE_SIZE,
+      });
+      await proxy.getImage('/stale.jpg');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const index = await proxy['getCacheIndex']();
+      const originalWrite = proxy['writeToCacheDir'].bind(proxy);
+      let notifyWritten!: () => void;
+      let releaseWrite!: () => void;
+      const written = new Promise<void>((resolve) => {
+        notifyWritten = resolve;
+      });
+      const released = new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      proxy['writeToCacheDir'] = async (...args) => {
+        await originalWrite(...args);
+        notifyWritten();
+        await released;
+      };
+      await proxy.getImage('/stale.jpg');
+      try {
+        await written;
+        await ImageProxy.clearCache('cleanup-refresh');
+        assert.equal(
+          (await ImageProxy.getImageStats('cleanup-refresh')).imageCount,
+          1
+        );
+        assert.equal(index.totalSize, IMAGE_SIZE + 8192);
+      } finally {
+        releaseWrite();
+        await Promise.all(proxy['pendingWrites'].values());
+      }
+    }
+  );
+
   it('removes stale entries without evicting fresh images from the size index', async () => {
     const proxy = new ImageProxy('cleanup-index', baseUrl, {
       maxCacheSize: MAX_CACHE_SIZE,
