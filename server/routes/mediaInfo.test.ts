@@ -4,7 +4,9 @@ import { before, describe, it, mock } from 'node:test';
 import TheMovieDb from '@server/api/themoviedb';
 import type {
   TmdbMovieDetails,
+  TmdbMovieSearchDetails,
   TmdbTvDetails,
+  TmdbTvSearchDetails,
 } from '@server/api/themoviedb/interfaces';
 import Tvdb from '@server/api/tvdb';
 import { IssueType } from '@server/constants/issue';
@@ -35,18 +37,28 @@ const OWNER_EMAIL = 'owner@seerr.dev';
 const OWNER_PLEX_ID = 918273;
 const COMMENT_BODY = 'Only visible to issue viewers';
 const tvShowCalls: { tvId: number; language?: string }[] = [];
+const movieCalls: { movieId: number; language?: string }[] = [];
+let missingOverviewLanguage: string | undefined;
 let metadataGate: Promise<void> | undefined;
 let returnedId: number | undefined;
 
 Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
   get() {
-    return async ({ movieId }: { movieId: number }) => {
+    return async ({
+      movieId,
+      language,
+    }: {
+      movieId: number;
+      language?: string;
+    }) => {
+      movieCalls.push({ movieId, language });
       if (metadataGate) await metadataGate;
       return {
         id: returnedId ?? movieId,
         genres: [],
         original_language: 'en',
-        overview: 'overview',
+        overview:
+          language && language === missingOverviewLanguage ? '' : 'overview',
         keywords: { keywords: [] },
         external_ids: {},
         release_dates: { results: [] },
@@ -71,7 +83,8 @@ Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
         id: returnedId ?? tvId,
         genres: [],
         original_language: 'en',
-        overview: 'overview',
+        overview:
+          language && language === missingOverviewLanguage ? '' : 'overview',
         keywords: { results: [] },
         external_ids: {},
         content_ratings: { results: [] },
@@ -130,6 +143,138 @@ before(async () => {
 });
 
 setupTestDb();
+
+describe('Title overview fallback', () => {
+  for (const type of ['movie', 'tv'] as const) {
+    it(`loads only default-language ${type} card details when its localized overview is missing`, async () => {
+      const settings = getSettings();
+      const originalLocale = settings.main.locale;
+      settings.main.locale = 'en';
+      missingOverviewLanguage = 'fr';
+      movieCalls.length = 0;
+      tvShowCalls.length = 0;
+      const movieFallback = mock.method(
+        TheMovieDb.prototype,
+        'getMovieSearchDetails',
+        async () =>
+          ({ overview: 'Fallback overview' }) as TmdbMovieSearchDetails
+      );
+      const tvFallback = mock.method(
+        TheMovieDb.prototype,
+        'getTvSearchDetails',
+        async () => ({ overview: 'Fallback overview' }) as TmdbTvSearchDetails
+      );
+      try {
+        const agent = await loginAs('admin@seerr.dev', 'test1234');
+        const res = await agent.get(`/${type}/12345?language=fr`);
+        assert.equal(res.status, 200);
+        assert.equal(res.body.overview, 'Fallback overview');
+        assert.deepEqual(
+          movieCalls,
+          type === 'movie' ? [{ movieId: 12345, language: 'fr' }] : []
+        );
+        assert.deepEqual(
+          tvShowCalls,
+          type === 'tv' ? [{ tvId: 12345, language: 'fr' }] : []
+        );
+        assert.equal(movieFallback.mock.callCount(), type === 'movie' ? 1 : 0);
+        assert.equal(tvFallback.mock.callCount(), type === 'tv' ? 1 : 0);
+        if (type === 'movie') {
+          assert.deepEqual(movieFallback.mock.calls[0].arguments, [
+            { movieId: 12345 },
+          ]);
+        } else {
+          assert.deepEqual(tvFallback.mock.calls[0].arguments, [
+            { tvId: 12345 },
+          ]);
+        }
+      } finally {
+        missingOverviewLanguage = undefined;
+        settings.main.locale = originalLocale;
+        movieFallback.mock.restore();
+        tvFallback.mock.restore();
+      }
+    });
+
+    it(`does not repeat a ${type} lookup when the default-language overview is missing`, async () => {
+      const settings = getSettings();
+      const originalLocale = settings.main.locale;
+      settings.main.locale = 'en';
+      missingOverviewLanguage = 'en';
+      movieCalls.length = 0;
+      tvShowCalls.length = 0;
+      const movieFallback = mock.method(
+        TheMovieDb.prototype,
+        'getMovieSearchDetails',
+        async () => {
+          throw new Error('Unexpected movie fallback');
+        }
+      );
+      const tvFallback = mock.method(
+        TheMovieDb.prototype,
+        'getTvSearchDetails',
+        async () => {
+          throw new Error('Unexpected TV fallback');
+        }
+      );
+      try {
+        const agent = await loginAs('admin@seerr.dev', 'test1234');
+        const res = await agent.get(`/${type}/12345?language=en`);
+        assert.equal(res.status, 200);
+        assert.equal(res.body.overview, '');
+        assert.equal(
+          type === 'movie' ? movieCalls.length : tvShowCalls.length,
+          1
+        );
+        assert.equal(movieFallback.mock.callCount(), 0);
+        assert.equal(tvFallback.mock.callCount(), 0);
+      } finally {
+        missingOverviewLanguage = undefined;
+        settings.main.locale = originalLocale;
+        movieFallback.mock.restore();
+        tvFallback.mock.restore();
+      }
+    });
+  }
+
+  it('uses the alternate TV provider for a missing overview', async () => {
+    const settings = getSettings();
+    const originalSettings = { ...settings.metadataSettings };
+    const providerCalls: { tvId: number; language?: string }[] = [];
+    const getInstance = mock.method(
+      Tvdb,
+      'getInstance',
+      async () =>
+        ({
+          getTvShow: async (args: { tvId: number; language?: string }) => {
+            providerCalls.push(args);
+            const data = await new TheMovieDb().getTvShow(args);
+            return {
+              ...data,
+              overview: args.language ? '' : 'Provider fallback',
+            };
+          },
+        }) as Tvdb
+    );
+    try {
+      settings.metadataSettings = {
+        ...originalSettings,
+        tv: MetadataProviderType.TVDB,
+      };
+      const agent = await loginAs('admin@seerr.dev', 'test1234');
+      const res = await agent.get('/tv/12345?language=fr');
+      assert.equal(res.status, 200);
+      assert.equal(res.body.overview, 'Provider fallback');
+      assert.deepEqual(providerCalls, [
+        { tvId: 12345, language: 'fr' },
+        { tvId: 12345 },
+      ]);
+    } finally {
+      settings.metadataSettings = originalSettings;
+      getInstance.mock.restore();
+    }
+  });
+});
 
 describe('TV detail metadata', () => {
   it('reuses the localized TMDB result when TMDB is the metadata provider', async () => {

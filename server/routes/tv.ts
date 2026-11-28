@@ -53,12 +53,21 @@ tvRoutes.get('/:id', async (req, res, next) => {
 
     const data = mapTvDetails(tv, media?.filter(req.user), onUserWatchlist);
 
-    // TMDB issue where it doesnt fallback to English when no overview is available in requested locale.
+    // TMDB's fallback only needs an overview; alternate providers keep their
+    // existing full-detail lookup.
     if (!data.overview) {
-      const tvEnglish = await metadataProvider.getTvShow({
-        tvId: Number(req.params.id),
-      });
-      data.overview = tvEnglish.overview;
+      if (metadataProvider instanceof TheMovieDb) {
+        const defaultLanguage = getSettings().main.locale || 'en';
+        if ((language ?? defaultLanguage) !== defaultLanguage) {
+          const fallback = await tmdb.getTvSearchDetails({ tvId: requestedId });
+          data.overview = fallback.overview;
+        }
+      } else {
+        const fallback = await metadataProvider.getTvShow({
+          tvId: requestedId,
+        });
+        data.overview = fallback.overview;
+      }
     }
 
     return res.status(200).json(data);
