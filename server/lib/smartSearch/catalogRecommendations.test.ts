@@ -231,3 +231,36 @@ test('keeps underrepresented catalog languages eligible even when they miss the 
   assert.equal(due.length, 1001);
   assert.equal(due.at(-1), '2001');
 });
+
+test('fills the local recommendation pool when higher-ranked links are absent', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await add(store, [
+    document('seed'),
+    ...Array.from({ length: 5 }, (_, index) => document(`available-${index}`)),
+  ]);
+  const refreshedAt = Date.now();
+  const ids = [
+    ...Array.from({ length: 40 }, (_, index) => `missing-${index}`),
+    ...Array.from({ length: 5 }, (_, index) => `available-${index}`),
+  ];
+  await store.setStates(
+    Object.fromEntries(
+      ids.map((id) => [
+        `catalogRecommendations:tmdb:movie:${id}`,
+        JSON.stringify({ refreshedAt, ids: ['seed'] }),
+      ])
+    )
+  );
+  const result = await readCatalogRecommendations(
+    store,
+    'tmdb',
+    'movie',
+    'seed'
+  );
+  assert.deepEqual(
+    result.map(({ document }) => document.sourceId),
+    ids.slice(40)
+  );
+});

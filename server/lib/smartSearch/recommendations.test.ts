@@ -745,3 +745,42 @@ it('recovers a sparse title whose synopsis expresses the seed’s distinctive co
   assert.equal(matches[0].document.sourceId, 'media dynasty');
   assert.equal(matches[0].topics, undefined);
 });
+
+it('uses tone to separate weak neighbors without suppressing corroborated drama', () => {
+  const seed = {
+    document: document('seed', {
+      genreIds: [18, 35],
+      keywords: ['media empire'],
+    }),
+    vector: quantize([1, 0]),
+  };
+  const filler = Array.from({ length: 19 }, (_, i) => ({
+    document: document(`filler-${i}`, { genreIds: [18, 35] }),
+    score: 0.65,
+  }));
+  const candidates = [
+    { document: document('same tone', { genreIds: [18, 35] }), score: 0.56 },
+    { document: document('different tone', { genreIds: [18] }), score: 0.61 },
+    { document: document('close drama', { genreIds: [18] }), score: 0.64 },
+    {
+      document: document('corroborated drama', {
+        genreIds: [18],
+        overview: 'The family struggles to control its media empire.',
+      }),
+      score: 0.6,
+    },
+  ];
+  const pool = {
+    seed,
+    recency: 1,
+    remote: [],
+    local: [...filler, ...candidates],
+    lexical: [{ document: candidates[3].document, score: 0.95 }],
+  };
+  const ranked = rankRecommendationPools([pool], new Map(), 23, [], 'similar');
+  const pos = (id: string) =>
+    ranked.findIndex(({ document }) => document.sourceId === id);
+  assert.ok(pos('same tone') < pos('different tone'));
+  assert.ok(pos('close drama') < pos('same tone'));
+  assert.ok(pos('corroborated drama') < pos('different tone'));
+});

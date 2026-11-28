@@ -127,17 +127,21 @@ export async function readCatalogRecommendations(
     .sort(
       (a, b) => b.strength - a.strength || Number(b.direct) - Number(a.direct)
     )
-    .slice(0, 36);
+    // Some linked titles have no local document. Reserve additional ranked
+    // links so missing rows do not leave the candidate pool artificially small.
+    .slice(0, 72);
   const docs = await store.findDocuments(
     source,
     mediaType,
     ranked.map(({ target }) => target)
   );
   const byId = new Map(docs.map((doc) => [doc.sourceId, doc]));
-  return ranked.flatMap(({ target, strength, direct }) => {
-    const document = byId.get(target);
-    return document ? [{ document, strength, direct }] : [];
-  });
+  return ranked
+    .flatMap(({ target, strength, direct }) => {
+      const document = byId.get(target);
+      return document ? [{ document, strength, direct }] : [];
+    })
+    .slice(0, 36);
 }
 
 /** Select work exclusively from the public catalog's own audience counts. */
