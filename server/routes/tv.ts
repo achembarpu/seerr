@@ -7,6 +7,7 @@ import { MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
 import { Watchlist } from '@server/entity/Watchlist';
+import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { mapTvResult } from '@server/models/Search';
 import { mapSeasonWithEpisodes, mapTvDetails } from '@server/models/Tv';
@@ -76,15 +77,22 @@ tvRoutes.get('/:id', async (req, res, next) => {
 
 tvRoutes.get('/:id/season/:seasonNumber', async (req, res, next) => {
   try {
-    const tmdb = new TheMovieDb();
-    const tmdbTv = await tmdb.getTvShow({
-      tvId: Number(req.params.id),
-    });
-    const metadataProvider = tmdbTv.keywords.results.some(
-      (keyword: TmdbKeyword) => keyword.id === ANIME_KEYWORD_ID
-    )
-      ? await getMetadataProvider('anime')
-      : await getMetadataProvider('tv');
+    const { tv, anime } = getSettings().metadataSettings;
+    let providerType: 'tv' | 'anime' = 'tv';
+    if (tv !== anime) {
+      const tmdb = new TheMovieDb();
+      const tmdbTv = await tmdb.getTvShow({
+        tvId: Number(req.params.id),
+      });
+      if (
+        tmdbTv.keywords.results.some(
+          (keyword: TmdbKeyword) => keyword.id === ANIME_KEYWORD_ID
+        )
+      ) {
+        providerType = 'anime';
+      }
+    }
+    const metadataProvider = await getMetadataProvider(providerType);
 
     const season = await metadataProvider.getTvSeason({
       tvId: Number(req.params.id),
