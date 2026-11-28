@@ -58,7 +58,8 @@ export interface MetadataSource {
   fetchRelated?(
     mediaType: SmartMediaType,
     id: string,
-    language?: string
+    language?: string,
+    signal?: AbortSignal
   ): Promise<RelatedDocument[]>;
   /** Ordered IDs from the provider's public title recommendations. */
   fetchRecommendations?(

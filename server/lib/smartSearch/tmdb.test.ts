@@ -427,4 +427,24 @@ it('preserves the original provider ranks and titles without localized synopses'
       ['14', '', { recommendation: 1 }],
     ]
   );
+
+  const controller = new AbortController();
+  tmdb.getMovieSimilar = async ({ signal }) => {
+    assert.equal(signal, controller.signal);
+    // A queued request may not observe the abort until it reaches the wire.
+    return new Promise(() => undefined);
+  };
+  const partial = source.fetchRelated('movie', '99', 'ja', controller.signal);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  controller.abort();
+  assert.deepEqual(
+    (await partial).map(({ sourceId, providerRanks }) => [
+      sourceId,
+      providerRanks,
+    ]),
+    [
+      ['12', { recommendation: 0 }],
+      ['14', { recommendation: 1 }],
+    ]
+  );
 });

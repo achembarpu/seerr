@@ -202,28 +202,56 @@ export class TmdbMetadataSource implements MetadataSource {
   async fetchRelated(
     mediaType: SmartMediaType,
     id: string,
-    language = 'en-US'
+    language = 'en-US',
+    signal?: AbortSignal
   ): Promise<RelatedDocument[]> {
+    if (signal?.aborted) return [];
     const num = Number(id);
-    const results = await Promise.allSettled(
+    const requests =
       mediaType === 'movie'
         ? [
-            this.tmdb.getMovieSimilar({ movieId: num, language }),
+            this.tmdb.getMovieSimilar({ movieId: num, language, signal }),
             this.tmdb.getMovieRecommendations({
               movieId: num,
               language,
+              signal,
             }),
           ]
         : [
-            this.tmdb.getTvSimilar({ tvId: num, language }),
-            this.tmdb.getTvRecommendations({ tvId: num, language }),
-          ]
+            this.tmdb.getTvSimilar({ tvId: num, language, signal }),
+            this.tmdb.getTvRecommendations({ tvId: num, language, signal }),
+          ];
+    const results: ((TmdbMovieResult | TmdbTvResult)[] | undefined)[] = [];
+    const all = Promise.all(
+      requests.map((request, index) =>
+        request.then(
+          ({ results: items }) => {
+            results[index] = items;
+          },
+          () => undefined
+        )
+      )
     );
+    if (signal) {
+      let abort: () => void = () => undefined;
+      const deadline = new Promise<void>((resolve) => {
+        abort = resolve;
+        if (signal.aborted) resolve();
+        else signal.addEventListener('abort', abort, { once: true });
+      });
+      // Keep the feed that completed, even if the other request is still
+      // queued in the HTTP client when its signal is aborted.
+      await Promise.race([all, deadline]).finally(() =>
+        signal.removeEventListener('abort', abort)
+      );
+    } else {
+      await all;
+    }
     const documents = new Map<string, RelatedDocument>();
-    for (const [index, result] of results.entries()) {
-      if (result.status !== 'fulfilled') continue;
+    for (const [index, items] of results.entries()) {
+      if (!items) continue;
       const method = index === 0 ? 'similar' : 'recommendation';
-      for (const [rank, item] of result.value.results.slice(0, 20).entries()) {
+      for (const [rank, item] of items.slice(0, 20).entries()) {
         const id = String(item.id);
         const existing = documents.get(id);
         if (existing?.providerRanks) {

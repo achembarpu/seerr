@@ -75,6 +75,7 @@ const denseCacheLimit = 8;
 const denseCacheTtl = 30 * 1000;
 const searchShortlistSize = 30;
 const similarPreviewNeighbors = 80;
+const relatedFallbackTimeout = 850;
 const defaultRerankLimit = 40;
 const maxRerankLimit = 80;
 
@@ -1989,15 +1990,17 @@ export class SmartSearchService {
     const eligible = (doc: SmartDocument) =>
       matchesFilters(doc, filters) &&
       (doc.mediaType !== type || doc.sourceId !== id);
-    const loadRelated = async () =>
-      this.source.fetchRelated
-        ? (
-            await withDeadline(
-              this.source.fetchRelated(type, id, language),
-              850
-            ).catch(() => [])
-          ).filter(eligible)
-        : [];
+    const loadRelated = async () => {
+      if (!this.source.fetchRelated) return [];
+      const deadline = AbortSignal.timeout(relatedFallbackTimeout);
+      // Let the source return any completed feed after it cancels the slow
+      // one. Keep an outer bound for sources that don't implement cancellation.
+      const related = await withDeadline(
+        this.source.fetchRelated(type, id, language, deadline),
+        relatedFallbackTimeout + 25
+      );
+      return related.filter(eligible);
+    };
     let relatedLookup: Promise<RelatedDocument[]> | undefined;
     const relatedFromSource = () =>
       (relatedLookup ??= loadRelated().catch(() => []));
@@ -2037,42 +2040,69 @@ export class SmartSearchService {
       };
     }
 
-    const provider =
-      mode === 'related'
-        ? relatedFromSource().then(async (remote) => ({
-            remote,
-            vectors: remote.length
-              ? await this.embedRelated(store, type, remote, true).catch(
-                  () => []
-                )
-              : [],
-          }))
-        : undefined;
-    const [indexedNeighbors, catalog, content] = await Promise.all([
-      store
-        .searchNeighbors(
-          [seed.vector],
-          filters,
-          extendedRecommendationNeighbors,
-          {
-            retain: extendedRecommendationNeighbors,
-            fullScan: (scan) => this.runDenseScan(scan),
-          }
-        )
-        .then(
-          ([matches]) => matches,
-          () => undefined
-        ),
-      readCatalogRecommendations(store, this.source.id, type, id).then(
-        (matches) => matches.filter(({ document }) => eligible(document)),
-        () => []
-      ),
-      this.findRelatedContent(store, seed.document, filters),
-    ]);
+    if (mode === 'related') void relatedFromSource();
+    const neighborhood = store
+      .searchNeighbors(
+        [seed.vector],
+        filters,
+        extendedRecommendationNeighbors,
+        {
+          retain: extendedRecommendationNeighbors,
+          fullScan: (scan) => this.runDenseScan(scan),
+        }
+      )
+      .then(
+        ([matches]) => matches,
+        () => undefined
+      );
+    const localLinks = readCatalogRecommendations(
+      store,
+      this.source.id,
+      type,
+      id
+    ).then(
+      (matches) => matches.filter(({ document }) => eligible(document)),
+      () => []
+    );
+    const localText = this.findRelatedContent(store, seed.document, filters);
     const keep = ({ document }: SmartMatch) => eligible(document);
-    const neighbors = indexedNeighbors ?? [];
-    const local = neighbors.slice(0, similarPreviewNeighbors).filter(keep);
-    const wider = neighbors.slice(similarPreviewNeighbors).filter(keep);
+    const localNeighbors = neighborhood.then((matches) =>
+      (matches ?? []).slice(0, similarPreviewNeighbors).filter(keep)
+    );
+    const needsProvider = async () => {
+      if (!this.source.fetchRelated) return false;
+      if (mode === 'related') return true;
+      const [local, catalog] = await Promise.all([localNeighbors, localLinks]);
+      if (catalog.filter(({ direct }) => direct).length >= 6) return false;
+      const score = local[19]?.score ?? -Infinity;
+      // Below this threshold, text hits cannot make the local pool strong
+      // enough. The network can overlap text retrieval using the same gate.
+      if (!(score >= 0.46)) return true;
+      if (
+        score >= 0.56 &&
+        local.slice(0, 20).filter(({ document }) => document.voteCount >= 30)
+          .length >= 10
+      )
+        return false;
+      const content = await localText;
+      return content.keywords.length < 5 && content.lexical.length < 5;
+    };
+    const provider = (async () => {
+      const remote = (await needsProvider()) ? await relatedFromSource() : [];
+      const vectors = remote.length
+        ? await this.embedRelated(store, type, remote, true).catch(() => [])
+        : [];
+      return { remote, vectors };
+    })();
+    const [indexedNeighbors, local, catalog, content] = await Promise.all([
+      neighborhood,
+      localNeighbors,
+      localLinks,
+      localText,
+    ]);
+    const wider = (indexedNeighbors ?? [])
+      .slice(similarPreviewNeighbors)
+      .filter(keep);
     const pool: RecommendationPool = {
       seed,
       recency: 0,
@@ -2083,25 +2113,11 @@ export class SmartSearchService {
       lexical: content.lexical.filter(({ document }) => eligible(document)),
       keywords: content.keywords.filter(({ document }) => eligible(document)),
     };
-    const corroborated =
-      catalog.filter(({ direct }) => direct).length >= 6 ||
-      (local[19]?.score >= 0.46 &&
-        (content.keywords.length >= 5 || content.lexical.length >= 5)) ||
-      (local[19]?.score >= 0.56 &&
-        local.slice(0, 20).filter(({ document }) => document.voteCount >= 30)
-          .length >= 10);
     const [vectors, related] = await Promise.all([
       this.candidateVectors(store, [pool]).catch(
         () => new Map<string, Buffer>()
       ),
-      provider ??
-        (async () => {
-          const remote = corroborated ? [] : await relatedFromSource();
-          const vectors = remote.length
-            ? await this.embedRelated(store, type, remote, true).catch(() => [])
-            : [];
-          return { remote, vectors };
-        })(),
+      provider,
     ]);
     pool.remote = related.remote;
     related.remote.forEach((doc, index) => {

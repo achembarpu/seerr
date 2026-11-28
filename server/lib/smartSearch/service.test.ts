@@ -2267,6 +2267,59 @@ it('fills More Like This from verified topics and cached public links before ask
   assert.deepEqual(results[0].topics, title.keywords);
 });
 
+it('starts confirmed fallback while plot matches are still being read', async (t) => {
+  const store = new SmartStore(':memory:');
+  const seed = { ...document, sourceId: 'seed', title: 'The Seed' };
+  const plot = { ...document, sourceId: 'plot', title: 'Familiar Story' };
+  const remote = { ...document, sourceId: 'provider', title: 'Provider Story' };
+  await store.initialize();
+  await store.upsert(seed, quantize([1, 0]));
+  let finishPlots: () => void = () => undefined;
+  const plots = new Promise<void>((resolve) => {
+    finishPlots = resolve;
+  });
+  t.mock.method(store, 'searchRelatedPlots', async () => {
+    await plots;
+    return [{ document: plot, score: 0.9 }];
+  });
+  let contactedProvider = false;
+  const source: MetadataSource = {
+    id: 'tmdb',
+    async fetchOne() {
+      return undefined;
+    },
+    async fetchPage() {
+      return { documents: [], totalPages: 0 };
+    },
+    async fetchRelated() {
+      contactedProvider = true;
+      return [{ ...remote, providerRanks: { similar: 0, recommendation: 0 } }];
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    undefined,
+    source,
+    () => store
+  );
+  t.after(() => service.close());
+  let completed = false;
+  const lookup = service
+    .similar('movie', seed.sourceId, {}, 'en', { preview: true })
+    .then((matches) => {
+      completed = true;
+      return matches;
+    });
+  try {
+    // With fewer than 20 dense hits, plot matches cannot prevent fallback.
+    await waitFor(() => contactedProvider);
+    assert.equal(completed, false);
+  } finally {
+    finishPlots();
+  }
+  assert.equal((await lookup)[0]?.document.sourceId, 'provider');
+});
+
 it('reuses indexed and computed vectors only for identical remote descriptions', async () => {
   const settings = getSettings().main;
   const original = settings.smartSearchRerank;
