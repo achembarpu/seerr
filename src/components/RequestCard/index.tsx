@@ -8,12 +8,10 @@ import StatusBadge from '@app/components/StatusBadge';
 import useDeepLinks from '@app/hooks/useDeepLinks';
 import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
+import useVisibleRequest from '@app/hooks/useVisibleRequest';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
-import {
-  getRequestDownloadStatus,
-  refreshIntervalHelper,
-} from '@app/utils/refreshIntervalHelper';
+import { getRequestDownloadStatus } from '@app/utils/refreshIntervalHelper';
 import { withProperties } from '@app/utils/typeHelpers';
 import {
   ArrowPathIcon,
@@ -30,7 +28,6 @@ import type { TvDetails } from '@server/models/Tv';
 import axios from 'axios';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { useInView } from 'react-intersection-observer';
 import { useIntl } from 'react-intl';
 import useSWR, { mutate } from 'swr';
 
@@ -218,9 +215,8 @@ interface RequestCardProps {
 }
 
 const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
-  const { ref, inView } = useInView({
-    triggerOnce: true,
-  });
+  const { ref, inView, hasBeenVisible, requestData, requestError, revalidate } =
+    useVisibleRequest(request);
   const intl = useIntl();
   const { user, hasPermission } = useUser();
   const { addToast } = useToasts();
@@ -235,26 +231,8 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
       : `/api/v1/tv/${request.media.tmdbId}`;
 
   const { data: title, error } = useSWR<MovieDetails | TvDetails>(
-    inView ? `${url}` : null
+    inView || hasBeenVisible ? `${url}` : null
   );
-  const {
-    data: requestData,
-    error: requestError,
-    mutate: revalidate,
-  } = useSWR<NonFunctionProperties<MediaRequest>>(
-    `/api/v1/request/${request.id}`,
-    {
-      fallbackData: request,
-      refreshInterval: refreshIntervalHelper(
-        {
-          downloadStatus: request.media.downloadStatus,
-          downloadStatus4k: request.media.downloadStatus4k,
-        },
-        15000
-      ),
-    }
-  );
-
   const { mediaUrl: plexUrl, mediaUrl4k: plexUrl4k } = useDeepLinks({
     mediaUrl: requestData?.media?.mediaUrl,
     mediaUrl4k: requestData?.media?.mediaUrl4k,
@@ -318,11 +296,19 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
   }
 
   if (!requestData && !requestError) {
-    return <RequestCardError />;
+    return (
+      <div ref={ref}>
+        <RequestCardError />
+      </div>
+    );
   }
 
   if (!title || !requestData) {
-    return <RequestCardError requestData={requestData} />;
+    return (
+      <div ref={ref}>
+        <RequestCardError requestData={requestData} />
+      </div>
+    );
   }
 
   const requestDownloadStatus = getRequestDownloadStatus(
@@ -333,7 +319,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
   );
 
   return (
-    <>
+    <div ref={ref}>
       <RequestModal
         show={showEditModal}
         tmdbId={request.media.tmdbId}
@@ -355,7 +341,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
             <CachedImage
               type="tmdb"
               alt=""
-              src={`https://image.tmdb.org/t/p/w1920_and_h800_multi_faces/${title.backdropPath}`}
+              src={`https://image.tmdb.org/t/p/w780${title.backdropPath}`}
               style={{ width: '100%', height: '100%', objectFit: 'cover' }}
               fill
             />
@@ -628,18 +614,18 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
             type="tmdb"
             src={
               title.posterPath
-                ? `https://image.tmdb.org/t/p/w600_and_h900_bestv2${title.posterPath}`
+                ? `https://image.tmdb.org/t/p/w300_and_h450_bestv2${title.posterPath}`
                 : '/images/seerr_poster_not_found.png'
             }
             alt=""
-            sizes="100vw"
+            sizes="(min-width: 640px) 112px, 80px"
             style={{ width: '100%', height: 'auto' }}
-            width={600}
-            height={900}
+            width={300}
+            height={450}
           />
         </Link>
       </div>
-    </>
+    </div>
   );
 };
 

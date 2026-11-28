@@ -58,7 +58,6 @@ issueRoutes.get<Record<string, string>, IssueResultsResponse>(
       .leftJoinAndSelect('issue.createdBy', 'createdBy')
       .leftJoinAndSelect('issue.media', 'media')
       .leftJoinAndSelect('issue.modifiedBy', 'modifiedBy')
-      .leftJoinAndSelect('issue.comments', 'comments')
       .where('issue.status IN (:...issueStatus)', {
         issueStatus: statusFilter,
       });
@@ -86,6 +85,26 @@ issueRoutes.get<Record<string, string>, IssueResultsResponse>(
       .take(pageSize)
       .skip(skip)
       .getManyAndCount();
+
+    if (issues.length) {
+      // Joining comments before pagination also makes the count scan every
+      // comment in the matching issue set. Fetch only this page's comments.
+      const byId = new Map(issues.map((issue) => [issue.id, issue]));
+      issues.forEach((issue) => {
+        issue.comments = [];
+      });
+      const comments = await getRepository(IssueComment)
+        .createQueryBuilder('comment')
+        .addSelect('comment.issueId', 'issueId')
+        .where('comment.issueId IN (:...issueIds)', {
+          issueIds: issues.map((issue) => issue.id),
+        })
+        .orderBy('comment.id', 'ASC')
+        .getRawAndEntities<{ issueId: number }>();
+      comments.entities.forEach((comment, index) => {
+        byId.get(Number(comments.raw[index].issueId))?.comments.push(comment);
+      });
+    }
 
     return res.status(200).json({
       pageInfo: {
@@ -168,54 +187,49 @@ issueRoutes.get('/count', async (req, res, next) => {
   const issueRepository = getRepository(Issue);
 
   try {
-    const query = issueRepository.createQueryBuilder('issue');
-
-    const totalCount = await query.getCount();
-
-    const videoCount = await query
-      .where('issue.issueType = :issueType', {
-        issueType: IssueType.VIDEO,
+    const counts = await issueRepository
+      .createQueryBuilder('issue')
+      .select('COUNT(*)', 'total')
+      .addSelect(
+        'COUNT(CASE WHEN issue.issueType = :video THEN 1 END)',
+        'video'
+      )
+      .addSelect(
+        'COUNT(CASE WHEN issue.issueType = :audio THEN 1 END)',
+        'audio'
+      )
+      .addSelect(
+        'COUNT(CASE WHEN issue.issueType = :subtitles THEN 1 END)',
+        'subtitles'
+      )
+      .addSelect(
+        'COUNT(CASE WHEN issue.issueType = :others THEN 1 END)',
+        'others'
+      )
+      .addSelect('COUNT(CASE WHEN issue.status = :open THEN 1 END)', 'open')
+      .addSelect('COUNT(CASE WHEN issue.status = :closed THEN 1 END)', 'closed')
+      .setParameters({
+        video: IssueType.VIDEO,
+        audio: IssueType.AUDIO,
+        subtitles: IssueType.SUBTITLES,
+        others: IssueType.OTHER,
+        open: IssueStatus.OPEN,
+        closed: IssueStatus.RESOLVED,
       })
-      .getCount();
+      .getRawOne<Record<string, string | number>>();
 
-    const audioCount = await query
-      .where('issue.issueType = :issueType', {
-        issueType: IssueType.AUDIO,
-      })
-      .getCount();
-
-    const subtitlesCount = await query
-      .where('issue.issueType = :issueType', {
-        issueType: IssueType.SUBTITLES,
-      })
-      .getCount();
-
-    const othersCount = await query
-      .where('issue.issueType = :issueType', {
-        issueType: IssueType.OTHER,
-      })
-      .getCount();
-
-    const openCount = await query
-      .where('issue.status = :issueStatus', {
-        issueStatus: IssueStatus.OPEN,
-      })
-      .getCount();
-
-    const closedCount = await query
-      .where('issue.status = :issueStatus', {
-        issueStatus: IssueStatus.RESOLVED,
-      })
-      .getCount();
+    if (!counts) {
+      throw new Error('Issue counts query returned no result');
+    }
 
     return res.status(200).json({
-      total: totalCount,
-      video: videoCount,
-      audio: audioCount,
-      subtitles: subtitlesCount,
-      others: othersCount,
-      open: openCount,
-      closed: closedCount,
+      total: Number(counts.total),
+      video: Number(counts.video),
+      audio: Number(counts.audio),
+      subtitles: Number(counts.subtitles),
+      others: Number(counts.others),
+      open: Number(counts.open),
+      closed: Number(counts.closed),
     });
   } catch (e) {
     logger.debug('Something went wrong retrieving issue counts.', {

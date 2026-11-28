@@ -4,7 +4,7 @@ import { userAgentRequestInterceptor } from '@server/utils/userAgent';
 import axios, { type AxiosInstance } from 'axios';
 import rateLimit, { type rateLimitOptions } from 'axios-rate-limit';
 import { createHash } from 'crypto';
-import { promises } from 'fs';
+import { promises, type Dirent } from 'fs';
 import mime from 'mime';
 import path, { join } from 'path';
 
@@ -30,29 +30,67 @@ const ENTRY_OVERHEAD = 8192;
 
 class CacheIndex {
   public totalSize = 0;
-  private sizesInWriteOrder = new Map<string, number>();
+  private sizesInWriteOrder = new Map<string, { size: number }>();
+  private reservations = new Map<string, number>();
+  private pendingEvictions = new Map<string, Promise<void>>();
+
+  public async reserve(cacheKey: string) {
+    let eviction: Promise<void> | undefined;
+    while ((eviction = this.pendingEvictions.get(cacheKey))) {
+      await eviction;
+    }
+    this.reservations.set(cacheKey, (this.reservations.get(cacheKey) ?? 0) + 1);
+  }
+
+  public release(cacheKey: string) {
+    const count = this.reservations.get(cacheKey) ?? 0;
+    if (count <= 1) this.reservations.delete(cacheKey);
+    else this.reservations.set(cacheKey, count - 1);
+  }
+
+  public isBusy(cacheKey: string) {
+    return (
+      this.reservations.has(cacheKey) || this.pendingEvictions.has(cacheKey)
+    );
+  }
+
+  public entry(cacheKey: string) {
+    return this.sizesInWriteOrder.get(cacheKey);
+  }
+
+  public trackEviction(cacheKey: string, work: Promise<void>) {
+    const tracked = work.finally(() => {
+      if (this.pendingEvictions.get(cacheKey) === tracked) {
+        this.pendingEvictions.delete(cacheKey);
+      }
+    });
+    this.pendingEvictions.set(cacheKey, tracked);
+    return tracked;
+  }
 
   public set(cacheKey: string, size: number) {
     this.delete(cacheKey);
-    this.sizesInWriteOrder.set(cacheKey, size);
+    this.sizesInWriteOrder.set(cacheKey, { size });
     this.totalSize += size;
   }
 
   public delete(cacheKey: string) {
-    this.totalSize -= this.sizesInWriteOrder.get(cacheKey) ?? 0;
+    this.totalSize -= this.sizesInWriteOrder.get(cacheKey)?.size ?? 0;
     this.sizesInWriteOrder.delete(cacheKey);
   }
 
   public evictOldest(maxSize: number): string[] {
     const evicted: string[] = [];
 
-    for (const [cacheKey, size] of this.sizesInWriteOrder) {
+    for (const [cacheKey, entry] of this.sizesInWriteOrder) {
       if (this.totalSize <= maxSize) {
         break;
       }
 
+      if (this.reservations.has(cacheKey)) continue;
+
       this.sizesInWriteOrder.delete(cacheKey);
-      this.totalSize -= size;
+      this.totalSize -= entry.size;
       evicted.push(cacheKey);
     }
 
@@ -62,6 +100,10 @@ class CacheIndex {
 
 class ImageProxy {
   private static cacheIndexes = new Map<string, Promise<CacheIndex>>();
+  private static pendingStats = new Map<
+    string,
+    Promise<{ size: number; imageCount: number }>
+  >();
 
   public static async clearCache(key: string) {
     let deletedImages = 0;
@@ -69,30 +111,54 @@ class ImageProxy {
     const cacheIndex = await ImageProxy.cacheIndexes.get(key);
 
     try {
-      const files = await promises.readdir(cacheDirectory);
+      const files = await promises.readdir(cacheDirectory, {
+        withFileTypes: true,
+      });
+      const directories = files.filter((file) => file.isDirectory());
+      let next = 0;
+      let firstError: unknown;
+      const cleanEntries = async () => {
+        while (next < directories.length) {
+          const file = directories[next++];
+          const filePath = path.join(cacheDirectory, file.name);
+          try {
+            // A completed refresh replaces the index entry while readdir runs.
+            const indexedEntry = cacheIndex?.entry(file.name);
+            const imageFiles = await promises.readdir(filePath);
+            for (const imageFile of imageFiles) {
+              const [, expireAtSt] = imageFile.split('.');
+              const expireAt = Number(expireAtSt);
 
-      for (const file of files) {
-        const filePath = path.join(cacheDirectory, file);
-        const stat = await promises.lstat(filePath);
-
-        if (stat.isDirectory()) {
-          const imageFiles = await promises.readdir(filePath);
-
-          for (const imageFile of imageFiles) {
-            const [, expireAtSt] = imageFile.split('.');
-            const expireAt = Number(expireAtSt);
-            const now = Date.now();
-
-            if (now > expireAt) {
-              await promises.rm(path.join(filePath), {
-                recursive: true,
-              });
-              cacheIndex?.delete(file);
-              deletedImages += 1;
+              if (Date.now() > expireAt) {
+                if (
+                  cacheIndex &&
+                  (cacheIndex.isBusy(file.name) ||
+                    cacheIndex.entry(file.name) !== indexedEntry)
+                )
+                  break;
+                const removal = promises
+                  .rm(filePath, { recursive: true })
+                  .then(() => {
+                    cacheIndex?.delete(file.name);
+                    deletedImages += 1;
+                  });
+                await (cacheIndex
+                  ? cacheIndex.trackEviction(file.name, removal)
+                  : removal);
+                break;
+              }
             }
+          } catch (e) {
+            // Eviction or another cleanup can remove an entry mid-scan.
+            if (e.code !== 'ENOENT') firstError ??= e;
           }
         }
-      }
+      };
+      // Bound cleanup's filesystem work so it can share the thread pool.
+      await Promise.all(
+        Array.from({ length: Math.min(2, directories.length) }, cleanEntries)
+      );
+      if (firstError) throw firstError;
     } catch (e) {
       if (e.code === 'ENOENT') {
         return;
@@ -111,61 +177,65 @@ class ImageProxy {
   public static async getImageStats(
     key: string
   ): Promise<{ size: number; imageCount: number }> {
-    const cacheDirectory = path.join(baseCacheDirectory, key);
-
-    const imageTotalSize = await ImageProxy.getDirectorySize(cacheDirectory);
-    const imageCount = await ImageProxy.getImageCount(cacheDirectory);
-
-    return {
-      size: imageTotalSize,
-      imageCount,
-    };
+    let pending = ImageProxy.pendingStats.get(key);
+    if (!pending) {
+      pending = ImageProxy.scanImageStats(key);
+      ImageProxy.pendingStats.set(key, pending);
+    }
+    try {
+      return { ...(await pending) };
+    } finally {
+      if (ImageProxy.pendingStats.get(key) === pending) {
+        ImageProxy.pendingStats.delete(key);
+      }
+    }
   }
 
-  private static async getDirectorySize(dir: string): Promise<number> {
+  private static async scanImageStats(
+    key: string
+  ): Promise<{ size: number; imageCount: number }> {
+    const directory = path.join(baseCacheDirectory, key);
+    let entries: Dirent[];
     try {
-      const files = await promises.readdir(dir, {
+      entries = await promises.readdir(directory, {
         withFileTypes: true,
       });
+    } catch {
+      return { size: 0, imageCount: 0 };
+    }
 
-      const paths = files.map(async (file) => {
-        const path = join(dir, file.name);
-
-        if (file.isDirectory()) return await ImageProxy.getDirectorySize(path);
-
-        if (file.isFile()) {
-          const { size } = await promises.stat(path);
-
-          return size;
+    const pending = entries.map((entry) => ({
+      entry,
+      filePath: join(directory, entry.name),
+    }));
+    let size = 0;
+    const walk = async () => {
+      let item: (typeof pending)[number] | undefined;
+      while ((item = pending.pop())) {
+        try {
+          if (item.entry.isDirectory()) {
+            const children = await promises.readdir(item.filePath, {
+              withFileTypes: true,
+            });
+            for (const entry of children) {
+              pending.push({
+                entry,
+                filePath: join(item.filePath, entry.name),
+              });
+            }
+          } else if (item.entry.isFile()) {
+            const stat = await promises.stat(item.filePath);
+            size += stat.size;
+          }
+        } catch {
+          // Ignore individual files or directories removed during the scan.
         }
-
-        return 0;
-      });
-
-      return (await Promise.all(paths))
-        .flat(Infinity)
-        .reduce((i, size) => i + size, 0);
-    } catch (e) {
-      if (e.code === 'ENOENT') {
-        return 0;
       }
-    }
-
-    return 0;
-  }
-
-  private static async getImageCount(dir: string) {
-    try {
-      const files = await promises.readdir(dir);
-
-      return files.length;
-    } catch (e) {
-      if (e.code === 'ENOENT') {
-        return 0;
-      }
-    }
-
-    return 0;
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(2, pending.length) }, walk)
+    );
+    return { size, imageCount: entries.length };
   }
 
   private axios: AxiosInstance;
@@ -278,15 +348,14 @@ class ImageProxy {
       const now = Date.now();
 
       for (const file of files) {
-        const [maxAgeSt, expireAtSt, etag, extension] = file.split('.');
+        const [, expireAtSt, etag, extension] = file.split('.');
         const buffer = await promises.readFile(join(directory, file));
         const expireAt = Number(expireAtSt);
-        const maxAge = Number(maxAgeSt);
 
         return {
           meta: {
-            curRevalidate: maxAge,
-            revalidateAfter: maxAge * 1000 + now,
+            curRevalidate: Math.max(0, Math.floor((expireAt - now) / 1000)),
+            revalidateAfter: expireAt,
             isStale: now > expireAt,
             etag,
             extension,
@@ -323,9 +392,13 @@ class ImageProxy {
   ): Promise<ImageResponse | null> {
     try {
       const directory = join(this.getCacheDirectory(), cacheKey);
-      const response = await this.axios.get(path, {
-        responseType: 'arraybuffer',
-      });
+      // Build the existing index before writing any new entries, but overlap
+      // the scan with the upstream download. Otherwise the scan can include
+      // concurrent writes that are then counted a second time during eviction.
+      const [response, cacheIndex] = await Promise.all([
+        this.axios.get(path, { responseType: 'arraybuffer' }),
+        this.maxCacheSize ? this.getCacheIndex() : undefined,
+      ]);
 
       const buffer = Buffer.from(response.data, 'binary');
 
@@ -335,23 +408,30 @@ class ImageProxy {
         ''
       );
 
-      let maxAge = Number(
-        String(response.headers['cache-control'] ?? '0').split('=')[1]
-      );
-
-      if (!maxAge) maxAge = 86400;
+      const cacheControl = String(response.headers['cache-control'] ?? '');
+      const maxAgeDirective =
+        /(?:^|,)\s*max-age\s*=\s*"?(\d+)"?\s*(?:,|$)/i.exec(cacheControl);
+      const maxAge = maxAgeDirective ? Number(maxAgeDirective[1]) : 86400;
       const expireAt = Date.now() + maxAge * 1000;
       const etag = (response.headers.etag ?? '').replace(/[^\w-]/g, '');
 
-      await this.writeToCacheDir(
-        directory,
-        extension,
-        maxAge,
-        expireAt,
-        buffer,
-        etag
-      );
-      await this.trackCacheWrite(cacheKey, buffer.length);
+      if (cacheIndex) await cacheIndex.reserve(cacheKey);
+      try {
+        await this.writeToCacheDir(
+          directory,
+          extension,
+          maxAge,
+          expireAt,
+          buffer,
+          etag
+        );
+        cacheIndex?.set(cacheKey, buffer.length + ENTRY_OVERHEAD);
+      } finally {
+        if (cacheIndex) {
+          cacheIndex.release(cacheKey);
+          await this.evictCache(cacheIndex);
+        }
+      }
 
       return {
         meta: {
@@ -392,27 +472,27 @@ class ImageProxy {
     await promises.writeFile(filename, buffer);
   }
 
-  private async trackCacheWrite(cacheKey: string, fileSize: number) {
+  private async evictCache(cacheIndex: CacheIndex) {
     if (!this.maxCacheSize) {
       return;
     }
 
-    const cacheIndex = await this.getCacheIndex();
-    cacheIndex.set(cacheKey, fileSize + ENTRY_OVERHEAD);
-
     await Promise.all(
       cacheIndex.evictOldest(this.maxCacheSize).map((evictedKey) =>
-        promises
-          .rm(join(this.getCacheDirectory(), evictedKey), {
-            force: true,
-            recursive: true,
-          })
-          .catch((e) => {
-            logger.error('Failed to evict cached image', {
-              label: 'Image Cache',
-              message: e.message,
-            });
-          })
+        cacheIndex.trackEviction(
+          evictedKey,
+          promises
+            .rm(join(this.getCacheDirectory(), evictedKey), {
+              force: true,
+              recursive: true,
+            })
+            .catch((e) => {
+              logger.error('Failed to evict cached image', {
+                label: 'Image Cache',
+                message: e.message,
+              });
+            })
+        )
       )
     );
   }
@@ -435,28 +515,30 @@ class ImageProxy {
       .catch((): string[] => []);
     const entries: { cacheKey: string; size: number; writtenAt: number }[] = [];
 
-    await Promise.all(
-      cacheKeys.map(async (cacheKey) => {
+    let next = 0;
+    const scanEntries = async () => {
+      while (next < cacheKeys.length) {
+        const cacheKey = cacheKeys[next++];
         const directory = join(cacheDirectory, cacheKey);
 
         try {
           const files = await promises.readdir(directory);
-          const stats = await Promise.all(
-            files.map((file) => promises.stat(join(directory, file)))
-          );
+          let size = ENTRY_OVERHEAD;
+          let writtenAt = 0;
+          for (const file of files) {
+            const stat = await promises.stat(join(directory, file));
+            size += stat.size;
+            writtenAt = Math.max(writtenAt, stat.mtimeMs);
+          }
 
-          entries.push({
-            cacheKey,
-            size: stats.reduce(
-              (total, stat) => total + stat.size,
-              ENTRY_OVERHEAD
-            ),
-            writtenAt: Math.max(0, ...stats.map((stat) => stat.mtimeMs)),
-          });
+          entries.push({ cacheKey, size, writtenAt });
         } catch {
           // Removed mid-scan, so there is nothing to count
         }
-      })
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(4, cacheKeys.length) }, scanEntries)
     );
 
     const cacheIndex = new CacheIndex();

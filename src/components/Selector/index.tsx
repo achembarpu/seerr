@@ -22,7 +22,7 @@ import axios from 'axios';
 import orderBy from 'lodash/orderBy';
 import { useEffect, useMemo, useState } from 'react';
 import { useIntl } from 'react-intl';
-import type { MultiValue, SingleValue } from 'react-select';
+import Select, { type MultiValue, type SingleValue } from 'react-select';
 import AsyncSelect from 'react-select/async';
 import useSWR from 'swr';
 
@@ -145,6 +145,8 @@ export const CompanySelector = ({
 
 type GenreSelectorProps = (BaseSelectorMultiProps | BaseSelectorSingleProps) & {
   type: 'movie' | 'tv';
+  sortByName?: boolean;
+  placeholder?: string;
 };
 
 export const GenreSelector = ({
@@ -153,61 +155,42 @@ export const GenreSelector = ({
   isDisabled,
   onChange,
   type,
+  sortByName = false,
+  placeholder,
 }: GenreSelectorProps) => {
   const intl = useIntl();
-  const [defaultDataValue, setDefaultDataValue] = useState<
-    { label: string; value: number }[] | null
-  >(null);
-
-  useEffect(() => {
-    const loadDefaultGenre = async (): Promise<void> => {
-      if (!defaultValue) {
-        return;
-      }
-
-      const genres = defaultValue.split(',');
-
-      const response = await axios.get<TmdbGenre[]>(`/api/v1/genres/${type}`);
-
-      const genreData = genres
-        .filter((genre) => response.data.find((gd) => gd.id === Number(genre)))
-        .map((g) => response.data.find((gd) => gd.id === Number(g)))
-        .map((g) => ({
-          label: g?.name ?? '',
-          value: g?.id ?? 0,
-        }));
-
-      setDefaultDataValue(genreData);
-    };
-
-    loadDefaultGenre();
-  }, [defaultValue, type]);
-
-  const loadGenreOptions = async (inputValue: string) => {
-    const results = await axios.get<TmdbGenre[]>(`/api/v1/genres/${type}`);
-
-    return results.data
-      .map((result) => ({
-        label: result.name,
-        value: result.id,
-      }))
-      .filter(({ label }) =>
-        label.toLowerCase().includes(inputValue.toLowerCase())
-      );
-  };
+  const { data: genres, error } = useSWR<TmdbGenre[]>(`/api/v1/genres/${type}`);
+  const options = useMemo(() => {
+    const items = (genres ?? []).map((genre) => ({
+      label: genre.name,
+      value: genre.id,
+    }));
+    return sortByName
+      ? items.sort((a, b) =>
+          a.label < b.label ? -1 : a.label > b.label ? 1 : 0
+        )
+      : items;
+  }, [genres, sortByName]);
+  const selected = useMemo(() => {
+    const byId = new Map(options.map((option) => [option.value, option]));
+    return (defaultValue?.split(',') ?? [])
+      .map((id) => byId.get(Number(id)))
+      .filter((option): option is SingleVal => option !== undefined);
+  }, [defaultValue, options]);
 
   return (
-    <AsyncSelect
-      key={`genre-select-${type}-${defaultDataValue}`}
+    <Select
       className="react-select-container"
       classNamePrefix="react-select"
-      defaultValue={isMulti ? defaultDataValue : defaultDataValue?.[0]}
-      defaultOptions
-      cacheOptions
+      value={isMulti ? selected : (selected[0] ?? null)}
+      options={options}
+      isLoading={!genres && !error}
+      filterOption={(option, input) =>
+        option.label.toLowerCase().includes(input.toLowerCase())
+      }
       isMulti={isMulti}
       isDisabled={isDisabled}
-      loadOptions={loadGenreOptions}
-      placeholder={intl.formatMessage(messages.searchGenres)}
+      placeholder={placeholder ?? intl.formatMessage(messages.searchGenres)}
       onChange={(value) => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         onChange(value as any);

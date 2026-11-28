@@ -1,4 +1,4 @@
-import BlocklistModal from '@app/components/BlocklistModal';
+import BlocklistModal from '@app/components/BlocklistModal/Deferred';
 import Button from '@app/components/Common/Button';
 import ButtonWithDropdown from '@app/components/Common/ButtonWithDropdown';
 import CachedImage from '@app/components/Common/CachedImage';
@@ -27,7 +27,7 @@ import axios from 'axios';
 import { uniq } from 'lodash';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR from 'swr';
 
@@ -44,6 +44,19 @@ interface CollectionDetailsProps {
   collection?: Collection;
 }
 
+const returnCollectionDownloadItems = (data: Collection | undefined) => {
+  const [downloadStatus, downloadStatus4k] = [
+    data?.parts.flatMap((item) =>
+      item.mediaInfo?.downloadStatus ? item.mediaInfo?.downloadStatus : []
+    ),
+    data?.parts.flatMap((item) =>
+      item.mediaInfo?.downloadStatus4k ? item.mediaInfo?.downloadStatus4k : []
+    ),
+  ];
+
+  return { downloadStatus, downloadStatus4k };
+};
+
 const CollectionDetails = ({ collection }: CollectionDetailsProps) => {
   const intl = useIntl();
   const router = useRouter();
@@ -55,31 +68,23 @@ const CollectionDetails = ({ collection }: CollectionDetailsProps) => {
   const [isBlocklistUpdating, setIsBlocklistUpdating] = useState(false);
   const { addToast } = useToasts();
 
-  const returnCollectionDownloadItems = (data: Collection | undefined) => {
-    const [downloadStatus, downloadStatus4k] = [
-      data?.parts.flatMap((item) =>
-        item.mediaInfo?.downloadStatus ? item.mediaInfo?.downloadStatus : []
-      ),
-      data?.parts.flatMap((item) =>
-        item.mediaInfo?.downloadStatus4k ? item.mediaInfo?.downloadStatus4k : []
-      ),
-    ];
-
-    return { downloadStatus, downloadStatus4k };
-  };
-
   const {
     data,
     error,
     mutate: revalidate,
   } = useSWR<Collection>(`/api/v1/collection/${router.query.collectionId}`, {
     fallbackData: collection,
-    revalidateOnMount: true,
-    refreshInterval: refreshIntervalHelper(
-      returnCollectionDownloadItems(collection),
-      15000
-    ),
+    revalidateOnMount: !collection,
+    refreshInterval: (latest) =>
+      refreshIntervalHelper(
+        returnCollectionDownloadItems(latest ?? collection),
+        15000
+      ),
   });
+
+  useEffect(() => {
+    if (collection) revalidate(collection, false);
+  }, [collection, revalidate]);
 
   const { data: genres } =
     useSWR<{ id: number; name: string }[]>(`/api/v1/genres/movie`);
@@ -424,6 +429,7 @@ const CollectionDetails = ({ collection }: CollectionDetailsProps) => {
                   buttonType="ghost"
                   className="z-40 mr-2"
                   buttonSize="md"
+                  aria-label={intl.formatMessage(globalMessages.addToBlocklist)}
                   onClick={() => setShowBlocklistModal(true)}
                   disabled={isBlocklistUpdating}
                 >

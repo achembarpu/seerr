@@ -14,7 +14,10 @@ interface UserContextProps {
  * the login page if their session ever becomes invalid.
  */
 export const UserContext = ({ initialUser, children }: UserContextProps) => {
-  const { user, error, revalidate } = useUser({ initialData: initialUser });
+  const { user, error, revalidate } = useUser({
+    initialData: initialUser,
+    monitorSession: true,
+  });
   const router = useRouter();
   const routing = useRef(false);
 

@@ -6,13 +6,18 @@ import type {
 } from '@server/lib/permissions';
 import { getSettings } from '@server/lib/settings';
 
+const getAuthenticatedUser = (id: number) =>
+  getRepository(User)
+    .createQueryBuilder('user')
+    .leftJoinAndSelect('user.settings', 'settings')
+    .where('user.id = :id', { id })
+    .getOne();
+
 export const checkUser: Middleware = async (req, _res, next) => {
   const settings = getSettings();
   let user: User | undefined | null;
 
   if (req.header('X-API-Key') === settings.main.apiKey) {
-    const userRepository = getRepository(User);
-
     let userId = 1; // Work on original administrator account
 
     // If a User ID is provided, we will act on that user's behalf
@@ -20,13 +25,9 @@ export const checkUser: Middleware = async (req, _res, next) => {
       userId = Number(req.header('X-API-User'));
     }
 
-    user = await userRepository.findOne({ where: { id: userId } });
+    user = await getAuthenticatedUser(userId);
   } else if (req.session?.userId) {
-    const userRepository = getRepository(User);
-
-    user = await userRepository.findOne({
-      where: { id: req.session.userId },
-    });
+    user = await getAuthenticatedUser(req.session.userId);
   }
 
   if (user) {

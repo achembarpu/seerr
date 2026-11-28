@@ -1,5 +1,10 @@
-import CreateIssueModal from '@app/components/IssueModal/CreateIssueModal';
+import LoadingModal from '@app/components/Common/LoadingModal';
 import { Transition } from '@headlessui/react';
+import { lazy, Suspense } from 'react';
+
+const CreateIssueModal = lazy(
+  () => import('@app/components/IssueModal/CreateIssueModal')
+);
 
 interface IssueModalProps {
   show?: boolean;
@@ -20,11 +25,13 @@ const IssueModal = ({ show, mediaType, onCancel, tmdbId }: IssueModalProps) => (
     leaveTo="opacity-0"
     show={show}
   >
-    <CreateIssueModal
-      mediaType={mediaType}
-      onCancel={onCancel}
-      tmdbId={tmdbId}
-    />
+    <Suspense fallback={<LoadingModal />}>
+      <CreateIssueModal
+        mediaType={mediaType}
+        onCancel={onCancel}
+        tmdbId={tmdbId}
+      />
+    </Suspense>
   </Transition>
 );
 

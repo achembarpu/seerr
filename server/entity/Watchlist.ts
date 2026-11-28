@@ -89,22 +89,23 @@ export class Watchlist implements WatchlistItem {
 
     const tmdbMedia =
       watchlistRequest.mediaType === MediaType.MOVIE
-        ? await tmdb.getMovie({ movieId: watchlistRequest.tmdbId })
-        : await tmdb.getTvShow({ tvId: watchlistRequest.tmdbId });
+        ? await tmdb.getMovieRequestDetails({
+            movieId: watchlistRequest.tmdbId,
+          })
+        : await tmdb.getTvRequestDetails({ tvId: watchlistRequest.tmdbId });
 
     const existing = await watchlistRepository
       .createQueryBuilder('watchlist')
-      .leftJoinAndSelect('watchlist.requestedBy', 'user')
-      .where('user.id = :userId', { userId: user.id })
+      .where('watchlist.requestedBy = :userId', { userId: user.id })
       .andWhere('watchlist.tmdbId = :tmdbId', {
         tmdbId: watchlistRequest.tmdbId,
       })
       .andWhere('watchlist.mediaType = :mediaType', {
         mediaType: watchlistRequest.mediaType,
       })
-      .getMany();
+      .getExists();
 
-    if (existing && existing.length > 0) {
+    if (existing) {
       logger.warn('Duplicate request for watchlist blocked', {
         tmdbId: watchlistRequest.tmdbId,
         mediaType: watchlistRequest.mediaType,

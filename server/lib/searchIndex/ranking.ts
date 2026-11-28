@@ -28,8 +28,44 @@ const collapseRepeatedLetters = (value: string): string => {
   return result;
 };
 
+interface TitleFeatures {
+  folded: string;
+  collapsed: string;
+}
+
+/** Reuse candidate normalization across nearby searches without retaining the catalog. */
+export class TitleSimilarityCache {
+  private readonly entries = new Map<string, TitleFeatures>();
+
+  constructor(private readonly maxEntries = 10000) {}
+
+  public get(title: string): TitleFeatures {
+    let features = this.entries.get(title);
+    if (features) {
+      this.entries.delete(title);
+      this.entries.set(title, features);
+      return features;
+    }
+
+    const folded = foldLatin(title);
+    features = { folded, collapsed: collapseRepeatedLetters(folded) };
+    // Avoid retaining unexpectedly long strings from imported catalogs.
+    if (title.length <= 256 && this.maxEntries > 0) {
+      if (this.entries.size >= this.maxEntries) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest !== undefined) this.entries.delete(oldest);
+      }
+      this.entries.set(title, features);
+    }
+    return features;
+  }
+}
+
 /** Prepare query normalization once when ranking a candidate list. */
-export const prepareTitleSimilarity = (query: string) => {
+export const prepareTitleSimilarity = (
+  query: string,
+  cache?: TitleSimilarityCache
+) => {
   const foldedQuery = foldLatin(query);
   const collapsedQuery = collapseRepeatedLetters(foldedQuery);
   const queryLength = Array.from(foldedQuery).length;
@@ -37,9 +73,14 @@ export const prepareTitleSimilarity = (query: string) => {
   return (title: string): number => {
     if (!query || !title) return 0;
     if (query === title) return 1;
-    const foldedTitle = foldLatin(title);
+    const features = cache?.get(title);
+    const foldedTitle = features?.folded ?? foldLatin(title);
     if (foldedQuery === foldedTitle) return 1;
-    if (collapsedQuery === collapseRepeatedLetters(foldedTitle)) return 0.98;
+    if (
+      collapsedQuery ===
+      (features?.collapsed ?? collapseRepeatedLetters(foldedTitle))
+    )
+      return 0.98;
     let score = jaro(foldedQuery, foldedTitle).similarity;
     if (foldedTitle.includes(foldedQuery)) score = Math.max(score, 0.9);
     if (wordCount > 1 && foldedQuery.length >= 7) {
@@ -52,12 +93,17 @@ export const prepareTitleSimilarity = (query: string) => {
           score = Math.max(score, Math.min(prefixScore, 0.99));
       }
     }
-    if (wordCount === 1) {
+    // A one-word title was already compared above; comparing it to itself
+    // again with a lower weight cannot increase the score.
+    if (wordCount === 1 && foldedTitle.includes(' ')) {
       for (const word of foldedTitle.split(' ')) {
         if (Array.from(word).length < queryLength * 0.6) continue;
+        if (word === foldedQuery) {
+          score = Math.max(score, 0.94);
+          continue;
+        }
         const wordScore = jaro(foldedQuery, word).similarity;
-        // Exact words in longer titles are stronger evidence than fuzzy words.
-        score = Math.max(score, word === foldedQuery ? 0.94 : wordScore * 0.88);
+        score = Math.max(score, wordScore * 0.88);
       }
     }
     return score;

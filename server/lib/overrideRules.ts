@@ -1,8 +1,8 @@
 import { ANIME_KEYWORD_ID } from '@server/api/themoviedb/constants';
 import type {
   TmdbKeyword,
-  TmdbMovieDetails,
-  TmdbTvDetails,
+  TmdbMovieRequestDetails,
+  TmdbTvRequestDetails,
 } from '@server/api/themoviedb/interfaces';
 import { MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
@@ -26,7 +26,7 @@ async function overrideRules({
 }: {
   mediaType: MediaType;
   is4k: boolean;
-  tmdbMedia: TmdbMovieDetails | TmdbTvDetails;
+  tmdbMedia: TmdbMovieRequestDetails | TmdbTvRequestDetails;
   requestUser: User;
   tags?: number[] | null;
   serviceId?: number;

@@ -168,8 +168,8 @@ export class MediaRequest {
 
     const tmdbMedia =
       requestBody.mediaType === MediaType.MOVIE
-        ? await tmdb.getMovie({ movieId: requestBody.mediaId })
-        : await tmdb.getTvShow({ tvId: requestBody.mediaId });
+        ? await tmdb.getMovieRequestDetails({ movieId: requestBody.mediaId })
+        : await tmdb.getTvRequestDetails({ tvId: requestBody.mediaId });
 
     let media = await mediaRepository.findOne({
       where: {
@@ -378,7 +378,7 @@ export class MediaRequest {
       return request;
     } else {
       const tmdbMediaShow = tmdbMedia as Awaited<
-        ReturnType<typeof tmdb.getTvShow>
+        ReturnType<typeof tmdb.getTvRequestDetails>
       >;
       let requestedSeasons =
         requestBody.seasons === 'all'
@@ -775,7 +775,9 @@ export class MediaRequest {
       }
 
       if (entity.type === MediaType.MOVIE) {
-        const movie = await tmdb.getMovie({ movieId: media.tmdbId });
+        const movie = await tmdb.getMovieBasicDetails({
+          movieId: media.tmdbId,
+        });
         notificationManager.sendNotification(type, {
           media,
           request: entity,
@@ -794,7 +796,7 @@ export class MediaRequest {
           image: `https://image.tmdb.org/t/p/w600_and_h900_bestv2${movie.poster_path}`,
         });
       } else if (entity.type === MediaType.TV) {
-        const tv = await tmdb.getTvShow({ tvId: media.tmdbId });
+        const tv = await tmdb.getTvBasicDetails({ tvId: media.tmdbId });
         notificationManager.sendNotification(type, {
           media,
           request: entity,

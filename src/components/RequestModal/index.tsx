@@ -1,10 +1,19 @@
-import CollectionRequestModal from '@app/components/RequestModal/CollectionRequestModal';
-import MovieRequestModal from '@app/components/RequestModal/MovieRequestModal';
-import TvRequestModal from '@app/components/RequestModal/TvRequestModal';
+import LoadingModal from '@app/components/Common/LoadingModal';
 import { Transition } from '@headlessui/react';
 import type { MediaStatus } from '@server/constants/media';
 import type { MediaRequest } from '@server/entity/MediaRequest';
 import type { NonFunctionProperties } from '@server/interfaces/api/common';
+import { lazy, Suspense } from 'react';
+
+const MovieRequestModal = lazy(
+  () => import('@app/components/RequestModal/MovieRequestModal')
+);
+const TvRequestModal = lazy(
+  () => import('@app/components/RequestModal/TvRequestModal')
+);
+const CollectionRequestModal = lazy(
+  () => import('@app/components/RequestModal/CollectionRequestModal')
+);
 
 interface RequestModalProps {
   show: boolean;
@@ -38,33 +47,35 @@ const RequestModal = ({
       leaveTo="opacity-0"
       show={show}
     >
-      {type === 'movie' ? (
-        <MovieRequestModal
-          onComplete={onComplete}
-          onCancel={onCancel}
-          tmdbId={tmdbId}
-          onUpdating={onUpdating}
-          is4k={is4k}
-          editRequest={editRequest}
-        />
-      ) : type === 'tv' ? (
-        <TvRequestModal
-          onComplete={onComplete}
-          onCancel={onCancel}
-          tmdbId={tmdbId}
-          onUpdating={onUpdating}
-          is4k={is4k}
-          editRequest={editRequest}
-        />
-      ) : (
-        <CollectionRequestModal
-          onComplete={onComplete}
-          onCancel={onCancel}
-          tmdbId={tmdbId}
-          onUpdating={onUpdating}
-          is4k={is4k}
-        />
-      )}
+      <Suspense fallback={<LoadingModal />}>
+        {type === 'movie' ? (
+          <MovieRequestModal
+            onComplete={onComplete}
+            onCancel={onCancel}
+            tmdbId={tmdbId}
+            onUpdating={onUpdating}
+            is4k={is4k}
+            editRequest={editRequest}
+          />
+        ) : type === 'tv' ? (
+          <TvRequestModal
+            onComplete={onComplete}
+            onCancel={onCancel}
+            tmdbId={tmdbId}
+            onUpdating={onUpdating}
+            is4k={is4k}
+            editRequest={editRequest}
+          />
+        ) : (
+          <CollectionRequestModal
+            onComplete={onComplete}
+            onCancel={onCancel}
+            tmdbId={tmdbId}
+            onUpdating={onUpdating}
+            is4k={is4k}
+          />
+        )}
+      </Suspense>
     </Transition>
   );
 };

@@ -77,6 +77,22 @@ describe('GET /imageproxy/:type/*path', () => {
     assert.strictEqual(getImageMock.mock.callCount(), 0);
   });
 
+  it('sends a validator and honors conditional requests', async () => {
+    const url = '/imageproxy/tmdb/t/p/w500/x.jpg';
+    const first = await request(app).get(url);
+
+    assert.strictEqual(first.status, 200);
+    assert.strictEqual(first.headers['cache-control'], 'public, max-age=3600');
+    assert.ok(first.headers.etag);
+
+    const cached = await request(app)
+      .get(url)
+      .set('If-None-Match', `W/${first.headers.etag}`);
+    assert.strictEqual(cached.status, 304);
+    assert.strictEqual(cached.headers.etag, first.headers.etag);
+    assert.strictEqual(cached.headers['cache-control'], 'public, max-age=3600');
+  });
+
   it('rejects dot segments', async () => {
     for (const path of [
       '/imageproxy/tmdb/t/p/w500/./x.jpg',
@@ -107,6 +123,7 @@ describe('GET /imageproxy/:type/*path', () => {
 
   it('serves duotone filter sizes', async () => {
     for (const path of [
+      '/imageproxy/tmdb/t/p/w500_filter(duotone,ffffff,bababa)/x.png',
       '/imageproxy/tmdb/t/p/w780_filter(duotone,ffffff,bababa)/x.png',
       '/imageproxy/tmdb/t/p/w1280_filter(duotone,991B1B,FCA5A5)/x.jpg',
     ]) {

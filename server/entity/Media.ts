@@ -34,21 +34,39 @@ import Season from './Season';
 @Entity()
 @Index(['tmdbId', 'mediaType'])
 class Media {
+  private static canViewIssues(user?: User): boolean {
+    return (
+      user?.hasPermission(
+        [
+          Permission.MANAGE_ISSUES,
+          Permission.VIEW_ISSUES,
+          Permission.CREATE_ISSUES,
+        ],
+        { type: 'or' }
+      ) ?? false
+    );
+  }
+
   public static async getRelatedMedia(
     user: User | undefined,
     items: { tmdbId: number; mediaType: string }[],
     { includeActiveRequest = false }: { includeActiveRequest?: boolean } = {}
   ): Promise<Media[]> {
-    const mediaRepository = getRepository(Media);
-
     try {
-      if (items.length === 0) {
+      const titles = items.filter(
+        (item) =>
+          item.mediaType === MediaType.MOVIE || item.mediaType === MediaType.TV
+      );
+      if (titles.length === 0) {
         return [];
       }
 
-      const finalIds = [...new Set(items.map((i) => i.tmdbId))];
+      const mediaRepository = getRepository(Media);
+      const finalIds = [...new Set(titles.map((i) => i.tmdbId))];
 
-      const media = await mediaRepository
+      const includeActive =
+        includeActiveRequest && getSettings().main.hideRequested;
+      const query = mediaRepository
         .createQueryBuilder('media')
         .leftJoinAndSelect(
           'media.watchlists',
@@ -56,35 +74,40 @@ class Media {
           'media.id= watchlist.media and watchlist.requestedBy = :userId',
           { userId: user?.id }
         )
-        .where(' media.tmdbId in (:...finalIds)', { finalIds })
-        .getMany();
+        .where(' media.tmdbId in (:...finalIds)', { finalIds });
+
+      if (includeActive) {
+        const activeRequest = query
+          .subQuery()
+          .select('1')
+          .from(MediaRequest, 'request')
+          .where('request.media = media.id')
+          .andWhere('request.status IN (:...statuses)')
+          .getQuery();
+        query
+          .addSelect(`EXISTS ${activeRequest}`, 'has_active_request')
+          .setParameter('statuses', [
+            MediaRequestStatus.PENDING,
+            MediaRequestStatus.APPROVED,
+          ]);
+      }
+
+      const { entities: media, raw } = await query.getRawAndEntities<{
+        media_id: number;
+        has_active_request?: boolean | number;
+      }>();
 
       const identities = new Set(
-        items.map(({ tmdbId, mediaType }) => `${mediaType}:${tmdbId}`)
+        titles.map(({ tmdbId, mediaType }) => `${mediaType}:${tmdbId}`)
       );
       const relatedMedia = media.filter(({ tmdbId, mediaType }) =>
         identities.has(`${mediaType}:${tmdbId}`)
       );
 
-      if (
-        includeActiveRequest &&
-        getSettings().main.hideRequested &&
-        relatedMedia.length > 0
-      ) {
-        const activeRequestMediaIds = await mediaRepository
-          .createQueryBuilder('media')
-          .select('media.id', 'id')
-          .distinct(true)
-          .innerJoin('media.requests', 'request')
-          .where('media.id IN (:...mediaIds)', {
-            mediaIds: relatedMedia.map((m) => m.id),
-          })
-          .andWhere('request.status IN (:...statuses)', {
-            statuses: [MediaRequestStatus.PENDING, MediaRequestStatus.APPROVED],
-          })
-          .getRawMany<{ id: number }>();
-
-        const activeIds = new Set(activeRequestMediaIds.map((row) => row.id));
+      if (includeActive) {
+        const activeIds = new Set(
+          raw.filter((row) => row.has_active_request).map((row) => row.media_id)
+        );
 
         relatedMedia.forEach((m) => {
           m.hasActiveRequest = activeIds.has(m.id);
@@ -100,17 +123,61 @@ class Media {
 
   public static async getMedia(
     id: number,
-    mediaType: MediaType
+    mediaType: MediaType,
+    user?: User
   ): Promise<Media | undefined> {
     const mediaRepository = getRepository(Media);
 
     try {
-      const media = await mediaRepository.findOne({
-        where: { tmdbId: id, mediaType: mediaType },
-        relations: { requests: true, issues: true },
-      });
+      // Select one identity first so a legacy duplicate cannot mix its
+      // seasons with another title, without a separate pagination query.
+      const media = await mediaRepository
+        .createQueryBuilder('media')
+        .leftJoinAndSelect('media.seasons', 'seasons')
+        .where((query) => {
+          const matchingId = query
+            .subQuery()
+            .select('matching.id')
+            .from(Media, 'matching')
+            .where('matching.tmdbId = :tmdbId')
+            .andWhere('matching.mediaType = :mediaType')
+            .limit(1)
+            .getQuery();
+          return `media.id = ${matchingId}`;
+        })
+        .setParameters({ tmdbId: id, mediaType })
+        .getOne();
 
-      return media ?? undefined;
+      if (!media) {
+        return undefined;
+      }
+
+      // Loading all of these collections in one join multiplies their rows.
+      // Issue comments are not included in the title response, so leave them
+      // out rather than loading the Issue entity's eager relations.
+      const [requests, issues] = await Promise.all([
+        getRepository(MediaRequest)
+          .createQueryBuilder('request')
+          .leftJoinAndSelect('request.media', 'requestMedia')
+          .leftJoinAndSelect('request.requestedBy', 'requestedBy')
+          .leftJoinAndSelect('request.modifiedBy', 'requestModifiedBy')
+          .leftJoinAndSelect('request.seasons', 'requestSeasons')
+          .where('request.media = :mediaId', { mediaId: media.id })
+          .getMany(),
+        Media.canViewIssues(user)
+          ? getRepository(Issue)
+              .createQueryBuilder('issue')
+              .leftJoinAndSelect('issue.media', 'issueMedia')
+              .leftJoinAndSelect('issue.createdBy', 'createdBy')
+              .leftJoinAndSelect('issue.modifiedBy', 'issueModifiedBy')
+              .where('issue.media = :mediaId', { mediaId: media.id })
+              .getMany()
+          : Promise.resolve([]),
+      ]);
+
+      media.requests = requests;
+      media.issues = issues;
+      return media;
     } catch (e) {
       logger.error(e.message);
       return undefined;
@@ -485,16 +552,6 @@ class Media {
   }
 
   public filter(user?: User): Media {
-    const canViewIssues =
-      user?.hasPermission(
-        [
-          Permission.MANAGE_ISSUES,
-          Permission.VIEW_ISSUES,
-          Permission.CREATE_ISSUES,
-        ],
-        { type: 'or' }
-      ) ?? false;
-
     return {
       ...this,
       requests: (this.requests ?? []).map((request) => ({
@@ -503,7 +560,7 @@ class Media {
         modifiedBy: request.modifiedBy?.filter(),
       })),
       // the detail pages call issues.filter() without a null check
-      issues: canViewIssues
+      issues: Media.canViewIssues(user)
         ? (this.issues ?? []).map(
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
             ({ comments, problemSeason, problemEpisode, ...issue }) => ({

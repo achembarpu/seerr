@@ -53,7 +53,7 @@ router.get<unknown, StatusResponse>('/status', async (req, res) => {
   const commitTag = getCommitTag();
   const checkUpdate =
     req.query.checkUpdateAvailable !== undefined
-      ? req.query.checkUpdateAvailable
+      ? req.query.checkUpdateAvailable === 'true'
       : settings.fullPublicSettings.versionCheck;
   let updateAvailable = false;
   let commitsBehind = 0;

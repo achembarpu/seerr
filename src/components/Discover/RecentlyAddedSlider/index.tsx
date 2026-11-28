@@ -13,16 +13,20 @@ const messages = defineMessages('components.Discover.RecentlyAddedSlider', {
 const RecentlyAddedSlider = () => {
   const intl = useIntl();
   const { hasPermission } = useUser();
+  const canViewRecentlyAdded = hasPermission(
+    [Permission.MANAGE_REQUESTS, Permission.RECENT_VIEW],
+    { type: 'or' }
+  );
   const { data: media, error: mediaError } = useSWR<MediaResultsResponse>(
-    '/api/v1/media?filter=allavailable&take=20&sort=mediaAdded',
+    canViewRecentlyAdded
+      ? '/api/v1/media?filter=allavailable&take=20&sort=mediaAdded'
+      : null,
     { revalidateOnMount: true }
   );
 
   if (
     (media && !media.results.length && !mediaError) ||
-    !hasPermission([Permission.MANAGE_REQUESTS, Permission.RECENT_VIEW], {
-      type: 'or',
-    })
+    !canViewRecentlyAdded
   ) {
     return null;
   }

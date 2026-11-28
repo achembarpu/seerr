@@ -24,34 +24,34 @@ export interface DownloadingItem {
   episode?: EpisodeNumberResult;
 }
 
+const indexDownloads = (items: DownloadingItem[]) => {
+  const byExternalId = new Map<number, DownloadingItem[]>();
+  for (const item of items) {
+    const matches = byExternalId.get(item.externalId);
+    if (matches) matches.push(item);
+    else byExternalId.set(item.externalId, [item]);
+  }
+  return byExternalId;
+};
+
 class DownloadTracker {
-  private radarrServers: Record<number, DownloadingItem[]> = {};
-  private sonarrServers: Record<number, DownloadingItem[]> = {};
+  private radarrServers: Record<number, Map<number, DownloadingItem[]>> = {};
+  private sonarrServers: Record<number, Map<number, DownloadingItem[]>> = {};
 
   public getMovieProgress(
     serverId: number,
     externalServiceId: number
   ): DownloadingItem[] {
-    if (!this.radarrServers[serverId]) {
-      return [];
-    }
-
-    return this.radarrServers[serverId].filter(
-      (item) => item.externalId === externalServiceId
-    );
+    if (Number.isNaN(externalServiceId)) return [];
+    return [...(this.radarrServers[serverId]?.get(externalServiceId) ?? [])];
   }
 
   public getSeriesProgress(
     serverId: number,
     externalServiceId: number
   ): DownloadingItem[] {
-    if (!this.sonarrServers[serverId]) {
-      return [];
-    }
-
-    return this.sonarrServers[serverId].filter(
-      (item) => item.externalId === externalServiceId
-    );
+    if (Number.isNaN(externalServiceId)) return [];
+    return [...(this.sonarrServers[serverId]?.get(externalServiceId) ?? [])];
   }
 
   public async resetDownloadTracker() {
@@ -59,9 +59,11 @@ class DownloadTracker {
     this.sonarrServers = {};
   }
 
-  public updateDownloads() {
-    this.updateRadarrDownloads();
-    this.updateSonarrDownloads();
+  public async updateDownloads() {
+    await Promise.all([
+      this.updateRadarrDownloads(),
+      this.updateSonarrDownloads(),
+    ]);
   }
 
   private async updateRadarrDownloads() {
@@ -77,7 +79,7 @@ class DownloadTracker {
     });
 
     // Load downloads from Radarr servers
-    Promise.all(
+    await Promise.all(
       filteredServers.map(async (server) => {
         if (server.syncEnabled) {
           const radarr = new RadarrAPI({
@@ -89,17 +91,19 @@ class DownloadTracker {
             await radarr.refreshMonitoredDownloads();
             const queueItems = await radarr.getQueue();
 
-            this.radarrServers[server.id] = queueItems.map((item) => ({
-              externalId: item.movieId,
-              estimatedCompletionTime: new Date(item.estimatedCompletionTime),
-              mediaType: MediaType.MOVIE,
-              size: item.size,
-              sizeLeft: item.sizeleft,
-              status: item.status,
-              timeLeft: item.timeleft,
-              title: item.title,
-              downloadId: item.downloadId,
-            }));
+            this.radarrServers[server.id] = indexDownloads(
+              queueItems.map((item) => ({
+                externalId: item.movieId,
+                estimatedCompletionTime: new Date(item.estimatedCompletionTime),
+                mediaType: MediaType.MOVIE,
+                size: item.size,
+                sizeLeft: item.sizeleft,
+                status: item.status,
+                timeLeft: item.timeleft,
+                title: item.title,
+                downloadId: item.downloadId,
+              }))
+            );
 
             if (queueItems.length > 0) {
               logger.debug(
@@ -155,7 +159,7 @@ class DownloadTracker {
     });
 
     // Load downloads from Sonarr servers
-    Promise.all(
+    await Promise.all(
       filteredServers.map(async (server) => {
         if (server.syncEnabled) {
           const sonarr = new SonarrAPI({
@@ -167,18 +171,20 @@ class DownloadTracker {
             await sonarr.refreshMonitoredDownloads();
             const queueItems = await sonarr.getQueue();
 
-            this.sonarrServers[server.id] = queueItems.map((item) => ({
-              externalId: item.seriesId,
-              estimatedCompletionTime: new Date(item.estimatedCompletionTime),
-              mediaType: MediaType.TV,
-              size: item.size,
-              sizeLeft: item.sizeleft,
-              status: item.status,
-              timeLeft: item.timeleft,
-              title: item.title,
-              episode: item.episode,
-              downloadId: item.downloadId,
-            }));
+            this.sonarrServers[server.id] = indexDownloads(
+              queueItems.map((item) => ({
+                externalId: item.seriesId,
+                estimatedCompletionTime: new Date(item.estimatedCompletionTime),
+                mediaType: MediaType.TV,
+                size: item.size,
+                sizeLeft: item.sizeleft,
+                status: item.status,
+                timeLeft: item.timeleft,
+                title: item.title,
+                episode: item.episode,
+                downloadId: item.downloadId,
+              }))
+            );
 
             if (queueItems.length > 0) {
               logger.debug(
