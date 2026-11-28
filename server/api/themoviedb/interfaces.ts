@@ -197,6 +197,7 @@ export interface TmdbMovieDetails {
 export type TmdbMovieSearchDetails = Pick<
   TmdbMovieDetails,
   | 'id'
+  | 'imdb_id'
   | 'adult'
   | 'backdrop_path'
   | 'poster_path'

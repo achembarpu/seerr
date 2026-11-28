@@ -171,7 +171,7 @@ movieRoutes.get('/:id/ratings', async (req, res, next) => {
   const rtapi = new RottenTomatoes();
 
   try {
-    const movie = await tmdb.getMovie({
+    const movie = await tmdb.getMovieRatingsDetails({
       movieId: Number(req.params.id),
     });
 
@@ -210,7 +210,7 @@ movieRoutes.get('/:id/ratingscombined', async (req, res, next) => {
   const imdbApi = new IMDBRadarrProxy();
 
   try {
-    const movie = await tmdb.getMovie({
+    const movie = await tmdb.getMovieRatingsDetails({
       movieId: Number(req.params.id),
     });
 
