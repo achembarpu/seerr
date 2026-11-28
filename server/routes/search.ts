@@ -257,7 +257,11 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       const id = String(tmdbId);
       const key = recommendationKey(type, id);
       const recordedAt = timestamp(createdAt);
-      if (!interests.has(key))
+      const previous = interests.get(key);
+      if (previous) {
+        if (recordedAt && recordedAt > (previous.recordedAt ?? 0))
+          interests.set(key, { ...previous, recordedAt });
+      } else
         interests.set(key, {
           type,
           id,
