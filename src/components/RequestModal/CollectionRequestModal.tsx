@@ -449,18 +449,18 @@ const CollectionRequestModal = ({
                                 type="tmdb"
                                 src={
                                   part.posterPath
-                                    ? `https://image.tmdb.org/t/p/w600_and_h900_bestv2${part.posterPath}`
+                                    ? `https://image.tmdb.org/t/p/w154${part.posterPath}`
                                     : '/images/seerr_poster_not_found.png'
                                 }
                                 alt=""
-                                sizes="100vw"
+                                sizes="40px"
                                 style={{
                                   width: '100%',
                                   height: 'auto',
                                   objectFit: 'cover',
                                 }}
-                                width={600}
-                                height={900}
+                                width={154}
+                                height={231}
                               />
                             </div>
                             <div className="flex flex-col justify-center pl-2">
