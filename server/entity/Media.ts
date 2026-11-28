@@ -133,11 +133,24 @@ class Media {
     const mediaRepository = getRepository(Media);
 
     try {
-      const media = await mediaRepository.findOne({
-        where: { tmdbId: id, mediaType: mediaType },
-        relations: { seasons: true },
-        loadEagerRelations: false,
-      });
+      // Select one identity first so a legacy duplicate cannot mix its
+      // seasons with another title, without a separate pagination query.
+      const media = await mediaRepository
+        .createQueryBuilder('media')
+        .leftJoinAndSelect('media.seasons', 'seasons')
+        .where((query) => {
+          const matchingId = query
+            .subQuery()
+            .select('matching.id')
+            .from(Media, 'matching')
+            .where('matching.tmdbId = :tmdbId')
+            .andWhere('matching.mediaType = :mediaType')
+            .limit(1)
+            .getQuery();
+          return `media.id = ${matchingId}`;
+        })
+        .setParameters({ tmdbId: id, mediaType })
+        .getOne();
 
       if (!media) {
         return undefined;
