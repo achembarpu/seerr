@@ -1,4 +1,4 @@
-import { debounce } from 'lodash';
+import { debounce } from '@app/utils/debounce';
 import { useCallback, useEffect, useRef } from 'react';
 
 const BUFFER_HEIGHT = 200;
