@@ -56,6 +56,11 @@ type Cursor = {
   page: number;
 };
 type CatalogPage = Awaited<ReturnType<MetadataSource['fetchPage']>>;
+type RelatedContent = {
+  lexical: SmartMatch[];
+  keywords: SmartMatch[];
+  complete: boolean;
+};
 type ChangesCursor = {
   date: string;
   through?: string;
@@ -76,6 +81,7 @@ const denseCacheTtl = 30 * 1000;
 const searchShortlistSize = 30;
 const similarPreviewNeighbors = 80;
 const relatedFallbackTimeout = 850;
+const partialContentTtl = 30_000;
 const defaultRerankLimit = 40;
 const maxRerankLimit = 80;
 
@@ -325,12 +331,16 @@ export class SmartSearchService {
   });
   private readonly relatedContent = new LRUCache<
     string,
-    Promise<{ lexical: SmartMatch[]; keywords: SmartMatch[] }>
+    Promise<RelatedContent>
   >({ max: 64, ttl: 15 * 60 * 1000 });
   // These short-lived plans extend only as a shelf or page requests results.
   private readonly recommendationLists = new LRUCache<
     string,
-    Promise<{ take: (limit: number) => SmartMatch[]; complete: boolean }>
+    Promise<{
+      take: (limit: number) => SmartMatch[];
+      complete: boolean;
+      contentComplete?: boolean;
+    }>
   >({ max: 16, ttl: 90_000 });
   private readonly catalogCandidates = new LRUCache<
     string,
@@ -341,6 +351,7 @@ export class SmartSearchService {
     Promise<{
       take: (limit: number, preview: boolean) => Promise<SmartMatch[]>;
       complete: boolean;
+      contentComplete?: boolean;
     }>
   >({ max: 16, ttl: 90_000 });
   private count = 0;
@@ -1962,6 +1973,18 @@ export class SmartSearchService {
         indexedOnly
       );
       this.similarLists.set(key, plan);
+      const pending = plan;
+      void pending.then(
+        ({ complete, contentComplete }) => {
+          if (
+            complete &&
+            contentComplete === false &&
+            this.similarLists.peek(key) === pending
+          )
+            this.similarLists.set(key, pending, { ttl: partialContentTtl });
+        },
+        () => undefined
+      );
     }
     const pending = plan;
     const drop = () => {
@@ -2126,7 +2149,8 @@ export class SmartSearchService {
         vectors.set(recommendationKey(doc.mediaType, doc.sourceId), vector);
     });
 
-    const rank = createRecommendationRanker([pool], vectors, [], mode);
+    const hydrated = await this.hydrateRecommendationPools(store, [pool]);
+    const rank = createRecommendationRanker(hydrated.pools, vectors, [], mode);
     let refinement: Promise<SmartMatch[]> | undefined;
     const prefix = recommendationPreviewLimit;
     const budget = 8;
@@ -2176,7 +2200,11 @@ export class SmartSearchService {
         ...candidates.slice(prefix + budget),
       ].slice(0, limit);
     };
-    return { take, complete: !!indexedNeighbors };
+    return {
+      take,
+      complete: !!indexedNeighbors,
+      contentComplete: content.complete && hydrated.complete,
+    };
   }
 
   private async findRelatedContent(
@@ -2209,12 +2237,12 @@ export class SmartSearchService {
       const result = {
         lexical: plots.status === 'fulfilled' ? plots.value : [],
         keywords: tags.status === 'fulfilled' ? tags.value : [],
+        complete: plots.status === 'fulfilled' && tags.status === 'fulfilled',
       };
-      if (
-        (plots.status !== 'fulfilled' || tags.status !== 'fulfilled') &&
-        this.relatedContent.peek(key) === work
-      )
-        this.relatedContent.set(key, Promise.resolve(result), { ttl: 30_000 });
+      if (!result.complete && this.relatedContent.peek(key) === work)
+        this.relatedContent.set(key, Promise.resolve(result), {
+          ttl: partialContentTtl,
+        });
       return result;
     });
     this.relatedContent.set(key, work);
@@ -2264,6 +2292,59 @@ export class SmartSearchService {
     return vectors;
   }
 
+  /** Keep shared neighbor caches immutable while applying current sidecar tags. */
+  private async hydrateRecommendationPools(
+    store: SmartStore,
+    pools: RecommendationPool[]
+  ): Promise<{ pools: RecommendationPool[]; complete: boolean }> {
+    const documents = new Map<SmartDocument, SmartDocument>();
+    const copy = <T extends SmartDocument>(document: T): T => {
+      const previous = documents.get(document);
+      if (previous) return previous as T;
+      const cloned = { ...document };
+      documents.set(document, cloned);
+      return cloned;
+    };
+    const copied = pools.map((pool) => ({
+      ...pool,
+      local: pool.local.map((match) => ({
+        ...match,
+        document: copy(match.document),
+      })),
+      remote: pool.remote.map(copy),
+      wider: pool.wider?.map((match) => ({
+        ...match,
+        document: copy(match.document),
+      })),
+      catalog: pool.catalog?.map((entry) => ({
+        ...entry,
+        document: copy(entry.document),
+      })),
+      lexical: pool.lexical?.map((match) => ({
+        ...match,
+        document: copy(match.document),
+      })),
+      keywords: pool.keywords?.map((match) => ({
+        ...match,
+        document: copy(match.document),
+      })),
+    }));
+    try {
+      await withDeadline(
+        store.hydrateKeywords(
+          [...documents.values()],
+          AbortSignal.timeout(1000)
+        ),
+        1025
+      );
+      return { pools: copied, complete: true };
+    } catch {
+      // A stalled read may finish later. Keep its copies separate from the
+      // already-served plan and retry on the shorter TTL.
+      return { pools, complete: false };
+    }
+  }
+
   async recommendations(
     seeds: RecommendationSeed[],
     filters: SmartFilters,
@@ -2310,8 +2391,15 @@ export class SmartSearchService {
         if (this.recommendationLists.peek(key) === pending)
           this.recommendationLists.delete(key);
       };
-      void pending.then(({ complete }) => {
+      void pending.then(({ complete, contentComplete }) => {
         if (!complete) drop();
+        else if (
+          contentComplete === false &&
+          this.recommendationLists.peek(key) === pending
+        )
+          this.recommendationLists.set(key, pending, {
+            ttl: partialContentTtl,
+          });
       }, drop);
     }
     const { take } = await work;
@@ -2400,7 +2488,7 @@ export class SmartSearchService {
           ),
           indexed
             ? this.findRelatedContent(store, indexed.document, filters)
-            : { lexical: [], keywords: [] },
+            : { lexical: [], keywords: [], complete: true },
         ]);
         return { catalog, ...content };
       })
@@ -2480,13 +2568,16 @@ export class SmartSearchService {
       return new Map<string, Buffer>();
     });
     const negativeVectors = this.dismissedVectors(candidateVectors, negative);
+    const hydrated = await this.hydrateRecommendationPools(store, pools);
     return {
       take: createRecommendationRanker(
-        pools,
+        hydrated.pools,
         candidateVectors,
         negativeVectors
       ),
       complete,
+      contentComplete:
+        hydrated.complete && localSupplements.every(({ complete }) => complete),
     };
   }
 
