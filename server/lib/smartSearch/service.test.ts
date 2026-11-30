@@ -1325,6 +1325,271 @@ it('gives short reranker queries media context without rewriting longer multilin
   }
 });
 
+it('scores protected dense hits while independent text retrieval is pending', async () => {
+  const settings = getSettings().main;
+  const original = settings.smartSearchRerank;
+  settings.smartSearchRerank = true;
+  let releaseText: () => void = () => undefined;
+  const textGate = new Promise<void>((resolve) => {
+    releaseText = resolve;
+  });
+  let textFinished = false;
+  const batches: string[][] = [];
+  const engine = {
+    phase: 'ready' as const,
+    downloadBytes: 0,
+    downloadTotal: 1,
+    async start() {},
+    stop() {},
+    async embed() {
+      return [[1, 0]];
+    },
+  };
+  const source: MetadataSource = {
+    id: 'tmdb',
+    async fetchOne() {
+      return undefined;
+    },
+    async fetchPage() {
+      return { documents: [], totalPages: 0 };
+    },
+  };
+  const service = new SmartSearchService(() => true, engine, source);
+  const dense = Array.from({ length: 40 }, (_, index) => ({
+    document: {
+      ...document,
+      sourceId: String(index),
+      title: `Film ${index}`,
+      overview: `Story ${index}`,
+    },
+    score: 1 - index / 100,
+  }));
+  const internal = service as unknown as {
+    open: () => Promise<{
+      searchLexical: () => Promise<unknown[]>;
+      searchKeywords: () => Promise<unknown[]>;
+    }>;
+    searchDense: () => Promise<typeof dense>;
+    reranker: {
+      phase: string;
+      activeDevice: string;
+      rerank: (query: string, docs: string[]) => Promise<number[]>;
+    };
+    idleTimer?: NodeJS.Timeout;
+    rerankerIdle?: NodeJS.Timeout;
+  };
+  internal.open = async () => ({
+    async searchLexical() {
+      await textGate;
+      textFinished = true;
+      return [];
+    },
+    async searchKeywords() {
+      return [];
+    },
+  });
+  internal.searchDense = async () => dense;
+  internal.reranker = {
+    phase: 'ready',
+    activeDevice: 'MTL0',
+    async rerank(_query, docs) {
+      batches.push(docs);
+      return docs.map((_, index) => 0.9 - index / 1000);
+    },
+  };
+  try {
+    const result = service.search(
+      'a family discovers an ancient hidden island',
+      {}
+    );
+    await waitFor(() => batches.length > 0);
+    assert.equal(textFinished, false);
+    assert.equal(batches[0].length, 12);
+    releaseText();
+    const matches = await result;
+    assert.equal(matches.length, 30);
+    assert.ok(matches.every(({ reranked }) => reranked));
+    const scored = batches.flat();
+    assert.equal(scored.length, new Set(scored).size);
+  } finally {
+    releaseText();
+    settings.smartSearchRerank = original;
+    if (internal.idleTimer) clearTimeout(internal.idleTimer);
+    if (internal.rerankerIdle) clearTimeout(internal.rerankerIdle);
+  }
+});
+
+it('starts an idle reranker alongside retrieval without waiting for a model download', async () => {
+  const settings = getSettings().main;
+  const original = settings.smartSearchRerank;
+  settings.smartSearchRerank = true;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started = false;
+  const engine = {
+    phase: 'ready' as const,
+    downloadBytes: 0,
+    downloadTotal: 1,
+    async start() {},
+    stop() {},
+    async embed() {
+      return [[1, 0]];
+    },
+  };
+  const source: MetadataSource = {
+    id: 'tmdb',
+    async fetchOne() {
+      return undefined;
+    },
+    async fetchPage() {
+      return { documents: [], totalPages: 0 };
+    },
+  };
+  const service = new SmartSearchService(() => true, engine, source);
+  const internal = service as unknown as {
+    reranker: { phase: string };
+    prepareReranker: () => Promise<void>;
+    open: () => Promise<{
+      searchLexical: () => Promise<unknown[]>;
+      searchKeywords: () => Promise<unknown[]>;
+    }>;
+    searchDense: () => Promise<unknown[]>;
+    idleTimer?: NodeJS.Timeout;
+    rerankerIdle?: NodeJS.Timeout;
+  };
+  internal.reranker = { phase: 'idle' };
+  internal.prepareReranker = async () => {
+    started = true;
+    await gate;
+  };
+  internal.open = async () => {
+    assert.equal(started, true);
+    return {
+      async searchLexical() {
+        return [];
+      },
+      async searchKeywords() {
+        return [];
+      },
+    };
+  };
+  internal.searchDense = async () => [];
+  try {
+    await Promise.race([
+      service.search('an adventure', {}),
+      delay(500).then(() => {
+        throw new Error('Search waited for model startup');
+      }),
+    ]);
+  } finally {
+    release();
+    await Promise.resolve();
+    settings.smartSearchRerank = original;
+    if (internal.idleTimer) clearTimeout(internal.idleTimer);
+    if (internal.rerankerIdle) clearTimeout(internal.rerankerIdle);
+  }
+});
+
+it('keeps remote candidates and ranking unchanged when scoring overlaps retrieval', async () => {
+  const settings = getSettings().main;
+  const previousRerank = settings.smartSearchRerank;
+  const previousLive = settings.smartSearchLiveKeywords;
+  settings.smartSearchRerank = true;
+  settings.smartSearchLiveKeywords = true;
+  const engine = {
+    phase: 'ready' as const,
+    downloadBytes: 0,
+    downloadTotal: 1,
+    async start() {},
+    stop() {},
+    async embed() {
+      return [[1, 0]];
+    },
+  };
+  const remote = { ...document, sourceId: 'remote', title: 'Remote discovery' };
+  const source: MetadataSource = {
+    id: 'tmdb',
+    async fetchOne() {
+      return undefined;
+    },
+    async fetchPage() {
+      return { documents: [], totalPages: 0 };
+    },
+    async searchRelated() {
+      await delay(5);
+      return [remote];
+    },
+  };
+  const dense = Array.from({ length: 40 }, (_, index) => ({
+    document: {
+      ...document,
+      sourceId: String(index),
+      title: `Film ${index}`,
+      overview: `Story ${index}`,
+    },
+    score: 1 - index / 100,
+  }));
+  const create = (overlap: boolean) => {
+    const service = new SmartSearchService(() => true, engine, source);
+    const internal = service as unknown as {
+      open: () => Promise<{
+        searchLexical: () => Promise<unknown[]>;
+        searchKeywords: () => Promise<unknown[]>;
+      }>;
+      searchDense: () => Promise<typeof dense>;
+      preloadSearchRerank: () => Promise<void>;
+      reranker: {
+        phase: string;
+        activeDevice: string;
+        rerank: (query: string, docs: string[]) => Promise<number[]>;
+      };
+      idleTimer?: NodeJS.Timeout;
+      rerankerIdle?: NodeJS.Timeout;
+    };
+    internal.open = async () => ({
+      async searchLexical() {
+        await delay(10);
+        return [];
+      },
+      async searchKeywords() {
+        return [];
+      },
+    });
+    internal.searchDense = async () => dense;
+    internal.reranker = {
+      phase: 'ready',
+      activeDevice: 'MTL0',
+      async rerank(_query, docs) {
+        return docs.map((text) =>
+          text.includes('Remote discovery')
+            ? 0.99
+            : 0.7 - Number(/Film (\d+)/u.exec(text)?.[1] ?? 0) / 1000
+        );
+      },
+    };
+    if (!overlap) internal.preloadSearchRerank = async () => undefined;
+    return { service, internal };
+  };
+  const baseline = create(false);
+  const candidate = create(true);
+  try {
+    const query = 'a family discovers an ancient hidden island';
+    const expected = await baseline.service.search(query, {});
+    const actual = await candidate.service.search(query, {});
+    assert.deepEqual(actual, expected);
+    assert.ok(actual.some(({ document }) => document.sourceId === 'remote'));
+  } finally {
+    settings.smartSearchRerank = previousRerank;
+    settings.smartSearchLiveKeywords = previousLive;
+    for (const { internal } of [baseline, candidate]) {
+      if (internal.idleTimer) clearTimeout(internal.idleTimer);
+      if (internal.rerankerIdle) clearTimeout(internal.rerankerIdle);
+    }
+  }
+});
+
 it('blends reranking with initial retrieval so strong multilingual hits remain visible', async () => {
   const settings = getSettings().main;
   const originalRerank = settings.smartSearchRerank;

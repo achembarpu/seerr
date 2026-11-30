@@ -911,13 +911,15 @@ export class SmartStore {
     // Test language and vote eligibility using a small covering index before
     // reading document bodies. Unlike the vector table, this also includes
     // titles whose embeddings have not been generated yet.
-    const languageMatch = filters.language
-      ? `EXISTS (SELECT 1 FROM smart_documents eligible INDEXED BY smart_document_language
-          WHERE eligible.language = ? AND eligible.id = smart_fts.rowid${
+    // CROSS JOIN fixes the order across SQLite versions: test the covering
+    // metadata index before seeking into the large document table.
+    const languageJoin = filters.language
+      ? `CROSS JOIN smart_documents eligible INDEXED BY smart_document_language
+          ON eligible.language = ? AND eligible.id = smart_fts.rowid${
             filters.minVotes !== undefined ? ' AND eligible.voteCount >= ?' : ''
-          })`
-      : undefined;
-    const languageValues = languageMatch
+          }`
+      : '';
+    const languageValues = languageJoin
       ? [
           filters.language!,
           ...(filters.minVotes !== undefined ? [filters.minVotes] : []),
@@ -941,8 +943,8 @@ export class SmartStore {
           ORDER BY r.rank, r.id`
         : clauses.length
           ? `SELECT d.document, smart_fts.rank AS rank
-          FROM smart_fts CROSS JOIN smart_documents d ON d.id=smart_fts.rowid
-          WHERE ${[match, ...(languageMatch ? [languageMatch] : []), ...clauses].join(' AND ')} ORDER BY smart_fts.rank LIMIT ?`
+          FROM smart_fts ${languageJoin} CROSS JOIN smart_documents d ON d.id=smart_fts.rowid
+          WHERE ${[match, ...clauses].join(' AND ')} ORDER BY smart_fts.rank LIMIT ?`
           : `WITH ranked AS MATERIALIZED (
               SELECT rowid AS id, bm25(smart_fts, 3.0, 1.0) AS score
               FROM smart_fts WHERE smart_fts MATCH ?
@@ -953,7 +955,7 @@ export class SmartStore {
             ORDER BY r.score, r.id`,
       useCover
         ? [...values, expression, limit]
-        : [expression, ...languageValues, ...values, limit],
+        : [...languageValues, expression, ...values, limit],
       signal
     );
     signal?.throwIfAborted();

@@ -459,6 +459,18 @@ export class SmartSearchService {
     this.rerankerIdle.unref();
   }
 
+  private warmReranker(): void {
+    if (
+      !this.rerankerEnabled() ||
+      this.reranker.phase !== 'idle' ||
+      Date.now() < this.rerankerRetryAt
+    )
+      return;
+    void this.prepareReranker()
+      .then(() => this.releaseReranker())
+      .catch(() => undefined);
+  }
+
   private clearRerankScores(): void {
     this.rerankCacheGeneration++;
     this.rerankScoreCache.clear();
@@ -497,10 +509,7 @@ export class SmartSearchService {
     if (!this.rerankerEnabled() || !candidates.length) return candidates;
     if (this.reranker.phase !== 'ready') {
       this.clearRerankScores();
-      if (this.reranker.phase === 'idle' && Date.now() >= this.rerankerRetryAt)
-        void this.prepareReranker()
-          .then(() => this.releaseReranker())
-          .catch(() => undefined);
+      this.warmReranker();
       return candidates;
     }
     const limit = rerankLimit(maxCandidates);
@@ -1545,11 +1554,27 @@ export class SmartSearchService {
   ) {
     signal?.throwIfAborted();
     if (!this.enabled()) return [];
+    // Loading an idle model takes time; start it alongside retrieval rather
+    // than waiting until the ranking stage to initiate the load.
+    this.warmReranker();
     this.prepareSearchKeywords();
     const store = await this.open().catch((error) => {
       this.retrievalWarning = String(error);
       return undefined;
     });
+    // Keep the exact same query and shortlist used by the final rerank. The
+    // leading dense hits are protected there, so they can be scored while
+    // independent text searches are still in flight.
+    const wordCount = [...wordSegmenter.segment(query)].filter(
+      (part) => part.isWordLike
+    ).length;
+    const rerankQuery =
+      wordCount > 0 && wordCount <= 4 && Array.from(query).length <= 60
+        ? `A film or series about ${query}`
+        : query;
+    const budget = rerankLimit(maxRerankLimit);
+    const preloadLimit = Math.min(budget, wordCount <= 4 ? 20 : 12);
+    let textPending = 2;
     const densePromise = (async () => {
       if (!store) return [];
       await withDeadline(this.startEngine(), 2000);
@@ -1561,13 +1586,33 @@ export class SmartSearchService {
       );
       return this.searchDense(quantize(vector), filters, 500, signal);
     })();
-    const lexicalPromise = store
-      ? store.searchLexical(query, filters, 500, signal)
-      : Promise.resolve([]);
-    const keywordsPromise = store
-      ? store.searchKeywords(query, filters, 80, signal)
-      : Promise.resolve([]);
+    const lexicalPromise = (
+      store
+        ? store.searchLexical(query, filters, 500, signal)
+        : Promise.resolve([])
+    ).finally(() => textPending--);
+    const keywordsPromise = (
+      store
+        ? store.searchKeywords(query, filters, 80, signal)
+        : Promise.resolve([])
+    ).finally(() => textPending--);
     const pendingDense = Promise.allSettled([densePromise]);
+    const speculativePreload = densePromise
+      .then((dense) =>
+        textPending
+          ? this.preloadSearchRerank(
+              rerankQuery,
+              dense.map((item) => ({
+                ...item,
+                methods: ['semantic'] as SmartMatch['methods'],
+              })),
+              budget,
+              preloadLimit,
+              signal
+            )
+          : undefined
+      )
+      .catch(() => undefined);
     try {
       const [lexicalResult, keywordsResult] = await Promise.allSettled([
         lexicalPromise,
@@ -1596,17 +1641,6 @@ export class SmartSearchService {
         ...item,
         methods: ['semantic'] as SmartMatch['methods'],
       }));
-      // Very short searches often name concepts rather than describing the
-      // desired work. Give the reranker the media-search context while leaving
-      // longer natural-language requests unchanged.
-      const wordCount = [...wordSegmenter.segment(query)].filter(
-        (part) => part.isWordLike
-      ).length;
-      const rerankQuery =
-        wordCount > 0 && wordCount <= 4 && Array.from(query).length <= 60
-          ? `A film or series about ${query}`
-          : query;
-      const budget = rerankLimit(maxRerankLimit);
       let remote: SmartDocument[] = [];
       let fallbackFailed = false;
       if (allowFallback && !hasStrongLocalResults(dense, evidence)) {
@@ -1615,14 +1649,17 @@ export class SmartSearchService {
           this.startSearchFallback(query, filters, language, signal);
         const [result] = await Promise.all([
           fallback.result,
-          fallback.pending
-            ? this.preloadSearchRerank(
+          (async () => {
+            await speculativePreload;
+            if (fallback.pending)
+              await this.preloadSearchRerank(
                 rerankQuery,
                 denseMatches,
                 budget,
+                preloadLimit,
                 signal
-              )
-            : undefined,
+              );
+          })(),
         ]);
         signal?.throwIfAborted();
         remote = result.documents;
@@ -1698,6 +1735,8 @@ export class SmartSearchService {
         wordCount,
         budget
       );
+      await speculativePreload;
+      signal?.throwIfAborted();
       const reranked = await this.rerank(
         rerankQuery,
         shortlist.candidates,
@@ -1787,6 +1826,7 @@ export class SmartSearchService {
     query: string,
     dense: SmartMatch[],
     budget: number,
+    limit: number,
     signal?: AbortSignal
   ): Promise<void> {
     if (
@@ -1799,7 +1839,14 @@ export class SmartSearchService {
       return;
     // These leading vector hits are already protected in the final shortlist.
     // Score them while TMDB runs so the final batch can reuse their scores.
-    await this.rerank(query, dense.slice(0, 8), 8, 6000, 'search', signal);
+    await this.rerank(
+      query,
+      dense.slice(0, limit),
+      limit,
+      6000,
+      'search',
+      signal
+    );
   }
 
   async indexedTitleCards(
