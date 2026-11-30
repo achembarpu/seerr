@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'crypto';
 import { LRUCache } from 'lru-cache';
 import { endianness } from 'node:os';
 import sqlite3 from 'sqlite3';
+import { CompactNeighbors } from './compactNeighbors';
 import {
   smartMediaTypes,
   type SmartDocument,
@@ -101,6 +102,8 @@ type DenseHit = { id: number; score: number; document?: string };
 type NeighborPool = {
   revision: number;
   hits: DenseHit[];
+  epoch: string;
+  token: string;
   exhaustive: boolean;
 };
 const neighborReserve = 24;
@@ -271,6 +274,8 @@ export class SmartStore {
   private nativeBatchRanking?: boolean;
   private denseCoverAvailable = false;
   private denseReadAhead?: Promise<void>;
+  private compactNeighbors?: CompactNeighbors;
+  private compactEligible = false;
   private relatedMetadataAvailable = false;
   private relatedMetadataTask?: Promise<void>;
   private keywordTokenization: Promise<void> = Promise.resolve();
@@ -474,6 +479,10 @@ export class SmartStore {
       key TEXT PRIMARY KEY, revision INTEGER NOT NULL, hits TEXT NOT NULL,
       exhaustive INTEGER NOT NULL, used INTEGER NOT NULL
     )`);
+    await this.run(`CREATE TABLE IF NOT EXISTS smart_neighborhoods_v2 (
+      key TEXT PRIMARY KEY, revision INTEGER NOT NULL, hits TEXT NOT NULL,
+      exhaustive INTEGER NOT NULL, used INTEGER NOT NULL, epoch TEXT NOT NULL, token TEXT NOT NULL
+    )`);
     for (const [action, row] of [
       ['INSERT', 'new'],
       ['DELETE', 'old'],
@@ -490,6 +499,7 @@ export class SmartStore {
         END`);
     }
     await this.installNeighborUpdateTrigger();
+    await this.installNeighborLineage();
     await this.run(
       `CREATE VIRTUAL TABLE IF NOT EXISTS smart_fts USING fts5(title, overview, columnsize=1, tokenize='unicode61 remove_diacritics 2')`
     );
@@ -545,6 +555,20 @@ export class SmartStore {
         await this.relatedMetadataTask;
     }
     this.resumeLexical();
+    if (
+      this.vectorExtension &&
+      littleEndian &&
+      !isTransientDatabase(this.filename)
+    ) {
+      this.compactNeighbors = new CompactNeighbors(
+        this.filename,
+        this.vectorExtension
+      );
+      if (this.lexicalTotal >= 100_000) {
+        this.compactEligible = true;
+        this.compactNeighbors.schedule(1000);
+      }
+    }
     return this.lexicalTotal;
   }
 
@@ -572,6 +596,40 @@ export class SmartStore {
       this.relatedMetadataAvailable = true;
     } finally {
       if (separate) await this.closeConnection(writer);
+    }
+  }
+
+  private async installNeighborLineage(): Promise<void> {
+    // A sequence number and file inode can both be reused after an in-place
+    // restore. A random token on every change distinguishes those histories.
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.db.exec(
+          `BEGIN IMMEDIATE;
+          CREATE TABLE IF NOT EXISTS smart_neighbor_lineage (
+            seq INTEGER PRIMARY KEY, token TEXT NOT NULL
+          );
+          CREATE TRIGGER IF NOT EXISTS smart_neighbor_lineage_insert
+          AFTER INSERT ON smart_neighbor_changes BEGIN
+            INSERT INTO smart_neighbor_lineage(seq, token)
+              VALUES (new.seq, lower(hex(randomblob(16))));
+          END;
+          CREATE TRIGGER IF NOT EXISTS smart_neighbor_lineage_delete
+          AFTER DELETE ON smart_neighbor_changes BEGIN
+            DELETE FROM smart_neighbor_lineage WHERE seq = old.seq;
+          END;
+          INSERT OR IGNORE INTO smart_state(key, value)
+            VALUES ('compactEpoch', lower(hex(randomblob(16))));
+          INSERT OR IGNORE INTO smart_neighbor_lineage(seq, token)
+            SELECT MAX(seq), lower(hex(randomblob(16))) FROM smart_neighbor_changes
+            HAVING MAX(seq) IS NOT NULL;
+          COMMIT;`,
+          (error) => (error ? reject(error) : resolve())
+        );
+      });
+    } catch (error) {
+      await this.run('ROLLBACK').catch(() => undefined);
+      throw error;
     }
   }
 
@@ -1682,7 +1740,10 @@ export class SmartStore {
     this.activeDocumentWrites++;
     this.documentWriteEpoch++;
     try {
-      if (await write()) this.documentRevision++;
+      if (await write()) {
+        this.documentRevision++;
+        if (this.compactEligible) this.compactNeighbors?.schedule();
+      }
     } catch (error) {
       this.documentRevision++;
       throw error;
@@ -1773,13 +1834,18 @@ export class SmartStore {
   }
 
   async count(connection = this.db): Promise<number> {
-    return (
+    const count = (
       await this.all<{ n: number }>(
         'SELECT count(*) AS n FROM smart_documents',
         [],
         connection
       )
     )[0].n;
+    if (count >= 100_000 && this.compactNeighbors && !this.compactEligible) {
+      this.compactEligible = true;
+      this.compactNeighbors.schedule();
+    }
+    return count;
   }
   async find(
     source: string,
@@ -2267,10 +2333,17 @@ export class SmartStore {
         await this.scanDense(snapshot, vectors, filters, limit),
         snapshot
       );
-    const [history] = await this.all<{ oldest: number; latest: number }>(
+    const [history] = await this.all<{
+      oldest: number;
+      latest: number;
+      epoch: string | null;
+      token: string | null;
+    }>(
       `SELECT
         COALESCE((SELECT MIN(seq) FROM smart_neighbor_changes), 0) AS oldest,
-        COALESCE((SELECT MAX(seq) FROM smart_neighbor_changes), 0) AS latest`,
+        COALESCE((SELECT MAX(seq) FROM smart_neighbor_changes), 0) AS latest,
+        (SELECT value FROM smart_state WHERE key='compactEpoch') AS epoch,
+        (SELECT token FROM smart_neighbor_lineage WHERE seq=(SELECT MAX(seq) FROM smart_neighbor_changes)) AS token`,
       [],
       snapshot
     );
@@ -2303,13 +2376,16 @@ export class SmartStore {
         revision: number;
         hits: string;
         exhaustive: number;
+        epoch: string;
+        token: string;
       }>(
-        `SELECT key, revision, hits, exhaustive FROM smart_neighborhoods
-         WHERE key IN (${missing.map(() => '?').join(',')}) AND revision BETWEEN ? AND ?`,
+        `SELECT key, revision, hits, exhaustive, epoch, token FROM smart_neighborhoods_v2
+         WHERE key IN (${missing.map(() => '?').join(',')}) AND revision BETWEEN ? AND ? AND epoch = ?`,
         [
           ...missing.map(({ diskKey }) => diskKey),
           Math.max(0, history.oldest - 1),
           history.latest,
+          history.epoch ?? '',
         ],
         snapshot
       ).catch(() => []);
@@ -2330,12 +2406,47 @@ export class SmartStore {
             continue;
           query.previous = {
             revision: row.revision,
+            epoch: row.epoch,
+            token: row.token,
             exhaustive: !!row.exhaustive,
             hits: hits.map(([id, score]) => ({ id, score })),
           };
         } catch {
           // Discard a damaged derived record and recalculate from the catalog.
         }
+      }
+    }
+    // A restore can reuse both an inode and a sequence number. Only reuse a
+    // pool if the source snapshot still contains its exact lineage token.
+    const revisions = [
+      ...new Set(
+        queries.flatMap(({ previous }) =>
+          previous && previous.revision > 0 ? [previous.revision] : []
+        )
+      ),
+    ];
+    const lineage = new Map(
+      (revisions.length
+        ? await this.all<{ seq: number; token: string }>(
+            `SELECT seq,token FROM smart_neighbor_lineage WHERE seq IN (${revisions.map(() => '?').join(',')})`,
+            revisions,
+            snapshot
+          )
+        : []
+      ).map(({ seq, token }) => [seq, token])
+    );
+    for (const query of queries) {
+      const previous = query.previous;
+      if (
+        !previous ||
+        !history.epoch ||
+        previous.epoch !== history.epoch ||
+        previous.revision > history.latest ||
+        (previous.revision === 0
+          ? previous.token !== '' || history.oldest > 1
+          : lineage.get(previous.revision) !== previous.token)
+      ) {
+        query.previous = undefined;
       }
     }
     const oldestCached = Math.min(
@@ -2392,13 +2503,36 @@ export class SmartStore {
       cold.push(query);
     }
     if (cold.length) {
-      const scan = () =>
-        this.scanDense(
+      const scan = async () => {
+        if (
+          this.compactNeighbors &&
+          this.compactEligible &&
+          history.epoch &&
+          (!history.latest || history.token) &&
+          Object.entries(filters).every(
+            ([key, value]) => value === undefined || key === 'mediaType'
+          )
+        ) {
+          const compact = await this.compactNeighbors.search(
+            cold.map(({ vector }) => vector),
+            filters.mediaType,
+            capacity,
+            {
+              epoch: history.epoch,
+              sequence: history.latest,
+              token: history.token ?? '',
+            },
+            nativeVoteBonuses
+          );
+          if (compact) return compact;
+        }
+        return this.scanDense(
           snapshot,
           cold.map(({ vector }) => vector),
           filters,
           capacity
         );
+      };
       const groups = await (fullScan ? fullScan(scan) : scan());
       cold.forEach((query, index) => {
         query.hits = groups[index];
@@ -2430,6 +2564,8 @@ export class SmartStore {
       this.neighbors.set(key, {
         revision: history.latest,
         hits,
+        epoch: history.epoch ?? '',
+        token: history.token ?? '',
         exhaustive: canBeExhaustive && hits.length < capacity,
       });
     }
@@ -2443,23 +2579,25 @@ export class SmartStore {
       this.neighborWrite = this.neighborWrite
         .then(() =>
           this.run(
-            `INSERT INTO smart_neighborhoods(key, revision, hits, exhaustive, used)
-         VALUES ${save.map(() => '(?, ?, ?, ?, ?)').join(', ')}
+            `INSERT INTO smart_neighborhoods_v2(key, revision, hits, exhaustive, used, epoch, token)
+         VALUES ${save.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ')}
          ON CONFLICT(key) DO UPDATE SET revision = excluded.revision, hits = excluded.hits,
-           exhaustive = excluded.exhaustive, used = excluded.used
-         WHERE excluded.revision >= smart_neighborhoods.revision`,
+           exhaustive = excluded.exhaustive, used = excluded.used, epoch=excluded.epoch, token=excluded.token
+         WHERE excluded.epoch != smart_neighborhoods_v2.epoch OR excluded.revision >= smart_neighborhoods_v2.revision`,
             save.flatMap(({ diskKey, hits, canBeExhaustive }) => [
               diskKey,
               history.latest,
               JSON.stringify(hits!.map(({ id, score }) => [id, score])),
               Number(canBeExhaustive && hits!.length < capacity),
               used,
+              history.epoch ?? '',
+              history.token ?? '',
             ])
           )
         )
         .then(() =>
-          this.run(`DELETE FROM smart_neighborhoods WHERE key IN (
-          SELECT key FROM smart_neighborhoods ORDER BY used DESC, key LIMIT -1 OFFSET ${diskNeighborhoods}
+          this.run(`DELETE FROM smart_neighborhoods_v2 WHERE key IN (
+          SELECT key FROM smart_neighborhoods_v2 ORDER BY used DESC, key LIMIT -1 OFFSET ${diskNeighborhoods}
         )`)
         )
         .catch(() => undefined);
@@ -2473,6 +2611,7 @@ export class SmartStore {
     await this.relatedMetadataTask;
     await Promise.all(this.activeSearches);
     await this.neighborWrite;
+    await this.compactNeighbors?.close();
     const idle = this.idleDenseReader;
     this.idleDenseReader = undefined;
     await Promise.all([

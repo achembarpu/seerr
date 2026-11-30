@@ -2559,16 +2559,14 @@ export class SmartSearchService {
     });
 
     const negative = dismissed.slice(0, 12);
-    const candidateVectors = await this.candidateVectors(
-      store,
-      pools,
-      negative
-    ).catch(() => {
-      complete = false;
-      return new Map<string, Buffer>();
-    });
+    const [candidateVectors, hydrated] = await Promise.all([
+      this.candidateVectors(store, pools, negative).catch(() => {
+        complete = false;
+        return new Map<string, Buffer>();
+      }),
+      this.hydrateRecommendationPools(store, pools),
+    ]);
     const negativeVectors = this.dismissedVectors(candidateVectors, negative);
-    const hydrated = await this.hydrateRecommendationPools(store, pools);
     return {
       take: createRecommendationRanker(
         hydrated.pools,
