@@ -238,3 +238,145 @@ it('does not rewrite embeddings for metadata-only updates', async () => {
     await store.close();
   }
 });
+
+it('chooses a selective language lookup without copying vectors into its indexes', async () => {
+  const store = new SmartStore(':memory:');
+  try {
+    await store.initialize();
+    await store.upsert(document('1'), quantize([1, 0]));
+    const internal = store as unknown as {
+      db: sqlite3.Database;
+      lexicalTotal: number;
+      run: (sql: string) => Promise<unknown>;
+      all: <T>(sql: string) => Promise<T[]>;
+      languageScanIndex: (
+        db: sqlite3.Database,
+        filters: Record<string, unknown>
+      ) => Promise<string>;
+    };
+    for (const index of [
+      'smart_vector_language',
+      'smart_vector_language_votes',
+      'smart_document_language',
+    ]) {
+      const columns = await internal.all<{ name: string | null }>(
+        `PRAGMA index_xinfo(${index})`
+      );
+      assert.ok(!columns.some(({ name }) => name === 'vector'));
+    }
+    // Populate a common language above the planning cutoff without adding
+    // embeddings to any lookup index.
+    await internal.run(`WITH RECURSIVE n(value) AS (
+      VALUES(1) UNION ALL SELECT value+1 FROM n WHERE value < 50001
+    ) INSERT INTO smart_vectors(id, vector, voteCount, mediaType, language, year, voteAverage, genres)
+      SELECT value+1000, X'0100', 100, 'movie', 'bulk', 2020, 7, '[]' FROM n`);
+    internal.lexicalTotal = 1_000_000;
+    assert.equal(
+      await internal.languageScanIndex(internal.db, { language: 'en' }),
+      'INDEXED BY smart_vector_language'
+    );
+    assert.equal(
+      await internal.languageScanIndex(internal.db, {
+        language: 'en',
+        minVotes: 10,
+      }),
+      'INDEXED BY smart_vector_language_votes'
+    );
+    assert.equal(
+      await internal.languageScanIndex(internal.db, { language: 'bulk' }),
+      'NOT INDEXED'
+    );
+    assert.equal(
+      await internal.languageScanIndex(internal.db, {
+        language: 'bulk',
+        minVotes: 10,
+      }),
+      'NOT INDEXED'
+    );
+    assert.equal(await internal.languageScanIndex(internal.db, {}), '');
+  } finally {
+    await store.close();
+  }
+});
+
+it(
+  'keeps one snapshot when an indexed language changes during a parallel search',
+  { skip: !process.env.SEERR_TEST_VECTOR_EXTENSION },
+  async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'language-race-'));
+    const filename = path.join(directory, 'index.sqlite3');
+    const store = new SmartStore(
+      filename,
+      process.env.SEERR_TEST_VECTOR_EXTENSION
+    );
+    let other: SmartStore | undefined;
+    try {
+      await store.initialize();
+      await store.upsert(document('1'), quantize([1, 0]));
+      await store.upsert(document('2'), quantize([0, 1]));
+      const internal = store as unknown as {
+        lexicalTotal: number;
+        all: <T>(
+          sql: string,
+          params?: (string | number | Buffer)[],
+          db?: sqlite3.Database
+        ) => Promise<T[]>;
+        scanParallel: (...args: unknown[]) => Promise<unknown>;
+      };
+      internal.lexicalTotal = 100_000;
+      const vector = quantize([1, 0]);
+      const before = await store.searchMany(
+        [vector],
+        { language: 'en', minVotes: 10 },
+        2
+      );
+      other = new SmartStore(filename);
+      const all = internal.all.bind(store);
+      const parallel = internal.scanParallel.bind(store);
+      let updated = false;
+      let usedParallel = true;
+      internal.all = async <T>(
+        sql: string,
+        params?: (string | number | Buffer)[],
+        db?: sqlite3.Database
+      ) => {
+        const rows = await all<T>(sql, params, db);
+        if (!updated && sql.includes("key='compactEpoch'") && db) {
+          updated = true;
+          await other!.upsert(
+            { ...document('1'), title: 'Changed', originalLanguage: 'fr' },
+            quantize([-1, 0])
+          );
+        }
+        return rows;
+      };
+      internal.scanParallel = async (...args) => {
+        const result = await parallel(...args);
+        usedParallel = !!result;
+        return result;
+      };
+      internal.lexicalTotal = 100_000;
+      const during = await store.searchMany(
+        [vector],
+        { language: 'en', minVotes: 10 },
+        2
+      );
+      assert.ok(updated);
+      assert.equal(usedParallel, false);
+      assert.deepEqual(during, before);
+      const after = await store.searchMany(
+        [vector],
+        { language: 'en', minVotes: 10 },
+        2
+      );
+      assert.deepEqual(
+        after[0].map(({ document }) => document.sourceId),
+        ['2']
+      );
+    } finally {
+      await other?.close();
+      await store.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);

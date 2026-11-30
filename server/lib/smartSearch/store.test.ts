@@ -940,6 +940,74 @@ it('indexes lexical metadata without changing embeddings, and keeps it updated',
   }
 });
 
+it('finds language-filtered text matches even when a title has no embedding', async () => {
+  const store = new SmartStore(':memory:');
+  try {
+    await store.initialize();
+    const vector = quantize([1, 0]);
+    await store.upsertBatch([
+      {
+        document: doc('1', {
+          originalLanguage: 'ko',
+          overview: 'A murder mystery',
+        }),
+        vector,
+      },
+      {
+        document: doc('2', {
+          originalLanguage: 'ko',
+          overview: 'A murder mystery',
+          voteCount: 5,
+        }),
+        vector,
+      },
+      {
+        document: doc('3', {
+          originalLanguage: 'ja',
+          overview: 'A murder mystery',
+        }),
+        vector,
+      },
+      {
+        document: doc('4', {
+          originalLanguage: 'ko',
+          overview: 'A murder mystery',
+          genreIds: [35],
+        }),
+        vector,
+      },
+    ]);
+    const internal = store as unknown as VersionTestInternals;
+    await internal.run(
+      "DELETE FROM smart_vectors WHERE id = (SELECT id FROM smart_documents WHERE sourceId = '1')"
+    );
+    const ids = (results: Awaited<ReturnType<SmartStore['searchLexical']>>) =>
+      results.map(({ document }) => document.sourceId);
+    assert.deepEqual(
+      ids(await store.searchLexical('murder', { language: 'ko' })),
+      ['1', '2', '4']
+    );
+    assert.deepEqual(
+      ids(
+        await store.searchLexical('murder', {
+          language: 'ko',
+          minVotes: 10,
+          genre: 12,
+        })
+      ),
+      ['1']
+    );
+    assert.deepEqual(
+      ids(
+        await store.searchLexical('murder', { language: 'ja', minVotes: 100 })
+      ),
+      ['3']
+    );
+  } finally {
+    await store.close();
+  }
+});
+
 it('uses covering metadata for selective lexical search with the same filter and tie order', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'smart-fts-cover-'));
   const filename = path.join(directory, 'store.sqlite3');
