@@ -106,6 +106,7 @@ type NeighborPool = {
 };
 const neighborReserve = 24;
 const vectorPartitions = 6;
+const languageIndexMaxCandidates = 50_000;
 const diskNeighborhoods = 128;
 const diskNeighborKey = (key: string) =>
   createHash('sha256').update('neighbors-v1:').update(key).digest('hex');
@@ -444,6 +445,17 @@ export class SmartStore {
     );
     await this.installVectorTable();
     await this.compactDatabase();
+    // These indexes contain metadata and row IDs only; vectors remain stored
+    // exactly once in smart_vectors.
+    await this.run(
+      'CREATE INDEX IF NOT EXISTS smart_vector_language ON smart_vectors(language, id)'
+    );
+    await this.run(
+      'CREATE INDEX IF NOT EXISTS smart_vector_language_votes ON smart_vectors(language, voteCount, id)'
+    );
+    await this.run(
+      'CREATE INDEX IF NOT EXISTS smart_document_language ON smart_documents(language, id, voteCount)'
+    );
     await this.run(
       'CREATE TABLE IF NOT EXISTS smart_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)'
     );
@@ -893,7 +905,24 @@ export class SmartStore {
     // from the covering index. Broad FTS matches then avoid random lookups
     // into full document rows just to reject them on metadata.
     const useCover =
-      this.relatedMetadataAvailable && (filters.minVotes ?? 0) >= 100;
+      !filters.language &&
+      this.relatedMetadataAvailable &&
+      (filters.minVotes ?? 0) >= 100;
+    // Test language and vote eligibility using a small covering index before
+    // reading document bodies. Unlike the vector table, this also includes
+    // titles whose embeddings have not been generated yet.
+    const languageMatch = filters.language
+      ? `EXISTS (SELECT 1 FROM smart_documents eligible INDEXED BY smart_document_language
+          WHERE eligible.language = ? AND eligible.id = smart_fts.rowid${
+            filters.minVotes !== undefined ? ' AND eligible.voteCount >= ?' : ''
+          })`
+      : undefined;
+    const languageValues = languageMatch
+      ? [
+          filters.language!,
+          ...(filters.minVotes !== undefined ? [filters.minVotes] : []),
+        ]
+      : [];
     const expression = ftsTerms(words);
     // FTS ranking can be expensive for broad terms. Isolate it so it cannot
     // delay indexing or the dense search's document-version checks.
@@ -913,7 +942,7 @@ export class SmartStore {
         : clauses.length
           ? `SELECT d.document, smart_fts.rank AS rank
           FROM smart_fts CROSS JOIN smart_documents d ON d.id=smart_fts.rowid
-          WHERE ${[match, ...clauses].join(' AND ')} ORDER BY smart_fts.rank LIMIT ?`
+          WHERE ${[match, ...(languageMatch ? [languageMatch] : []), ...clauses].join(' AND ')} ORDER BY smart_fts.rank LIMIT ?`
           : `WITH ranked AS MATERIALIZED (
               SELECT rowid AS id, bm25(smart_fts, 3.0, 1.0) AS score
               FROM smart_fts WHERE smart_fts MATCH ?
@@ -924,7 +953,7 @@ export class SmartStore {
             ORDER BY r.score, r.id`,
       useCover
         ? [...values, expression, limit]
-        : [expression, ...values, limit],
+        : [expression, ...languageValues, ...values, limit],
       signal
     );
     signal?.throwIfAborted();
@@ -2025,6 +2054,7 @@ export class SmartStore {
   private async scanParallel(
     snapshot: sqlite3.Database,
     vectors: readonly Buffer[],
+    scanIndex: string,
     conditions: string[],
     params: (string | number)[],
     limit: number,
@@ -2111,7 +2141,7 @@ export class SmartStore {
           async (reader, index) =>
             (
               await this.all<{ hits: Buffer | null }>(
-                `SELECT seerr_top_batch(?, ?, ?, vector, voteCount, id, ?) AS hits FROM smart_vectors WHERE id > ? AND id <= ?${conditions.length ? ` AND ${conditions.join(' AND ')}` : ''}`,
+                `SELECT seerr_top_batch(?, ?, ?, vector, voteCount, id, ?) AS hits FROM smart_vectors ${scanIndex} WHERE id > ? AND id <= ?${conditions.length ? ` AND ${conditions.join(' AND ')}` : ''}`,
                 [
                   query,
                   vectors[0].length,
@@ -2426,6 +2456,37 @@ export class SmartStore {
       return await this.loadDenseDocuments(hits, snapshot);
     }, true);
   }
+
+  /** Avoid random vector lookups when a language covers much of the catalog. */
+  private async languageScanIndex(
+    snapshot: sqlite3.Database,
+    filters: SmartFilters,
+    signal?: AbortSignal
+  ): Promise<string> {
+    if (!filters.language) return '';
+    signal?.throwIfAborted();
+    const voteFloor =
+      filters.minVotes !== undefined &&
+      Number.isFinite(filters.minVotes) &&
+      filters.minVotes > 0;
+    const index = voteFloor
+      ? 'smart_vector_language_votes'
+      : 'smart_vector_language';
+    // This bounded, covering lookup is a plan choice only. It never limits
+    // candidates, and it runs in the same source snapshot as the vector scan.
+    const cutoff = Math.min(
+      languageIndexMaxCandidates,
+      Math.max(1000, Math.floor(this.lexicalTotal / 10))
+    );
+    const matches = await this.all<{ over: number }>(
+      `SELECT 1 AS over FROM smart_vectors INDEXED BY ${index} WHERE language = ?${voteFloor ? ' AND voteCount >= ?' : ''} LIMIT 1 OFFSET ?`,
+      [filters.language, ...(voteFloor ? [filters.minVotes!] : []), cutoff],
+      snapshot
+    );
+    signal?.throwIfAborted();
+    return matches.length ? 'NOT INDEXED' : `INDEXED BY ${index}`;
+  }
+
   private async scanDense(
     snapshot: sqlite3.Database,
     vectors: readonly Buffer[],
@@ -2478,11 +2539,15 @@ export class SmartStore {
       conditions.push('id IN (SELECT value FROM json_each(?))');
       params.push(JSON.stringify([...ids]));
     }
+    const scanIndex = ids
+      ? ''
+      : await this.languageScanIndex(snapshot, filters, signal);
     if (!transient) {
       if (!ids) {
         const parallel = await this.scanParallel(
           snapshot,
           vectors,
+          scanIndex,
           conditions.slice(1),
           params,
           limit,
@@ -2493,7 +2558,7 @@ export class SmartStore {
       const native = await this.nativeSearch(
         snapshot,
         vectors,
-        '',
+        scanIndex,
         conditions,
         params,
         limit,
@@ -2517,7 +2582,7 @@ export class SmartStore {
       const rows = await this.all<
         Pick<Row, 'id' | 'vector' | 'voteCount'> & { document?: string }
       >(
-        `SELECT id, vector, voteCount${transient ? ', (SELECT document FROM smart_documents WHERE id=smart_vectors.id) AS document' : ''} FROM smart_vectors WHERE ${conditions.join(' AND ')} ORDER BY id LIMIT 1024`,
+        `SELECT id, vector, voteCount${transient ? ', (SELECT document FROM smart_documents WHERE id=smart_vectors.id) AS document' : ''} FROM smart_vectors ${scanIndex} WHERE ${conditions.join(' AND ')} ORDER BY id LIMIT 1024`,
         [after, ...params],
         snapshot
       );
