@@ -97,6 +97,43 @@ it('passes structured filters through the validated smart search endpoint', asyn
     .expect(400);
 });
 
+it('infers query filters, honors explicit filters, and allows removing them', async () => {
+  await request(app)
+    .get('/api/v1/search/smart')
+    .query({ query: 'cozy animated movie' })
+    .expect(200);
+  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.mediaType, 'movie');
+  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.genre, 16);
+  await request(app)
+    .get('/api/v1/search/smart')
+    .query({ query: 'cozy animated movie', mediaType: 'tv', genre: 18 })
+    .expect(200);
+  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.mediaType, 'tv');
+  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.genre, 18);
+  await request(app)
+    .get('/api/v1/search/smart')
+    .query({ query: 'cozy animated movie', inferMediaType: 'false' })
+    .expect(200);
+  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.mediaType, undefined);
+  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.genre, 16);
+  await request(app)
+    .get('/api/v1/search/smart')
+    .query({ query: 'cozy animated movie', inferGenre: 'false' })
+    .expect(200);
+  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.mediaType, 'movie');
+  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.genre, undefined);
+  await request(app)
+    .get('/api/v1/search/smart')
+    .query({
+      query: 'cozy animated movie',
+      inferMediaType: 'false',
+      inferGenre: 'false',
+    })
+    .expect(200);
+  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.mediaType, undefined);
+  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.genre, undefined);
+});
+
 it('serves a valid paginated response for similar-title sliders', async () => {
   const response = await request(app)
     .get('/api/v1/search/smart/similar')

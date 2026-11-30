@@ -14,6 +14,7 @@ import {
   SparklesIcon,
 } from '@heroicons/react/24/outline';
 import { MediaStatus } from '@server/constants/media';
+import { inferSearchIntent } from '@server/lib/smartSearch/queryIntent';
 import axios from 'axios';
 import { useRouter } from 'next/router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -43,6 +44,11 @@ const messages = defineMessages('components.Search', {
   descriptionUnavailable: 'Description search is temporarily unavailable.',
   smartLoading: 'The search index is still getting ready.',
   smartSearching: 'Searching descriptions…',
+  inferredMovie: 'Movies',
+  inferredSeries: 'Series',
+  inferredAnimation: 'Animation',
+  inferredFilters: 'Interpreted as:',
+  removeInferredFilter: 'Remove inferred filter: {filter}',
   imdbAttribution:
     'Information courtesy of IMDb (https://www.imdb.com). Used with permission.',
 });
@@ -141,6 +147,25 @@ const SearchResults = ({
   const intl = useIntl();
   const { hasPermission } = useUser();
   const [matchLimit, setMatchLimit] = useState(resultsPerPage);
+  const [disabledIntent, setDisabledIntent] = useState<{
+    query: string;
+    mediaType?: boolean;
+    genre?: boolean;
+  }>({ query: '' });
+  const disabled = disabledIntent.query === query ? disabledIntent : { query };
+  const intent = smartEnabled ? inferSearchIntent(query) : {};
+  const inferredType =
+    !filters.type && !disabled.mediaType ? intent.mediaType : undefined;
+  const inferredGenre =
+    !filters.genre && !disabled.genre ? intent.genre : undefined;
+  const effectiveFilters = useMemo(
+    () => ({
+      ...filters,
+      type: filters.type || inferredType || '',
+      genre: filters.genre || (inferredGenre ? String(inferredGenre) : ''),
+    }),
+    [filters, inferredType, inferredGenre]
+  );
   const directLookup = isDirectLookup(query);
 
   const {
@@ -189,9 +214,9 @@ const SearchResults = ({
         query,
         visible(titles),
         visible(fuzzy?.results ?? []),
-        filters
+        effectiveFilters
       ),
-    [query, titles, fuzzy?.results, filters, visible]
+    [query, titles, fuzzy?.results, effectiveFilters, visible]
   );
   const titlesLoading =
     (isLoadingInitialData && !firstResultData) || fuzzyLoading;
@@ -206,6 +231,8 @@ const SearchResults = ({
     genre: filters.genre,
   }))
     if (value) params.set(key, value);
+  if (disabled.mediaType) params.set('inferMediaType', 'false');
+  if (disabled.genre) params.set('inferGenre', 'false');
   const descriptionKey = smartEnabled
     ? `/api/v1/search/smart?${serializeSmartSearchParams(params)}`
     : null;
@@ -221,9 +248,9 @@ const SearchResults = ({
   const matches = useMemo(
     () =>
       descriptions.length
-        ? mergeSearchResults(ranked, descriptions, filters)
+        ? mergeSearchResults(ranked, descriptions, effectiveFilters)
         : ranked.map(({ item }) => item),
-    [ranked, descriptions, filters]
+    [ranked, descriptions, effectiveFilters]
   );
   const shownTitles = matches.slice(
     0,
@@ -255,6 +282,41 @@ const SearchResults = ({
           </p>
         )}
       </div>
+      {(inferredType || inferredGenre) && (
+        <div className="mb-3 flex flex-wrap gap-2">
+          <span className="self-center text-sm text-gray-400">
+            {intl.formatMessage(messages.inferredFilters)}
+          </span>
+          {[
+            inferredType && {
+              key: 'mediaType' as const,
+              label: intl.formatMessage(
+                inferredType === 'movie'
+                  ? messages.inferredMovie
+                  : messages.inferredSeries
+              ),
+            },
+            inferredGenre && {
+              key: 'genre' as const,
+              label: intl.formatMessage(messages.inferredAnimation),
+            },
+          ]
+            .filter((item): item is NonNullable<typeof item> => !!item)
+            .map(({ key, label }) => (
+              <button
+                key={key}
+                type="button"
+                className="rounded-full bg-gray-700 px-3 py-1 text-sm text-gray-100 hover:bg-gray-600"
+                aria-label={intl.formatMessage(messages.removeInferredFilter, {
+                  filter: label,
+                })}
+                onClick={() => setDisabledIntent({ ...disabled, [key]: true })}
+              >
+                {label} ×
+              </button>
+            ))}
+        </div>
+      )}
       {(error || fuzzyError) && (
         <Alert type="warning">
           {intl.formatMessage(messages.titleUnavailable)}

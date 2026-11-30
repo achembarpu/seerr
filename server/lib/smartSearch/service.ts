@@ -1569,7 +1569,10 @@ export class SmartSearchService {
       (part) => part.isWordLike
     ).length;
     const rerankQuery =
-      wordCount > 0 && wordCount <= 4 && Array.from(query).length <= 60
+      wordCount > 0 &&
+      wordCount <= 4 &&
+      Array.from(query).length <= 60 &&
+      !/\b(?:movies?|films?|series|tv shows?)\b/iu.test(query)
         ? `A film or series about ${query}`
         : query;
     const budget = rerankLimit(maxRerankLimit);

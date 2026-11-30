@@ -1304,16 +1304,22 @@ it('gives short reranker queries media context without rewriting longer multilin
   };
   try {
     await service.search('space cats', {});
+    await service.search('cozy animated movie', {
+      mediaType: 'movie',
+      genre: 16,
+    });
     await service.search('a family travels through space to a new home', {});
     const japanese = '第二次世界大戦中に科学者が原子爆弾を開発する映画';
     await service.search(japanese, {});
     assert.deepEqual(seen, [
       'A film or series about space cats',
+      'cozy animated movie',
       'a family travels through space to a new home',
       japanese,
     ]);
     const original = [
       'space cats',
+      'cozy animated movie',
       'a family travels through space to a new home',
       japanese,
     ];

@@ -5755,6 +5755,14 @@ paths:
           name: mediaType
           schema: { type: string, enum: [movie, tv] }
         - in: query
+          name: inferMediaType
+          description: Set to false to suppress the media type inferred from the query.
+          schema: { type: string, enum: ['false'] }
+        - in: query
+          name: inferGenre
+          description: Set to false to suppress the genre inferred from the query.
+          schema: { type: string, enum: ['false'] }
+        - in: query
           name: originalLanguage
           schema: { type: string, maxLength: 20 }
         - in: query
