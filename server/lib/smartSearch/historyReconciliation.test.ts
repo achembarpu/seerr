@@ -164,6 +164,52 @@ it('rechecks consent immediately before each provider request', async () => {
   }
 });
 
+it('shares concurrent consent reads but checks again before the next fetch wave', async () => {
+  const titles = Array.from({ length: 8 }, (_, index) =>
+    watched(String(index + 1))
+  );
+  let reads = 0;
+  const fetched: string[] = [];
+  const indexed: string[] = [];
+  const history = new HistoryReconciliation({
+    async indexingUsers() {
+      return [7];
+    },
+    async indexableTitles() {
+      return ++reads < 3 ? titles : [];
+    },
+    onIndexingRevoked() {
+      return () => undefined;
+    },
+  });
+  try {
+    await history.run({
+      store: {
+        async existing() {
+          return new Map();
+        },
+      },
+      source: {
+        id: 'tmdb',
+        async fetchOne(_type, id) {
+          fetched.push(id);
+          return document(id);
+        },
+      },
+      async indexDocuments(_type, docs) {
+        indexed.push(...docs.map(({ sourceId }) => sourceId));
+      },
+      signal: new AbortController().signal,
+      interval: 0,
+    });
+    assert.equal(reads, 3);
+    assert.deepEqual(fetched, ['1', '2', '3', '4']);
+    assert.deepEqual(indexed, fetched);
+  } finally {
+    history.close();
+  }
+});
+
 it('continues a large opted-in history across bounded passes', async () => {
   const titles = Array.from({ length: 85 }, (_, i) => watched(String(i + 1)));
   const indexed = new Set<string>();
