@@ -977,10 +977,26 @@ it('finds language-filtered text matches even when a title has no embedding', as
         vector,
       },
     ]);
-    const internal = store as unknown as VersionTestInternals;
+    const internal = store as unknown as VersionTestInternals & {
+      readSearchRows: (
+        sql: string,
+        params: (string | number)[],
+        signal?: AbortSignal
+      ) => Promise<unknown[]>;
+    };
     await internal.run(
       "DELETE FROM smart_vectors WHERE id = (SELECT id FROM smart_documents WHERE sourceId = '1')"
     );
+    const readSearchRows = internal.readSearchRows.bind(store);
+    let plan: string[] = [];
+    internal.readSearchRows = async (sql, params, signal) => {
+      plan = (
+        (await internal.all(`EXPLAIN QUERY PLAN ${sql}`, params)) as {
+          detail: string;
+        }[]
+      ).map(({ detail }) => detail);
+      return readSearchRows(sql, params, signal);
+    };
     const ids = (results: Awaited<ReturnType<SmartStore['searchLexical']>>) =>
       results.map(({ document }) => document.sourceId);
     assert.deepEqual(
@@ -997,6 +1013,15 @@ it('finds language-filtered text matches even when a title has no embedding', as
       ),
       ['1']
     );
+    const eligible = plan.findIndex((detail) =>
+      detail.includes('SEARCH eligible')
+    );
+    const document = plan.findIndex((detail) => detail.includes('SEARCH d '));
+    assert.ok(
+      eligible >= 0 && document > eligible,
+      `Unexpected search plan: ${plan.join('; ')}`
+    );
+    assert.ok(plan[eligible].includes('smart_document_language'));
     assert.deepEqual(
       ids(
         await store.searchLexical('murder', { language: 'ja', minVotes: 100 })
