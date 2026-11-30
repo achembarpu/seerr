@@ -115,6 +115,24 @@ export class HistoryReconciliation {
           }
         }
         if (missing.length > batchSize) next = 30_000;
+        // A reconciliation wave checks several titles concurrently. Share only
+        // the in-flight consent read; the next wave checks the history again.
+        let pendingHistory: Promise<Set<string>> | undefined;
+        const currentHistory = () => {
+          if (pendingHistory) return pendingHistory;
+          const pending = this.history
+            .indexableTitles(userId)
+            .then(
+              (current) =>
+                new Set(current.map(({ type, id }) => `${type}:${id}`))
+            );
+          pendingHistory = pending;
+          const clear = () => {
+            if (pendingHistory === pending) pendingHistory = undefined;
+          };
+          void pending.then(clear, clear);
+          return pending;
+        };
         const guardedSource = {
           id: source.id,
           fetchOne: async (
@@ -123,10 +141,9 @@ export class HistoryReconciliation {
             requestSignal?: AbortSignal
           ) => {
             const title = { type, id };
-            const current = await this.history.indexableTitles(userId);
+            const current = await currentHistory();
             combined.throwIfAborted();
-            if (!current.some((item) => item.type === type && item.id === id))
-              return undefined;
+            if (!current.has(`${type}:${id}`)) return undefined;
             try {
               const document = await source.fetchOne(type, id, requestSignal);
               combined.throwIfAborted();
