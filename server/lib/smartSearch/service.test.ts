@@ -1492,6 +1492,104 @@ it('starts an idle reranker alongside retrieval without waiting for a model down
   }
 });
 
+it('keeps remote candidates and ranking unchanged when scoring overlaps retrieval', async () => {
+  const settings = getSettings().main;
+  const previousRerank = settings.smartSearchRerank;
+  const previousLive = settings.smartSearchLiveKeywords;
+  settings.smartSearchRerank = true;
+  settings.smartSearchLiveKeywords = true;
+  const engine = {
+    phase: 'ready' as const,
+    downloadBytes: 0,
+    downloadTotal: 1,
+    async start() {},
+    stop() {},
+    async embed() {
+      return [[1, 0]];
+    },
+  };
+  const remote = { ...document, sourceId: 'remote', title: 'Remote discovery' };
+  const source: MetadataSource = {
+    id: 'tmdb',
+    async fetchOne() {
+      return undefined;
+    },
+    async fetchPage() {
+      return { documents: [], totalPages: 0 };
+    },
+    async searchRelated() {
+      await delay(5);
+      return [remote];
+    },
+  };
+  const dense = Array.from({ length: 40 }, (_, index) => ({
+    document: {
+      ...document,
+      sourceId: String(index),
+      title: `Film ${index}`,
+      overview: `Story ${index}`,
+    },
+    score: 1 - index / 100,
+  }));
+  const create = (overlap: boolean) => {
+    const service = new SmartSearchService(() => true, engine, source);
+    const internal = service as unknown as {
+      open: () => Promise<{
+        searchLexical: () => Promise<unknown[]>;
+        searchKeywords: () => Promise<unknown[]>;
+      }>;
+      searchDense: () => Promise<typeof dense>;
+      preloadSearchRerank: () => Promise<void>;
+      reranker: {
+        phase: string;
+        activeDevice: string;
+        rerank: (query: string, docs: string[]) => Promise<number[]>;
+      };
+      idleTimer?: NodeJS.Timeout;
+      rerankerIdle?: NodeJS.Timeout;
+    };
+    internal.open = async () => ({
+      async searchLexical() {
+        await delay(10);
+        return [];
+      },
+      async searchKeywords() {
+        return [];
+      },
+    });
+    internal.searchDense = async () => dense;
+    internal.reranker = {
+      phase: 'ready',
+      activeDevice: 'MTL0',
+      async rerank(_query, docs) {
+        return docs.map((text) =>
+          text.includes('Remote discovery')
+            ? 0.99
+            : 0.7 - Number(/Film (\d+)/u.exec(text)?.[1] ?? 0) / 1000
+        );
+      },
+    };
+    if (!overlap) internal.preloadSearchRerank = async () => undefined;
+    return { service, internal };
+  };
+  const baseline = create(false);
+  const candidate = create(true);
+  try {
+    const query = 'a family discovers an ancient hidden island';
+    const expected = await baseline.service.search(query, {});
+    const actual = await candidate.service.search(query, {});
+    assert.deepEqual(actual, expected);
+    assert.ok(actual.some(({ document }) => document.sourceId === 'remote'));
+  } finally {
+    settings.smartSearchRerank = previousRerank;
+    settings.smartSearchLiveKeywords = previousLive;
+    for (const { internal } of [baseline, candidate]) {
+      if (internal.idleTimer) clearTimeout(internal.idleTimer);
+      if (internal.rerankerIdle) clearTimeout(internal.rerankerIdle);
+    }
+  }
+});
+
 it('blends reranking with initial retrieval so strong multilingual hits remain visible', async () => {
   const settings = getSettings().main;
   const originalRerank = settings.smartSearchRerank;
