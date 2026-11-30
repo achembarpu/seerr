@@ -175,6 +175,155 @@ it(
 );
 
 it(
+  'merges a behind compact index with source changes without a full scan',
+  { skip: !extension || endianness() !== 'LE' },
+  async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'compact-overlay-'));
+    const filename = path.join(directory, 'index.sqlite3');
+    const store = new SmartStore(filename, extension);
+    const compact = new CompactNeighbors(filename, extension!);
+    try {
+      await store.initialize();
+      await store.upsertBatch(
+        Array.from({ length: 100 }, (_, i) => ({
+          document: doc(i + 1, i % 4 ? 'movie' : 'tv'),
+          vector: quantize([1, (i + 1) / 100]),
+        }))
+      );
+      await compact.sync();
+      // Move rows both into and out of the shortlist, remove a row, and add
+      // one that did not exist in the compact generation.
+      await store.upsert({ ...doc(2), overview: 'Changed' }, quantize([0, 1]));
+      await store.upsert({ ...doc(80), overview: 'Changed' }, quantize([1, 0]));
+      await store.remove('tmdb', 'movie', '3');
+      await store.upsert(doc(101), quantize([1, 0.01]));
+      const vectors = [quantize([1, 0]), quantize([0.7, 0.3])];
+      const filters = { mediaType: 'movie' as const };
+      const expected = await store.searchMany(vectors, filters, 12);
+      const internal = store as unknown as {
+        compactNeighbors?: CompactNeighbors;
+        compactEligible: boolean;
+        scanDense: (...args: unknown[]) => Promise<unknown>;
+      };
+      internal.compactNeighbors = compact;
+      internal.compactEligible = true;
+      const scan = internal.scanDense.bind(store);
+      let fullScans = 0;
+      let targetedScans = 0;
+      internal.scanDense = async (...args) => {
+        if ((args[4] as { ids?: ReadonlySet<number> } | undefined)?.ids)
+          targetedScans++;
+        else fullScans++;
+        return scan(...args);
+      };
+      const actual = await store.searchNeighbors(vectors, filters, 12);
+      assert.deepEqual(actual, expected);
+      assert.equal(fullScans, 0);
+      assert.equal(targetedScans, 1);
+    } finally {
+      await compact.close();
+      await store.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
+
+it(
+  'merges a large update without overfetching or scanning the source catalog',
+  { skip: !extension || endianness() !== 'LE' },
+  async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'compact-bulk-'));
+    const filename = path.join(directory, 'index.sqlite3');
+    const store = new SmartStore(filename, extension);
+    const compact = new CompactNeighbors(filename, extension!);
+    try {
+      await store.initialize();
+      await store.upsertBatch(
+        Array.from({ length: 240 }, (_, i) => ({
+          document: doc(i + 1),
+          vector: quantize([1, (i + 1) / 240]),
+        }))
+      );
+      await compact.sync();
+      // Keep the old generation pinned while simulating a background refresh.
+      compact.schedule = () => undefined;
+      await store.upsertBatch(
+        Array.from({ length: 150 }, (_, i) => ({
+          document: { ...doc(i + 1), overview: 'Changed' },
+          vector: quantize([0, 1]),
+        }))
+      );
+      const vectors = [quantize([1, 0]), quantize([0, 1])];
+      const expected = await store.searchMany(vectors, {}, 25);
+      const internal = store as unknown as {
+        compactNeighbors?: CompactNeighbors;
+        compactEligible: boolean;
+        scanDense: (...args: unknown[]) => Promise<unknown>;
+      };
+      internal.compactNeighbors = compact;
+      internal.compactEligible = true;
+      const scan = internal.scanDense.bind(store);
+      let fullScans = 0;
+      internal.scanDense = async (...args) => {
+        if (!(args[4] as { ids?: ReadonlySet<number> } | undefined)?.ids)
+          fullScans++;
+        return scan(...args);
+      };
+      assert.deepEqual(await store.searchNeighbors(vectors, {}, 25), expected);
+      assert.equal(fullScans, 0);
+    } finally {
+      await compact.close();
+      await store.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
+
+it(
+  'rejects an overlay when a restored source has a different ancestor',
+  { skip: !extension || endianness() !== 'LE' },
+  async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'compact-fork-'));
+    const filename = path.join(directory, 'index.sqlite3');
+    const store = new SmartStore(filename, extension);
+    const compact = new CompactNeighbors(filename, extension!);
+    try {
+      await store.initialize();
+      await store.upsert(doc(1), quantize([1, 0]));
+      await store.upsert(doc(2), quantize([0, 1]));
+      await compact.sync();
+      const internal = store as unknown as {
+        compactNeighbors?: CompactNeighbors;
+        compactEligible: boolean;
+        run: (sql: string) => Promise<void>;
+        scanDense: (...args: unknown[]) => Promise<unknown>;
+      };
+      // Model a restored history which reused the old sequence but diverged.
+      await internal.run(`UPDATE smart_neighbor_lineage SET token='other history'
+        WHERE seq=(SELECT MAX(seq) FROM smart_neighbor_changes)`);
+      await store.upsert({ ...doc(2), overview: 'Changed' }, quantize([1, 0]));
+      const vector = quantize([1, 0]);
+      const expected = await store.searchMany([vector], {}, 2);
+      internal.compactNeighbors = compact;
+      internal.compactEligible = true;
+      const scan = internal.scanDense.bind(store);
+      let fullScans = 0;
+      internal.scanDense = async (...args) => {
+        if (!(args[4] as { ids?: ReadonlySet<number> } | undefined)?.ids)
+          fullScans++;
+        return scan(...args);
+      };
+      assert.deepEqual(await store.searchNeighbors([vector], {}, 2), expected);
+      assert.equal(fullScans, 1);
+    } finally {
+      await compact.close();
+      await store.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
+
+it(
   'rejects a compact generation after a restore reuses the same sequence',
   { skip: !extension || endianness() !== 'LE' },
   async () => {

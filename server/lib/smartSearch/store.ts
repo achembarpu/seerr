@@ -2513,6 +2513,7 @@ export class SmartStore {
             ([key, value]) => value === undefined || key === 'mediaType'
           )
         ) {
+          let changedIds: ReadonlySet<number> | undefined;
           const compact = await this.compactNeighbors.search(
             cold.map(({ vector }) => vector),
             filters.mediaType,
@@ -2522,9 +2523,46 @@ export class SmartStore {
               sequence: history.latest,
               token: history.token ?? '',
             },
-            nativeVoteBonuses
+            nativeVoteBonuses,
+            async (previous) => {
+              if (
+                previous.epoch !== history.epoch ||
+                previous.sequence >= history.latest ||
+                history.latest - previous.sequence > maxNeighborDelta ||
+                (previous.sequence === 0 &&
+                  (previous.token !== '' || history.oldest > 1))
+              )
+                return undefined;
+              if (previous.sequence > 0) {
+                const [ancestor] = await this.all<{ token: string }>(
+                  'SELECT token FROM smart_neighbor_lineage WHERE seq = ?',
+                  [previous.sequence],
+                  snapshot
+                );
+                if (ancestor?.token !== previous.token) return undefined;
+              }
+              const changes = await this.all<{ id: number }>(
+                'SELECT DISTINCT id FROM smart_neighbor_changes WHERE seq > ?',
+                [previous.sequence],
+                snapshot
+              );
+              changedIds = new Set(changes.map(({ id }) => id));
+              return changedIds;
+            }
           );
-          if (compact) return compact;
+          if (compact) {
+            if (!changedIds?.size) return compact;
+            const candidates = new Set(changedIds);
+            for (const group of compact)
+              for (const { id } of group) candidates.add(id);
+            return this.scanDense(
+              snapshot,
+              cold.map(({ vector }) => vector),
+              filters,
+              capacity,
+              { ids: candidates }
+            );
+          }
         }
         return this.scanDense(
           snapshot,
