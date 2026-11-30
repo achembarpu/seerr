@@ -7,6 +7,7 @@ type Hit = { id: number; score: number };
 type Meta = { epoch: string; sequence: number; token: string };
 const partitions = 4;
 const maxDelta = 4096;
+const maxOverfetch = 128;
 const applicationId = 0x53434e31;
 
 const connect = (filename: string, flags: number) =>
@@ -227,7 +228,10 @@ export class CompactNeighbors {
     type: SmartMediaType | undefined,
     limit: number,
     head: CompactHead,
-    bonuses: Buffer
+    bonuses: Buffer,
+    changesSince?: (
+      previous: CompactHead
+    ) => Promise<ReadonlySet<number> | undefined>
   ): Promise<Hit[][] | undefined> {
     if (
       this.closing ||
@@ -279,18 +283,37 @@ export class CompactNeighbors {
             )[0]
         )
       );
+      const generation = metadata[0];
       if (
+        !generation ||
         metadata.some(
           (m) =>
             !m ||
-            m.epoch !== head.epoch ||
-            m.sequence !== head.sequence ||
-            m.token !== head.token
+            m.epoch !== generation.epoch ||
+            m.sequence !== generation.sequence ||
+            m.token !== generation.token
         )
+      )
+        return undefined;
+      let changed: ReadonlySet<number> | undefined;
+      if (
+        generation.epoch !== head.epoch ||
+        generation.sequence !== head.sequence ||
+        generation.token !== head.token
       ) {
         this.schedule(0);
-        return undefined;
+        changed = await changesSince?.(generation);
+        if (!changed) return undefined;
       }
+      // Fetch enough extra candidates to cover every changed or deleted row.
+      // For a larger delta, exclude its IDs in SQLite instead of overfetching.
+      // The caller re-scores the changed rows against its source snapshot.
+      const excluded =
+        changed && changed.size > maxOverfetch
+          ? JSON.stringify([...changed])
+          : undefined;
+      const candidateLimit = limit + (excluded ? 0 : (changed?.size ?? 0));
+      if (candidateLimit > 1024) return undefined;
       const [max] = await all<{ id: number | null }>(
         dbs[0],
         'SELECT MAX(id) AS id FROM vectors'
@@ -305,15 +328,16 @@ export class CompactNeighbors {
               await all<{ hits: Buffer | null }>(
                 db,
                 `SELECT seerr_top_batch(?, ?, ?, vector, voteCount, id, ?) AS hits
-          FROM vectors WHERE id>? AND id<=?${type ? ' AND mediaType=?' : ''}`,
+          FROM vectors WHERE id>? AND id<=?${type ? ' AND mediaType=?' : ''}${excluded ? ' AND id NOT IN (SELECT value FROM json_each(?))' : ''}`,
                 [
                   query,
                   vectors[0].length,
-                  limit,
+                  candidateLimit,
                   bonuses,
                   Math.floor((max.id! * i) / partitions),
                   Math.floor((max.id! * (i + 1)) / partitions),
                   ...(type ? [type] : []),
+                  ...(excluded ? [excluded] : []),
                 ]
               )
             )[0]
@@ -330,7 +354,7 @@ export class CompactNeighbors {
             throw new Error('Invalid compact result');
           const count = hits.readUInt32LE(offset);
           offset += 4;
-          if (count > limit || offset + count * 16 > hits.length)
+          if (count > candidateLimit || offset + count * 16 > hits.length)
             throw new Error('Invalid compact result');
           for (let i = 0; i < count; i++) {
             const id = Number(hits.readBigInt64LE(offset));
@@ -338,8 +362,10 @@ export class CompactNeighbors {
             offset += 16;
             if (!Number.isSafeInteger(id) || !Number.isFinite(score))
               throw new Error('Invalid compact result');
-            group.push({ id, score });
-            ids.add(id);
+            if (!changed?.has(id)) {
+              group.push({ id, score });
+              ids.add(id);
+            }
           }
         }
         if (offset !== hits.length) throw new Error('Invalid compact result');
