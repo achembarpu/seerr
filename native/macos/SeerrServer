@@ -5,7 +5,7 @@ resources=$(CDPATH='' cd -- "$(dirname -- "$0")/../Resources" && pwd -P)
 : "${CONFIG_DIRECTORY:=${HOME}/Library/Application Support/Seerr}"
 : "${HOST:=127.0.0.1}"
 : "${PORT:=5055}"
-: "${UV_THREADPOOL_SIZE:=8}"
+: "${UV_THREADPOOL_SIZE:=12}"
 case "$CONFIG_DIRECTORY" in /*) ;; *) CONFIG_DIRECTORY="$PWD/$CONFIG_DIRECTORY" ;; esac
 export CONFIG_DIRECTORY HOST PORT UV_THREADPOOL_SIZE
 export NODE_ENV=production NEXT_TELEMETRY_DISABLED=1

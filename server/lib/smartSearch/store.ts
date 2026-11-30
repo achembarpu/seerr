@@ -3,9 +3,7 @@ import { createHash, randomUUID } from 'crypto';
 import { LRUCache } from 'lru-cache';
 import { endianness } from 'node:os';
 import sqlite3 from 'sqlite3';
-import { CompactNeighbors } from './compactNeighbors';
 import {
-  smartMediaTypes,
   type SmartDocument,
   type SmartFilters,
   type SmartMediaType,
@@ -107,6 +105,7 @@ type NeighborPool = {
   exhaustive: boolean;
 };
 const neighborReserve = 24;
+const vectorPartitions = 6;
 const diskNeighborhoods = 128;
 const diskNeighborKey = (key: string) =>
   createHash('sha256').update('neighbors-v1:').update(key).digest('hex');
@@ -272,10 +271,7 @@ export class SmartStore {
   private vectorExtensionLoaded = false;
   private nativeVoteRanking?: boolean;
   private nativeBatchRanking?: boolean;
-  private denseCoverAvailable = false;
   private denseReadAhead?: Promise<void>;
-  private compactNeighbors?: CompactNeighbors;
-  private compactEligible = false;
   private relatedMetadataAvailable = false;
   private relatedMetadataTask?: Promise<void>;
   private keywordTokenization: Promise<void> = Promise.resolve();
@@ -438,7 +434,7 @@ export class SmartStore {
     await this.run(`CREATE TABLE IF NOT EXISTS smart_documents (
       id INTEGER PRIMARY KEY, source TEXT NOT NULL, sourceId TEXT NOT NULL, mediaType TEXT NOT NULL,
       language TEXT NOT NULL, year INTEGER, voteAverage REAL NOT NULL, voteCount INTEGER NOT NULL,
-      genres TEXT NOT NULL, hash TEXT NOT NULL, vector BLOB NOT NULL, document TEXT NOT NULL,
+      genres TEXT NOT NULL, hash TEXT NOT NULL, document TEXT NOT NULL,
       UNIQUE(source, sourceId, mediaType))`);
     await this.run(
       'CREATE INDEX IF NOT EXISTS smart_filters ON smart_documents(mediaType, language, year)'
@@ -446,39 +442,14 @@ export class SmartStore {
     await this.run(
       'CREATE INDEX IF NOT EXISTS smart_original_language ON smart_documents(language)'
     );
-    if (this.vectorExtension) {
-      // Bulk native scans read just these columns. Keep the original scan
-      // path available if there is insufficient space for this extra index.
-      this.denseCoverAvailable = await this.run(
-        `CREATE INDEX IF NOT EXISTS smart_dense_cover ON smart_documents(
-          mediaType, language, id, vector, voteCount, year, voteAverage, genres)`
-      ).then(
-        () => true,
-        () => false
-      );
-      if (
-        this.denseCoverAvailable &&
-        process.platform === 'darwin' &&
-        !isTransientDatabase(this.filename)
-      ) {
-        // Overlap the bounded read with startup on a reader of its own. The
-        // first broad scan can share it without repeating the disk work.
-        this.denseReadAhead ??= this.read(async (reader) => {
-          if (await this.loadNativeReader(reader))
-            await this.readAheadDensePages(reader);
-        }).catch(() => undefined);
-      }
-    }
+    await this.installVectorTable();
+    await this.compactDatabase();
     await this.run(
       'CREATE TABLE IF NOT EXISTS smart_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)'
     );
     await this.run(
       'CREATE TABLE IF NOT EXISTS smart_neighbor_changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id INTEGER NOT NULL)'
     );
-    await this.run(`CREATE TABLE IF NOT EXISTS smart_neighborhoods (
-      key TEXT PRIMARY KEY, revision INTEGER NOT NULL, hits TEXT NOT NULL,
-      exhaustive INTEGER NOT NULL, used INTEGER NOT NULL
-    )`);
     await this.run(`CREATE TABLE IF NOT EXISTS smart_neighborhoods_v2 (
       key TEXT PRIMARY KEY, revision INTEGER NOT NULL, hits TEXT NOT NULL,
       exhaustive INTEGER NOT NULL, used INTEGER NOT NULL, epoch TEXT NOT NULL, token TEXT NOT NULL
@@ -500,6 +471,7 @@ export class SmartStore {
     }
     await this.installNeighborUpdateTrigger();
     await this.installNeighborLineage();
+    await this.installVectorIngest();
     await this.run(
       `CREATE VIRTUAL TABLE IF NOT EXISTS smart_fts USING fts5(title, overview, columnsize=1, tokenize='unicode61 remove_diacritics 2')`
     );
@@ -557,17 +529,13 @@ export class SmartStore {
     this.resumeLexical();
     if (
       this.vectorExtension &&
-      littleEndian &&
+      process.platform === 'darwin' &&
       !isTransientDatabase(this.filename)
     ) {
-      this.compactNeighbors = new CompactNeighbors(
-        this.filename,
-        this.vectorExtension
-      );
-      if (this.lexicalTotal >= 100_000) {
-        this.compactEligible = true;
-        this.compactNeighbors.schedule(1000);
-      }
+      this.denseReadAhead ??= this.read(async (reader) => {
+        if (await this.loadNativeReader(reader))
+          await this.readAheadDensePages(reader);
+      }).catch(() => undefined);
     }
     return this.lexicalTotal;
   }
@@ -597,6 +565,120 @@ export class SmartStore {
     } finally {
       if (separate) await this.closeConnection(writer);
     }
+  }
+
+  /** Move existing embeddings once, without regenerating them. */
+  private async installVectorTable(): Promise<void> {
+    const columns = await this.all<{ name: string }>(
+      'PRAGMA table_info(smart_documents)'
+    );
+    if (!columns.some(({ name }) => name === 'vector')) {
+      const [{ exists }] = await this.all<{ exists: number }>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='smart_vectors') AS 'exists'"
+      );
+      if (exists) return;
+      const [{ n }] = await this.all<{ n: number }>(
+        'SELECT count(*) AS n FROM smart_documents'
+      );
+      if (n)
+        throw new Error('Missing vector table in an existing search index');
+      await this.run(`CREATE TABLE smart_vectors (
+        id INTEGER PRIMARY KEY, vector BLOB NOT NULL, voteCount REAL NOT NULL,
+        mediaType TEXT NOT NULL, language TEXT NOT NULL, year INTEGER,
+        voteAverage REAL NOT NULL, genres TEXT NOT NULL
+      )`);
+      return;
+    }
+    try {
+      await new Promise<void>((resolve, reject) =>
+        this.db.exec(
+          `BEGIN IMMEDIATE;
+          DROP INDEX IF EXISTS smart_dense_cover;
+          DROP TABLE IF EXISTS smart_neighborhoods;
+          DROP TRIGGER IF EXISTS smart_neighbors_update;
+          CREATE TABLE smart_vectors (
+            id INTEGER PRIMARY KEY, vector BLOB NOT NULL, voteCount REAL NOT NULL,
+            mediaType TEXT NOT NULL, language TEXT NOT NULL, year INTEGER,
+            voteAverage REAL NOT NULL, genres TEXT NOT NULL
+          );
+          INSERT INTO smart_vectors(id, vector, voteCount, mediaType, language, year, voteAverage, genres)
+            SELECT id, vector, voteCount, mediaType, language, year, voteAverage, genres FROM smart_documents ORDER BY id;
+          ALTER TABLE smart_documents DROP COLUMN vector;
+          COMMIT;`,
+          (error) => (error ? reject(error) : resolve())
+        )
+      );
+    } catch (error) {
+      await this.run('ROLLBACK').catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Pack the one vector table once, including after an interrupted upgrade. */
+  private async compactDatabase(): Promise<void> {
+    if (isTransientDatabase(this.filename)) return;
+    const [{ page_size }] = await this.all<{ page_size: number }>(
+      'PRAGMA page_size'
+    );
+    if (page_size === 32768) return;
+    const [{ journal_mode }] = await this.all<{ journal_mode: string }>(
+      'PRAGMA journal_mode=DELETE'
+    );
+    if (journal_mode !== 'delete')
+      throw new Error('Cannot compact a search database that is in use');
+    try {
+      await this.run('PRAGMA page_size=32768');
+      await this.run('VACUUM');
+    } finally {
+      await this.all('PRAGMA journal_mode=WAL');
+    }
+  }
+
+  /** A single INSERT updates the document and its only vector atomically. */
+  private async installVectorIngest(): Promise<void> {
+    await this.run(`CREATE TABLE IF NOT EXISTS smart_vector_inputs (
+      source TEXT NOT NULL, sourceId TEXT NOT NULL, mediaType TEXT NOT NULL,
+      language TEXT NOT NULL, year INTEGER, voteAverage REAL NOT NULL, voteCount REAL NOT NULL,
+      genres TEXT NOT NULL, hash TEXT NOT NULL, vector BLOB NOT NULL, document TEXT NOT NULL
+    )`);
+    await this.run(`CREATE TRIGGER IF NOT EXISTS smart_vector_inputs_insert
+      AFTER INSERT ON smart_vector_inputs BEGIN
+        INSERT INTO smart_documents(source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, document)
+          VALUES (new.source, new.sourceId, new.mediaType, new.language, new.year, new.voteAverage, new.voteCount, new.genres, new.hash, new.document)
+          ON CONFLICT(source, sourceId, mediaType) DO NOTHING;
+        INSERT INTO smart_vectors(id, vector, voteCount, mediaType, language, year, voteAverage, genres)
+          SELECT d.id, new.vector, new.voteCount, new.mediaType, new.language, new.year, new.voteAverage, new.genres
+          FROM smart_documents d WHERE d.source = new.source AND d.sourceId = new.sourceId AND d.mediaType = new.mediaType
+          AND (NOT EXISTS (SELECT 1 FROM smart_vectors WHERE id = d.id)
+            OR d.hash != new.hash OR d.document != new.document
+            OR (json_type(new.document, '$.keywords') = 'array'
+              AND (SELECT keywords FROM smart_keywords WHERE rowid = d.id) IS NOT ${storedKeywords('new.document')}))
+          ON CONFLICT(id) DO UPDATE SET vector=excluded.vector, voteCount=excluded.voteCount,
+            mediaType=excluded.mediaType, language=excluded.language, year=excluded.year,
+            voteAverage=excluded.voteAverage, genres=excluded.genres
+          WHERE smart_vectors.vector IS NOT excluded.vector OR smart_vectors.voteCount IS NOT excluded.voteCount
+            OR smart_vectors.mediaType IS NOT excluded.mediaType OR smart_vectors.language IS NOT excluded.language
+            OR smart_vectors.year IS NOT excluded.year OR smart_vectors.voteAverage IS NOT excluded.voteAverage
+            OR smart_vectors.genres IS NOT excluded.genres;
+        UPDATE smart_documents SET language=new.language, year=new.year, voteAverage=new.voteAverage,
+          voteCount=new.voteCount, genres=new.genres, hash=new.hash, document=new.document
+          WHERE source=new.source AND sourceId=new.sourceId AND mediaType=new.mediaType
+          AND (hash != new.hash OR document != new.document
+            OR (json_type(new.document, '$.keywords') = 'array'
+              AND (SELECT keywords FROM smart_keywords WHERE rowid = smart_documents.id) IS NOT ${storedKeywords('new.document')}));
+        DELETE FROM smart_vector_inputs WHERE rowid = new.rowid;
+      END`);
+    await this.run(`CREATE TRIGGER IF NOT EXISTS smart_vectors_delete
+      AFTER DELETE ON smart_documents BEGIN
+        DELETE FROM smart_vectors WHERE id = old.id;
+      END`);
+    await this.run(`CREATE TRIGGER IF NOT EXISTS smart_vectors_update
+      AFTER UPDATE OF vector ON smart_vectors WHEN old.vector IS NOT new.vector BEGIN
+        INSERT INTO smart_neighbor_changes(id) VALUES (new.id);
+        DELETE FROM smart_neighbor_changes
+        WHERE seq <= last_insert_rowid() - ${neighborChangeRetention}
+        AND last_insert_rowid() % 256 = 0;
+      END`);
   }
 
   private async installNeighborLineage(): Promise<void> {
@@ -642,7 +724,7 @@ export class SmartStore {
         OR old.sourceId IS NOT new.sourceId OR old.mediaType IS NOT new.mediaType
         OR old.language IS NOT new.language OR old.year IS NOT new.year
         OR old.voteAverage IS NOT new.voteAverage OR old.voteCount IS NOT new.voteCount
-        OR old.genres IS NOT new.genres OR old.vector IS NOT new.vector
+        OR old.genres IS NOT new.genres
       BEGIN
         INSERT INTO smart_neighbor_changes(id) SELECT old.id WHERE old.id != new.id;
         INSERT INTO smart_neighbor_changes(id) VALUES (new.id);
@@ -810,15 +892,16 @@ export class SmartStore {
     // With a meaningful vote floor, preselect the small eligible ID set
     // from the covering index. Broad FTS matches then avoid random lookups
     // into full document rows just to reject them on metadata.
-    const useCover = this.denseCoverAvailable && (filters.minVotes ?? 0) >= 100;
+    const useCover =
+      this.relatedMetadataAvailable && (filters.minVotes ?? 0) >= 100;
     const expression = ftsTerms(words);
     // FTS ranking can be expensive for broad terms. Isolate it so it cannot
     // delay indexing or the dense search's document-version checks.
     const rows = await this.readSearchRows<{ document: string; rank: number }>(
       useCover
         ? `WITH allowed AS MATERIALIZED (
-            SELECT d.id FROM smart_documents d INDEXED BY smart_dense_cover
-            WHERE ${clauses.join(' AND ')}
+            SELECT d.id FROM smart_documents d INDEXED BY smart_related_metadata
+            WHERE d.voteCount >= ${minRelatedKeywordVotes} AND ${clauses.join(' AND ')}
           ), ranked AS MATERIALIZED (
             SELECT smart_fts.rowid AS id, smart_fts.rank AS rank
             FROM smart_fts CROSS JOIN allowed a ON a.id = smart_fts.rowid
@@ -1740,10 +1823,7 @@ export class SmartStore {
     this.activeDocumentWrites++;
     this.documentWriteEpoch++;
     try {
-      if (await write()) {
-        this.documentRevision++;
-        if (this.compactEligible) this.compactNeighbors?.schedule();
-      }
+      if (await write()) this.documentRevision++;
     } catch (error) {
       this.documentRevision++;
       throw error;
@@ -1762,7 +1842,7 @@ export class SmartStore {
       hash: string;
       vector: Buffer;
     }>(
-      `SELECT sourceId, hash, vector FROM smart_documents WHERE source = ? AND mediaType = ? AND sourceId IN (${ids.map(() => '?').join(',')})`,
+      `SELECT d.sourceId, d.hash, v.vector FROM smart_documents d JOIN smart_vectors v ON v.id = d.id WHERE d.source = ? AND d.mediaType = ? AND d.sourceId IN (${ids.map(() => '?').join(',')})`,
       [source, type, ...ids]
     );
     return new Map(
@@ -1776,10 +1856,24 @@ export class SmartStore {
     items: { document: SmartDocument; vector: Buffer; hash?: string }[]
   ): Promise<void> {
     if (!items.length) return;
-    const values = items
+    // The final occurrence wins, as with sequential SQLite upserts. Filtering
+    // unchanged rows before applying the batch must not discard that value.
+    const unique = [
+      ...new Map(
+        items.map((item) => [
+          JSON.stringify([
+            item.document.source,
+            item.document.mediaType,
+            item.document.sourceId,
+          ]),
+          item,
+        ])
+      ).values(),
+    ];
+    const values = unique
       .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .join(',');
-    const params = items.flatMap(({ document, vector, hash }) => [
+    const params = unique.flatMap(({ document, vector, hash }) => [
       document.source,
       document.sourceId,
       document.mediaType,
@@ -1794,12 +1888,14 @@ export class SmartStore {
     ]);
     await this.writeDocuments(() =>
       this.run(
-        `INSERT INTO smart_documents(source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, vector, document) VALUES ${values}
-      ON CONFLICT(source, sourceId, mediaType) DO UPDATE SET language=excluded.language, year=excluded.year, voteAverage=excluded.voteAverage, voteCount=excluded.voteCount, genres=excluded.genres, hash=excluded.hash, vector=excluded.vector, document=excluded.document
-      WHERE smart_documents.hash != excluded.hash OR smart_documents.document != excluded.document
-        OR (json_type(excluded.document, '$.keywords') = 'array'
-          AND (SELECT keywords FROM smart_keywords WHERE rowid = smart_documents.id)
-            IS NOT ${storedKeywords('excluded.document')})`,
+        `WITH incoming(source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, vector, document) AS (VALUES ${values})
+      INSERT INTO smart_vector_inputs(source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, vector, document)
+      SELECT i.* FROM incoming i LEFT JOIN smart_documents d
+        ON d.source=i.source AND d.sourceId=i.sourceId AND d.mediaType=i.mediaType
+      WHERE d.id IS NULL OR d.hash != i.hash OR d.document != i.document
+        OR (json_type(i.document, '$.keywords') = 'array'
+          AND (SELECT keywords FROM smart_keywords WHERE rowid = d.id)
+            IS NOT ${storedKeywords('i.document')})`,
         params
       )
     );
@@ -1841,10 +1937,6 @@ export class SmartStore {
         connection
       )
     )[0].n;
-    if (count >= 100_000 && this.compactNeighbors && !this.compactEligible) {
-      this.compactEligible = true;
-      this.compactNeighbors.schedule();
-    }
     return count;
   }
   async find(
@@ -1867,9 +1959,10 @@ export class SmartStore {
       keywords: string | null;
     }>(
       `WITH wanted(position, mediaType, sourceId) AS (VALUES ${seeds.map(() => '(?, ?, ?)').join(', ')})
-       SELECT w.position, d.document, d.vector, k.keywords
+       SELECT w.position, d.document, v.vector, k.keywords
        FROM wanted w CROSS JOIN smart_documents d
          ON d.source = ? AND d.mediaType = w.mediaType AND d.sourceId = w.sourceId
+       JOIN smart_vectors v ON v.id = d.id
        LEFT JOIN smart_keywords k ON k.rowid = d.id`,
       [...seeds.flatMap(({ type, id }, index) => [index, type, id]), source]
     );
@@ -1926,6 +2019,171 @@ export class SmartStore {
       [readMmapBytes, maxDenseReadAheadBytes],
       reader
     ).catch(() => undefined);
+  }
+
+  /** Scan independent ranges of the same SQLite snapshot in parallel. */
+  private async scanParallel(
+    snapshot: sqlite3.Database,
+    vectors: readonly Buffer[],
+    type: SmartMediaType | undefined,
+    limit: number,
+    signal?: AbortSignal
+  ): Promise<DenseHit[][] | undefined> {
+    if (
+      !this.vectorExtension ||
+      !littleEndian ||
+      this.lexicalTotal < 100_000 ||
+      !vectors.length ||
+      vectors.length > 8 ||
+      limit > 1024 ||
+      vectors.some((v) => !v.length || v.length !== vectors[0].length) ||
+      !(await this.loadNativeReader(snapshot))
+    )
+      return undefined;
+    const headQuery = `SELECT
+      (SELECT value FROM smart_state WHERE key='compactEpoch') AS epoch,
+      COALESCE((SELECT MAX(seq) FROM smart_neighbor_changes), 0) AS sequence,
+      COALESCE((SELECT token FROM smart_neighbor_lineage WHERE seq=(SELECT MAX(seq) FROM smart_neighbor_changes)), '') AS token`;
+    type Head = { epoch: string; sequence: number; token: string };
+    const [head] = await this.all<Head>(headQuery, [], snapshot);
+    const readers: sqlite3.Database[] = [];
+    const interrupt = () => readers.forEach((reader) => reader.interrupt());
+    signal?.addEventListener('abort', interrupt, { once: true });
+    const settle = async <T>(tasks: Promise<T>[]): Promise<T[]> => {
+      const results = await Promise.allSettled(tasks);
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed?.status === 'rejected') throw failed.reason;
+      return results.map(
+        (result) => (result as PromiseFulfilledResult<T>).value
+      );
+    };
+    try {
+      for (let i = 0; i < vectorPartitions; i++) {
+        const reader = await new Promise<sqlite3.Database>(
+          (resolve, reject) => {
+            const connection: sqlite3.Database = new sqlite3.Database(
+              this.filename,
+              sqlite3.OPEN_READONLY,
+              (error) => (error ? reject(error) : resolve(connection))
+            );
+          }
+        );
+        readers.push(reader);
+      }
+      await settle(
+        readers.map(async (reader) => {
+          await new Promise<void>((resolve, reject) =>
+            reader.loadExtension(this.vectorExtension!, (error) =>
+              error ? reject(error) : resolve()
+            )
+          );
+          await this.run(`PRAGMA mmap_size=${readMmapBytes}`, [], reader);
+          await this.run('BEGIN', [], reader);
+        })
+      );
+      const heads = await settle(
+        readers.map(
+          async (reader) => (await this.all<Head>(headQuery, [], reader))[0]
+        )
+      );
+      if (
+        !head?.epoch ||
+        heads.some(
+          (current) =>
+            !current ||
+            current.epoch !== head.epoch ||
+            current.sequence !== head.sequence ||
+            current.token !== head.token
+        )
+      )
+        return undefined;
+      const [{ id: maximum }] = await this.all<{ id: number | null }>(
+        'SELECT MAX(id) AS id FROM smart_vectors',
+        [],
+        readers[0]
+      );
+      if (maximum === null) return vectors.map(() => []);
+      if (!Number.isSafeInteger(maximum) || maximum < 0) return undefined;
+      const query = Buffer.concat(vectors);
+      const rows = await settle(
+        readers.map(
+          async (reader, index) =>
+            (
+              await this.all<{ hits: Buffer | null }>(
+                `SELECT seerr_top_batch(?, ?, ?, vector, voteCount, id, ?) AS hits FROM smart_vectors WHERE id > ? AND id <= ?${type ? ' AND mediaType = ?' : ''}`,
+                [
+                  query,
+                  vectors[0].length,
+                  limit,
+                  nativeVoteBonuses,
+                  Math.floor((maximum * index) / vectorPartitions),
+                  Math.floor((maximum * (index + 1)) / vectorPartitions),
+                  ...(type ? [type] : []),
+                ],
+                reader
+              )
+            )[0]
+        )
+      );
+      const groups: DenseHit[][] = vectors.map(() => []);
+      const ids = new Set<number>();
+      for (const { hits } of rows) {
+        if (!hits) continue;
+        let offset = 0;
+        for (const group of groups) {
+          if (offset + 4 > hits.length)
+            throw new Error('Invalid vector results');
+          const count = hits.readUInt32LE(offset);
+          offset += 4;
+          if (count > limit || offset + count * 16 > hits.length)
+            throw new Error('Invalid vector results');
+          for (let i = 0; i < count; i++) {
+            const id = Number(hits.readBigInt64LE(offset));
+            const score = hits.readDoubleLE(offset + 8);
+            offset += 16;
+            if (!Number.isSafeInteger(id) || !Number.isFinite(score))
+              throw new Error('Invalid vector results');
+            group.push({ id, score });
+            ids.add(id);
+          }
+        }
+        if (offset !== hits.length) throw new Error('Invalid vector results');
+      }
+      const bonuses = new Map<number, number>();
+      const values = [...ids];
+      for (let i = 0; i < values.length; i += 500) {
+        const batch = values.slice(i, i + 500);
+        const found = await this.all<{ id: number; bonus: number }>(
+          `SELECT id, seerr_votes(?, voteCount) AS bonus FROM smart_vectors WHERE id IN (${batch.map(() => '?').join(',')})`,
+          [nativeVoteBonuses, ...batch],
+          readers[0]
+        );
+        found.forEach(({ id, bonus }) => bonuses.set(id, bonus));
+      }
+      if (bonuses.size !== ids.size)
+        throw new Error('Missing vector candidates');
+      signal?.throwIfAborted();
+      return groups.map((group) =>
+        group
+          .sort(
+            (a, b) =>
+              b.score + bonuses.get(b.id)! - (a.score + bonuses.get(a.id)!) ||
+              a.id - b.id
+          )
+          .slice(0, limit)
+      );
+    } catch {
+      signal?.throwIfAborted();
+      return undefined;
+    } finally {
+      signal?.removeEventListener('abort', interrupt);
+      await Promise.all(
+        readers.map(async (reader) => {
+          await this.run('ROLLBACK', [], reader).catch(() => undefined);
+          await this.closeConnection(reader);
+        })
+      );
+    }
   }
 
   private async nativeSearch(
@@ -1990,7 +2248,7 @@ export class SmartStore {
       ) {
         const [{ hits }] = await this.all<{ hits: Buffer | null }>(
           `SELECT seerr_top_batch(?, ?, ?, vector, voteCount, id, ?) AS hits
-           FROM smart_documents ${scanIndex} WHERE ${conditions.join(' AND ')}`,
+           FROM smart_vectors ${scanIndex} WHERE ${conditions.join(' AND ')}`,
           [
             Buffer.concat(vectors),
             vectors[0].length,
@@ -2019,7 +2277,7 @@ export class SmartStore {
           : `seerr_top(?, ?, vector, seerr_votes(?, voteCount), id) AS hits${index}`
       );
       const [row] = await this.all<Record<string, Buffer | null>>(
-        `SELECT ${expressions.join(', ')} FROM smart_documents ${scanIndex} WHERE ${conditions.join(' AND ')}`,
+        `SELECT ${expressions.join(', ')} FROM smart_vectors ${scanIndex} WHERE ${conditions.join(' AND ')}`,
         [
           ...vectors.flatMap((vector) => [vector, limit, nativeVoteBonuses]),
           0,
@@ -2058,7 +2316,7 @@ export class SmartStore {
       const rows = await this.all<
         Pick<Row, 'id' | 'document'> & { vector?: Buffer }
       >(
-        `SELECT id, document${withVectors ? ', vector' : ''} FROM smart_documents WHERE id IN (${batch.map(() => '?').join(',')})`,
+        `SELECT d.id, d.document${withVectors ? ', v.vector' : ''} FROM smart_documents d${withVectors ? ' JOIN smart_vectors v ON v.id = d.id' : ''} WHERE d.id IN (${batch.map(() => '?').join(',')})`,
         batch,
         snapshot
       );
@@ -2220,34 +2478,33 @@ export class SmartStore {
       params.push(JSON.stringify([...ids]));
     }
     if (!transient) {
-      const useCover = this.denseCoverAvailable && !ids;
-      // mediaType precedes language in the covering index. Equality on the
-      // supported types lets SQLite seek directly to a selected language.
-      const restrictCoverTypes =
-        useCover && filters.language && !filters.mediaType;
+      if (
+        !ids &&
+        Object.entries(filters).every(
+          ([key, value]) => value === undefined || key === 'mediaType'
+        )
+      ) {
+        const parallel = await this.scanParallel(
+          snapshot,
+          vectors,
+          filters.mediaType,
+          limit,
+          signal
+        );
+        if (parallel) return parallel;
+      }
       const native = await this.nativeSearch(
         snapshot,
         vectors,
-        ids ? 'NOT INDEXED' : useCover ? 'INDEXED BY smart_dense_cover' : '',
-        restrictCoverTypes
-          ? [
-              ...conditions,
-              `mediaType IN (${smartMediaTypes.map(() => '?').join(',')})`,
-            ]
-          : conditions,
-        restrictCoverTypes ? [...params, ...smartMediaTypes] : params,
+        '',
+        conditions,
+        params,
         limit,
         signal,
-        useCover && !filters.language
+        !ids && !filters.language
       );
       if (native) return native;
     }
-    // For a fixed language, this index walks matching row IDs in order
-    // without sorting or scanning titles in all the other languages.
-    const scanIndex =
-      !ids && filters.language
-        ? 'INDEXED BY smart_original_language'
-        : 'NOT INDEXED';
     let after = 0;
     const queries = vectors.map((vector) => ({
       score: prepareCosine(vector),
@@ -2263,7 +2520,7 @@ export class SmartStore {
       const rows = await this.all<
         Pick<Row, 'id' | 'vector' | 'voteCount'> & { document?: string }
       >(
-        `SELECT id, vector, voteCount${transient ? ', document' : ''} FROM smart_documents ${scanIndex} WHERE ${conditions.join(' AND ')} ORDER BY id LIMIT 1024`,
+        `SELECT id, vector, voteCount${transient ? ', (SELECT document FROM smart_documents WHERE id=smart_vectors.id) AS document' : ''} FROM smart_vectors WHERE ${conditions.join(' AND ')} ORDER BY id LIMIT 1024`,
         [after, ...params],
         snapshot
       );
@@ -2503,74 +2760,13 @@ export class SmartStore {
       cold.push(query);
     }
     if (cold.length) {
-      const scan = async () => {
-        if (
-          this.compactNeighbors &&
-          this.compactEligible &&
-          history.epoch &&
-          (!history.latest || history.token) &&
-          Object.entries(filters).every(
-            ([key, value]) => value === undefined || key === 'mediaType'
-          )
-        ) {
-          let changedIds: ReadonlySet<number> | undefined;
-          const compact = await this.compactNeighbors.search(
-            cold.map(({ vector }) => vector),
-            filters.mediaType,
-            capacity,
-            {
-              epoch: history.epoch,
-              sequence: history.latest,
-              token: history.token ?? '',
-            },
-            nativeVoteBonuses,
-            async (previous) => {
-              if (
-                previous.epoch !== history.epoch ||
-                previous.sequence >= history.latest ||
-                history.latest - previous.sequence > maxNeighborDelta ||
-                (previous.sequence === 0 &&
-                  (previous.token !== '' || history.oldest > 1))
-              )
-                return undefined;
-              if (previous.sequence > 0) {
-                const [ancestor] = await this.all<{ token: string }>(
-                  'SELECT token FROM smart_neighbor_lineage WHERE seq = ?',
-                  [previous.sequence],
-                  snapshot
-                );
-                if (ancestor?.token !== previous.token) return undefined;
-              }
-              const changes = await this.all<{ id: number }>(
-                'SELECT DISTINCT id FROM smart_neighbor_changes WHERE seq > ?',
-                [previous.sequence],
-                snapshot
-              );
-              changedIds = new Set(changes.map(({ id }) => id));
-              return changedIds;
-            }
-          );
-          if (compact) {
-            if (!changedIds?.size) return compact;
-            const candidates = new Set(changedIds);
-            for (const group of compact)
-              for (const { id } of group) candidates.add(id);
-            return this.scanDense(
-              snapshot,
-              cold.map(({ vector }) => vector),
-              filters,
-              capacity,
-              { ids: candidates }
-            );
-          }
-        }
-        return this.scanDense(
+      const scan = () =>
+        this.scanDense(
           snapshot,
           cold.map(({ vector }) => vector),
           filters,
           capacity
         );
-      };
       const groups = await (fullScan ? fullScan(scan) : scan());
       cold.forEach((query, index) => {
         query.hits = groups[index];
@@ -2649,7 +2845,6 @@ export class SmartStore {
     await this.relatedMetadataTask;
     await Promise.all(this.activeSearches);
     await this.neighborWrite;
-    await this.compactNeighbors?.close();
     const idle = this.idleDenseReader;
     this.idleDenseReader = undefined;
     await Promise.all([

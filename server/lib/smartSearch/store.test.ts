@@ -240,7 +240,7 @@ it('withholds document versions throughout overlapping local writes, including f
     const releases: (() => void)[] = [];
     internal.run = async (...args) => {
       if (
-        args[0].startsWith('INSERT INTO smart_documents') ||
+        args[0].startsWith('WITH incoming(') ||
         args[0].startsWith('DELETE FROM smart_documents')
       )
         await new Promise<void>((resolve) => releases.push(resolve));
@@ -714,7 +714,7 @@ it('releases its read transaction when loading a shortlisted document fails', as
     internal.all = async (...args) => {
       if (
         args[0].startsWith(
-          'SELECT id, document FROM smart_documents WHERE id IN'
+          'SELECT d.id, d.document FROM smart_documents d WHERE d.id IN'
         )
       )
         throw new Error('Injected shortlist read error');
