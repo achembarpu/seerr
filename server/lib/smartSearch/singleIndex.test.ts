@@ -136,24 +136,31 @@ it(
       };
       internal.lexicalTotal = 100_000;
       const parallel = internal.scanParallel.bind(store);
-      let used = false;
-      internal.scanParallel = async (...args) => {
-        const result = await parallel(...args);
-        used = !!result;
-        return result;
-      };
       const vectors = [quantize([1, 0]), quantize([0, 1])];
-      const actual = await store.searchMany(
-        vectors,
-        { mediaType: 'movie' },
-        20
-      );
-      assert.ok(used);
-      internal.scanParallel = async () => undefined;
-      assert.deepEqual(
-        actual,
-        await store.searchMany(vectors, { mediaType: 'movie' }, 20)
-      );
+      for (const filters of [
+        { mediaType: 'movie' as const },
+        {
+          language: 'en',
+          yearFrom: 2019,
+          yearTo: 2021,
+          minRating: 6,
+          minVotes: 200,
+          genre: 12,
+        },
+        { language: 'fr' },
+      ]) {
+        internal.lexicalTotal = 100_000;
+        let used = false;
+        internal.scanParallel = async (...args) => {
+          const result = await parallel(...args);
+          used = !!result;
+          return result;
+        };
+        const actual = await store.searchMany(vectors, filters, 20);
+        assert.ok(used);
+        internal.scanParallel = async () => undefined;
+        assert.deepEqual(actual, await store.searchMany(vectors, filters, 20));
+      }
     } finally {
       await store.close();
       await rm(directory, { recursive: true, force: true });

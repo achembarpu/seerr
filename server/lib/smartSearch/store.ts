@@ -2025,7 +2025,8 @@ export class SmartStore {
   private async scanParallel(
     snapshot: sqlite3.Database,
     vectors: readonly Buffer[],
-    type: SmartMediaType | undefined,
+    conditions: string[],
+    params: (string | number)[],
     limit: number,
     signal?: AbortSignal
   ): Promise<DenseHit[][] | undefined> {
@@ -2110,7 +2111,7 @@ export class SmartStore {
           async (reader, index) =>
             (
               await this.all<{ hits: Buffer | null }>(
-                `SELECT seerr_top_batch(?, ?, ?, vector, voteCount, id, ?) AS hits FROM smart_vectors WHERE id > ? AND id <= ?${type ? ' AND mediaType = ?' : ''}`,
+                `SELECT seerr_top_batch(?, ?, ?, vector, voteCount, id, ?) AS hits FROM smart_vectors WHERE id > ? AND id <= ?${conditions.length ? ` AND ${conditions.join(' AND ')}` : ''}`,
                 [
                   query,
                   vectors[0].length,
@@ -2118,7 +2119,7 @@ export class SmartStore {
                   nativeVoteBonuses,
                   Math.floor((maximum * index) / vectorPartitions),
                   Math.floor((maximum * (index + 1)) / vectorPartitions),
-                  ...(type ? [type] : []),
+                  ...params,
                 ],
                 reader
               )
@@ -2478,16 +2479,12 @@ export class SmartStore {
       params.push(JSON.stringify([...ids]));
     }
     if (!transient) {
-      if (
-        !ids &&
-        Object.entries(filters).every(
-          ([key, value]) => value === undefined || key === 'mediaType'
-        )
-      ) {
+      if (!ids) {
         const parallel = await this.scanParallel(
           snapshot,
           vectors,
-          filters.mediaType,
+          conditions.slice(1),
+          params,
           limit,
           signal
         );
