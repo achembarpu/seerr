@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   readCatalogRecommendations,
+  readCatalogRecommendationsForTitles,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
 import { SmartStore } from './store';
@@ -40,6 +41,45 @@ const add = (store: SmartStore, documents: SmartDocument[]) =>
   store.upsertBatch(
     documents.map((document) => ({ document, vector: quantize([1, 0]) }))
   );
+
+test('loads linked documents for several seeds once without changing their rankings', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await add(
+    store,
+    ['1', '2', '3', '4'].map((id) => document(id))
+  );
+  const refreshedAt = Date.now();
+  await store.setStates({
+    'catalogRecommendations:tmdb:movie:1': JSON.stringify({
+      refreshedAt,
+      ids: ['3', '4', 'missing'],
+    }),
+    'catalogRecommendations:tmdb:movie:2': JSON.stringify({
+      refreshedAt,
+      ids: ['4', '3'],
+    }),
+  });
+  const ids = ['1', '2', 'missing'];
+  const expected = await Promise.all(
+    ids.map((id) => readCatalogRecommendations(store, 'tmdb', 'movie', id))
+  );
+  const original = store.findDocuments.bind(store);
+  const find = t.mock.method(store, 'findDocuments', original);
+  const actual = await readCatalogRecommendationsForTitles(
+    store,
+    'tmdb',
+    'movie',
+    ids
+  );
+  assert.deepEqual(actual, expected);
+  assert.equal(find.mock.callCount(), 1);
+  assert.equal(
+    new Set(find.mock.calls[0].arguments[2]).size,
+    find.mock.calls[0].arguments[2].length
+  );
+});
 
 test('refreshes only public catalog seeds and resolves cached links in provider order', async (t) => {
   const store = new SmartStore(':memory:');
