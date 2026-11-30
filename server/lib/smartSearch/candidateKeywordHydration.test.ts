@@ -64,12 +64,40 @@ it('uses sidecar-only candidate themes in similar and personalized rankings', as
       .keywords,
     ['horror']
   );
-  const personalized = await service.recommendations(
-    [{ type: 'tv', id: '1', basis: 'history' }],
-    {},
-    'en',
-    { localOnly: true }
+  const internals = service as unknown as {
+    candidateVectors: (...args: unknown[]) => Promise<unknown>;
+    hydrateRecommendationPools: (...args: unknown[]) => Promise<unknown>;
+  };
+  const candidateVectors = internals.candidateVectors.bind(service);
+  const hydrate = internals.hydrateRecommendationPools.bind(service);
+  let release = () => {};
+  const hydrationStarted = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  t.after(() => release());
+  t.mock.method(internals, 'candidateVectors', async (...args: unknown[]) => {
+    await hydrationStarted;
+    return candidateVectors(...args);
+  });
+  t.mock.method(
+    internals,
+    'hydrateRecommendationPools',
+    async (...args: unknown[]) => {
+      release();
+      return hydrate(...args);
+    }
   );
+  const personalized = await Promise.race([
+    service.recommendations(
+      [{ type: 'tv', id: '1', basis: 'history' }],
+      {},
+      'en',
+      { localOnly: true }
+    ),
+    delay(1800).then(() => {
+      throw new Error('Recommendation work ran sequentially');
+    }),
+  ]);
   assert.equal(personalized[0]?.document.sourceId, '2');
   assert.equal(horror.keywords, undefined);
 });
