@@ -8,6 +8,7 @@ import path from 'path';
 import { setTimeout as delay } from 'timers/promises';
 import {
   readCatalogRecommendations,
+  readCatalogRecommendationsForTitles,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
 import { EmbeddingEngine } from './engine';
@@ -2480,17 +2481,31 @@ export class SmartSearchService {
         discoveryOnly: true,
       })),
     ];
+    const catalogByType = (type: SmartMediaType) => {
+      const ids = sources
+        .filter((entry) => entry.type === type)
+        .map(({ id }) => id);
+      return readCatalogRecommendationsForTitles(
+        store,
+        this.source.id,
+        type,
+        ids
+      )
+        .catch(() => [])
+        .then(
+          (lists) => new Map(ids.map((id, index) => [id, lists[index] ?? []]))
+        );
+    };
+    const catalog = { movie: catalogByType('movie'), tv: catalogByType('tv') };
     const supplements = Promise.all(
       sources.map(async ({ type, id, indexed }) => {
-        const [catalog, content] = await Promise.all([
-          readCatalogRecommendations(store, this.source.id, type, id).catch(
-            () => []
-          ),
+        const [links, content] = await Promise.all([
+          catalog[type],
           indexed
             ? this.findRelatedContent(store, indexed.document, filters)
             : { lexical: [], keywords: [], complete: true },
         ]);
-        return { catalog, ...content };
+        return { catalog: links.get(id) ?? [], ...content };
       })
     );
     const remote = Promise.all(

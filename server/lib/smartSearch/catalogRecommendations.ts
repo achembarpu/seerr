@@ -74,14 +74,7 @@ function readGraph(store: SmartStore, prefix: string): Promise<Graph> {
   return value;
 }
 
-/** Private activity never populates the graph. Expand only locally cached public links. */
-export async function readCatalogRecommendations(
-  store: SmartStore,
-  source: string,
-  mediaType: SmartMediaType,
-  id: string
-): Promise<CatalogRecommendation[]> {
-  const graph = await readGraph(store, typePrefix(source, mediaType));
+const rankedCatalogTargets = (graph: Graph, id: string) => {
   const paths = new Map<
     string,
     { direct: number; reverse: number; paths: number[] }
@@ -116,40 +109,68 @@ export async function readCatalogRecommendations(
         path(target).paths.push(bridge.weight * linkWeight(rank));
     }
   }
-  const ranked = [...paths]
-    .flatMap(([target, { direct, reverse, paths }]) => {
-      if (!direct && !reverse && paths.length < 2) return [];
-      paths.sort((a, b) => b - a);
-      const indirect = paths.length > 1 ? 0.27 * (paths[0] + paths[1]) : 0;
-      const strength =
-        direct * 0.68 + reverse * (direct ? 0.24 : 0.48) + indirect;
-      return [
-        {
-          target,
-          strength: Math.min(1, strength),
-          direct: !!direct,
-          reverse: !!reverse,
-        },
-      ];
-    })
-    .sort(
-      (a, b) => b.strength - a.strength || Number(b.direct) - Number(a.direct)
-    )
-    // Some linked titles have no local document. Reserve additional ranked
-    // links so missing rows do not leave the candidate pool artificially small.
-    .slice(0, 72);
-  const docs = await store.findDocuments(
-    source,
-    mediaType,
-    ranked.map(({ target }) => target)
+  return (
+    [...paths]
+      .flatMap(([target, { direct, reverse, paths }]) => {
+        if (!direct && !reverse && paths.length < 2) return [];
+        paths.sort((a, b) => b - a);
+        const indirect = paths.length > 1 ? 0.27 * (paths[0] + paths[1]) : 0;
+        const strength =
+          direct * 0.68 + reverse * (direct ? 0.24 : 0.48) + indirect;
+        return [
+          {
+            target,
+            strength: Math.min(1, strength),
+            direct: !!direct,
+            reverse: !!reverse,
+          },
+        ];
+      })
+      .sort(
+        (a, b) => b.strength - a.strength || Number(b.direct) - Number(a.direct)
+      )
+      // Some linked titles have no local document. Reserve additional ranked
+      // links so missing rows do not leave the candidate pool artificially small.
+      .slice(0, 72)
   );
+};
+
+/** Private activity never populates the graph. Expand only locally cached public links. */
+export async function readCatalogRecommendationsForTitles(
+  store: SmartStore,
+  source: string,
+  mediaType: SmartMediaType,
+  ids: readonly string[]
+): Promise<CatalogRecommendation[][]> {
+  if (!ids.length) return [];
+  const graph = await readGraph(store, typePrefix(source, mediaType));
+  const ranked = ids.map((id) => rankedCatalogTargets(graph, id));
+  const targets = [
+    ...new Set(ranked.flatMap((list) => list.map(({ target }) => target))),
+  ];
+  const docs = targets.length
+    ? await store.findDocuments(source, mediaType, targets)
+    : [];
   const byId = new Map(docs.map((doc) => [doc.sourceId, doc]));
-  return ranked
-    .flatMap(({ target, strength, direct, reverse }) => {
-      const document = byId.get(target);
-      return document ? [{ document, strength, direct, reverse }] : [];
-    })
-    .slice(0, 36);
+  return ranked.map((list) =>
+    list
+      .flatMap(({ target, strength, direct, reverse }) => {
+        const document = byId.get(target);
+        return document ? [{ document, strength, direct, reverse }] : [];
+      })
+      .slice(0, 36)
+  );
+}
+
+export async function readCatalogRecommendations(
+  store: SmartStore,
+  source: string,
+  mediaType: SmartMediaType,
+  id: string
+): Promise<CatalogRecommendation[]> {
+  return (
+    await readCatalogRecommendationsForTitles(store, source, mediaType, [id])
+  )[0];
 }
 
 /** Select work exclusively from the public catalog's own audience counts. */
