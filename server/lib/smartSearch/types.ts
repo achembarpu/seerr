@@ -12,6 +12,7 @@ export interface SmartDocument {
   year: number | null;
   genreIds: number[];
   keywords?: string[];
+  runtime?: number;
   voteAverage: number;
   voteCount: number;
   popularity: number;

@@ -1,3 +1,4 @@
+import { normalizeTitle } from '@server/lib/searchIndex/ranking';
 import type { MatchExplanation } from '@server/models/Search';
 import { createHash, randomUUID } from 'crypto';
 import { LRUCache } from 'lru-cache';
@@ -185,6 +186,8 @@ export const foldText = (value: string): string =>
     .normalize('NFD')
     .replace(/(\p{Script=Latin})\p{M}+/gu, '$1')
     .normalize('NFC');
+export const catalogTagKey = (value: string): string =>
+  wordsIn(foldText(value)).join('');
 const keywordPrefix = (word: string): boolean => /^[a-z]{5,}$/u.test(word);
 const ftsTerms = (words: readonly string[], allowPrefixes = false): string =>
   words
@@ -886,6 +889,28 @@ export class SmartStore {
       this.lexicalTotal = await this.count();
     }
     this.lexicalComplete = reachedEnd;
+  }
+
+  /** Resolve a proposed title against the catalog, with no fuzzy substitution. */
+  async findExactTitle(
+    title: string,
+    filters: SmartFilters,
+    signal?: AbortSignal
+  ): Promise<SmartDocument | undefined> {
+    const normalized = normalizeTitle(title);
+    if (!normalized) return;
+    const { clauses, values } = metadataConditions(filters);
+    const rows = await this.readSearchRows<{ document: string }>(
+      `SELECT d.document FROM smart_fts
+      CROSS JOIN smart_documents d ON d.id = smart_fts.rowid
+      WHERE ${['smart_fts MATCH ?', ...clauses].join(' AND ')}
+      ORDER BY smart_fts.title = ? COLLATE NOCASE DESC, d.voteCount DESC, d.id LIMIT 40`,
+      [`title : "${normalized}"`, ...values, title],
+      signal
+    );
+    return rows
+      .map(({ document }) => JSON.parse(document) as SmartDocument)
+      .find((document) => normalizeTitle(document.title) === normalized);
   }
 
   async searchLexical(
@@ -1609,6 +1634,54 @@ export class SmartStore {
       }));
   }
 
+  async searchCatalogTags(
+    tags: readonly string[],
+    filters: SmartFilters,
+    signal?: AbortSignal
+  ): Promise<SmartMatch[]> {
+    const labels = new Set(tags.map(catalogTagKey).filter(Boolean));
+    const terms = new Set<string>();
+    for (const tag of tags) {
+      const words = wordsIn(foldText(tag));
+      if (!words.length) continue;
+      const joined = words.join('');
+      // TMDB has both joined and spaced spellings for these compounds.
+      const spaced = joined.replace(
+        /^(?:heartwarming|lighthearted)$/u,
+        (word) => `${word.slice(0, 5)} ${word.slice(5)}`
+      );
+      for (const parts of [words, [joined], spaced.split(' ')])
+        terms.add(`(${parts.map((word) => ftsTerms([word])).join(' AND ')})`);
+    }
+    if (!terms.size) return [];
+    const { clauses, values } = metadataConditions(filters);
+    const rows = await this.readSearchRows<{
+      document: string;
+      keywords: string;
+    }>(
+      `SELECT d.document, smart_keywords.keywords
+      FROM smart_keywords CROSS JOIN smart_documents d ON d.id = smart_keywords.rowid
+      WHERE ${['smart_keywords MATCH ?', ...clauses].join(' AND ')}
+      ORDER BY smart_keywords.rank, smart_keywords.rowid LIMIT 100`,
+      [[...terms].join(' OR '), ...values],
+      signal
+    );
+    return rows
+      .map(({ document, keywords }) => ({
+        document: JSON.parse(document) as SmartDocument,
+        score: new Set(
+          keywords
+            .split('\n')
+            .map(catalogTagKey)
+            .filter((tag) => labels.has(tag))
+        ).size,
+      }))
+      .filter(({ score }) => score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8)
+      .map((item) => ({ ...item, methods: ['tmdb-keyword'] }));
+  }
+
   async nextKeywordEnrichment(
     source: string,
     limit: number
@@ -1919,13 +1992,22 @@ export class SmartStore {
     ]);
     await this.writeDocuments(() =>
       this.run(
-        `WITH incoming(source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, vector, document) AS (VALUES ${values})
+        `WITH incoming(source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, vector, document) AS (VALUES ${values}),
+      enriched AS (
+        SELECT i.source, i.sourceId, i.mediaType, i.language, i.year, i.voteAverage, i.voteCount, i.genres, i.hash, i.vector,
+          CASE WHEN json_type(i.document, '$.runtime') IS NULL AND json_type(d.document, '$.runtime') IS NOT NULL
+            THEN json_set(i.document, '$.runtime', json_extract(d.document, '$.runtime'))
+            ELSE i.document END AS document,
+          d.id AS previousId, d.hash AS previousHash, d.document AS previousDocument
+        FROM incoming i LEFT JOIN smart_documents d
+          ON d.source=i.source AND d.sourceId=i.sourceId AND d.mediaType=i.mediaType
+      )
       INSERT INTO smart_vector_inputs(source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, vector, document)
-      SELECT i.* FROM incoming i LEFT JOIN smart_documents d
-        ON d.source=i.source AND d.sourceId=i.sourceId AND d.mediaType=i.mediaType
-      WHERE d.id IS NULL OR d.hash != i.hash OR d.document != i.document
+      SELECT i.source, i.sourceId, i.mediaType, i.language, i.year, i.voteAverage, i.voteCount, i.genres, i.hash, i.vector, i.document
+      FROM enriched i
+      WHERE i.previousId IS NULL OR i.previousHash != i.hash OR i.previousDocument != i.document
         OR (json_type(i.document, '$.keywords') = 'array'
-          AND (SELECT keywords FROM smart_keywords WHERE rowid = d.id)
+          AND (SELECT keywords FROM smart_keywords WHERE rowid = i.previousId)
             IS NOT ${storedKeywords('i.document')})`,
         params
       )

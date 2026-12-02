@@ -14,6 +14,7 @@ import {
   explainMatch,
   explanationTerms,
 } from '@server/lib/smartSearch/explanation';
+import { inferSearchIntent } from '@server/lib/smartSearch/queryIntent';
 import {
   recommendationKey,
   recommendationLimit,
@@ -154,9 +155,19 @@ searchRoutes.get('/smart', async (req, res, next) => {
         enabled: status.enabled,
         ready: status.count > 0,
       });
+    const explicit = smartFilters(req.query);
+    const intent = inferSearchIntent(query.slice(0, 500));
     const matches = await smartSearch.search(
       query.slice(0, 500),
-      smartFilters(req.query),
+      {
+        ...explicit,
+        mediaType:
+          explicit.mediaType ??
+          (req.query.inferMediaType === 'false' ? undefined : intent.mediaType),
+        genre:
+          explicit.genre ??
+          (req.query.inferGenre === 'false' ? undefined : intent.genre),
+      },
       (req.query.language as string) ?? req.locale,
       controller.signal
     );

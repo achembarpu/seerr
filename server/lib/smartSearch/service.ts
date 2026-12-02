@@ -11,6 +11,7 @@ import {
   readCatalogRecommendationsForTitles,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
+import { DiscoverySearch, isDiscoveryQuery } from './discoverySearch';
 import { EmbeddingEngine } from './engine';
 import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
@@ -29,6 +30,7 @@ import {
   type RecommendationPool,
   type RecommendationSeed,
 } from './recommendations';
+import { shortFilmWeight, shortFilmsForSearch } from './shortFilms';
 import {
   SmartStore,
   documentHash,
@@ -303,6 +305,9 @@ export class SmartSearchService {
     { version: string; expiresAt: number; matches: SmartMatch[] }
   >();
   private rerankerIdle?: NodeJS.Timeout;
+  private readonly discovery = new DiscoverySearch(
+    () => getSettings().main.smartSearchDevice
+  );
   private closing = false;
   private store?: SmartStore;
   private opening?: Promise<SmartStore>;
@@ -401,6 +406,7 @@ export class SmartSearchService {
       deviceWarning: this.engine.deviceWarning,
       lexical: this.lexicalStatus(),
       retrievalWarning: this.retrievalWarning,
+      discovery: this.discovery.status(),
       reranker: {
         enabled: this.rerankerEnabled(),
         phase: this.reranker.phase,
@@ -635,6 +641,7 @@ export class SmartSearchService {
   start(): void {
     if (this.closing) return;
     if (!this.enabled()) {
+      this.discovery.stop();
       this.clearRerankScores();
       this.clearDenseCache();
       this.relatedEmbeddings.clear();
@@ -684,6 +691,7 @@ export class SmartSearchService {
   }
 
   reconfigure(): void {
+    this.discovery.stop();
     this.recommendationLists.clear();
     this.catalogCandidates.clear();
     this.similarLists.clear();
@@ -1562,6 +1570,32 @@ export class SmartSearchService {
       this.retrievalWarning = String(error);
       return undefined;
     });
+    const descriptive = isDiscoveryQuery(query);
+    const discover =
+      store && getSettings().main.smartSearchDiscovery && descriptive;
+    let provideCandidates: (matches?: SmartMatch[]) => void = () => undefined;
+    const discovery = discover
+      ? this.discovery.search(
+          query,
+          {
+            original: new Promise<SmartMatch[] | undefined>((resolve) => {
+              provideCandidates = resolve;
+            }),
+            store,
+            filters,
+            embed: async (phrases, discoverySignal) => {
+              await this.startEngine();
+              return this.engine.embed(phrases, discoverySignal, 1500);
+            },
+            scan: (vectors, discoverySignal) =>
+              this.runDenseScan(
+                () => store.searchMany(vectors, filters, 12, discoverySignal),
+                discoverySignal
+              ),
+          },
+          signal
+        )
+      : undefined;
     // Keep the exact same query and shortlist used by the final rerank. The
     // leading dense hits are protected there, so they can be scored while
     // independent text searches are still in flight.
@@ -1569,7 +1603,10 @@ export class SmartSearchService {
       (part) => part.isWordLike
     ).length;
     const rerankQuery =
-      wordCount > 0 && wordCount <= 4 && Array.from(query).length <= 60
+      wordCount > 0 &&
+      wordCount <= 4 &&
+      Array.from(query).length <= 60 &&
+      !/\b(?:movies?|films?|series|tv shows?)\b/iu.test(query)
         ? `A film or series about ${query}`
         : query;
     const budget = rerankLimit(maxRerankLimit);
@@ -1599,7 +1636,7 @@ export class SmartSearchService {
     const pendingDense = Promise.allSettled([densePromise]);
     const speculativePreload = densePromise
       .then((dense) =>
-        textPending
+        textPending && !discovery
           ? this.preloadSearchRerank(
               rerankQuery,
               dense.map((item) => ({
@@ -1651,7 +1688,7 @@ export class SmartSearchService {
           fallback.result,
           (async () => {
             await speculativePreload;
-            if (fallback.pending)
+            if (fallback.pending && !discovery)
               await this.preloadSearchRerank(
                 rerankQuery,
                 denseMatches,
@@ -1729,6 +1766,17 @@ export class SmartSearchService {
             !audienceKeys.has(matchKey(item))
         ),
       ].slice(0, 100);
+      // When both original retrieval channels already identify the premise,
+      // keep that evidence ahead of generated suggestions.
+      if (
+        evidence.size >= 2 &&
+        dense.slice(0, 12).some((item) => evidence.has(matchKey(item)))
+      )
+        provideCandidates();
+      else provideCandidates(candidates);
+      const discovered = await discovery;
+      signal?.throwIfAborted();
+      if (discovered?.length) return discovered;
       const shortlist = searchRerankShortlist(
         candidates,
         denseMatches,
@@ -1749,34 +1797,59 @@ export class SmartSearchService {
         // The deeper audience-selected candidates are safe to promote only
         // after the reranker has assessed them. Keep the original retrieval
         // order when the model is disabled, busy, starting, or failed.
-        return candidates
+        const firstPage = candidates
           .filter((item) => firstPageKeys.has(matchKey(item)))
           .slice(0, searchShortlistSize);
+        if (!descriptive) return firstPage;
+        const shorts = await shortFilmsForSearch(
+          query,
+          firstPage.map(({ document }) => document),
+          store,
+          signal
+        );
+        if (!shorts.size) return firstPage;
+        return firstPage
+          .map((item) =>
+            shorts.has(item.document)
+              ? { ...item, score: item.score * shortFilmWeight }
+              : item
+          )
+          .sort((a, b) => b.score - a.score);
       }
       // Audience evidence only nudges a relevance ranking; it is capped so
       // unrated and less-known work remains eligible. These scores are ranks,
       // not calibrated probabilities.
+      const shorts = descriptive
+        ? await shortFilmsForSearch(
+            query,
+            reranked.map(({ document }) => document),
+            store,
+            signal
+          )
+        : new Set<SmartDocument>();
       const ranked = reranked
         .map((item, order) => ({
           item,
           order,
           rank:
-            item.score +
-            0.03 *
-              relevanceStrength(item.relevanceScore ?? 0) *
-              Math.min(
-                1,
-                Math.log1p(Math.max(0, item.document.voteCount)) /
-                  Math.log(5001)
-              ) +
-            0.004 *
-              ratingEvidence(item.document) *
-              relevanceStrength(item.relevanceScore ?? 0),
+            (item.score +
+              0.03 *
+                relevanceStrength(item.relevanceScore ?? 0) *
+                Math.min(
+                  1,
+                  Math.log1p(Math.max(0, item.document.voteCount)) /
+                    Math.log(5001)
+                ) +
+              0.004 *
+                ratingEvidence(item.document) *
+                relevanceStrength(item.relevanceScore ?? 0)) *
+            (shorts.has(item.document) ? shortFilmWeight : 1),
         }))
         .sort((a, b) => b.rank - a.rank || a.order - b.order)
         .map(({ item, rank }) => ({ ...item, score: rank }));
       return ranked.slice(0, searchShortlistSize);
     } finally {
+      provideCandidates();
       this.unloadWhenIdle();
     }
   }
@@ -2745,6 +2818,7 @@ export class SmartSearchService {
   }
 
   async close(): Promise<void> {
+    this.discovery.stop();
     this.clearRerankScores();
     this.clearDenseCache();
     this.relatedEmbeddings.clear();

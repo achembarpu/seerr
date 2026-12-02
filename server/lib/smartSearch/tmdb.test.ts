@@ -53,6 +53,7 @@ const details = mock.method(
       vote_average: 7,
       vote_count: 20,
       ...(language === 'en-US' && {
+        runtime: 28,
         keywords: {
           keywords: [
             { id: 1, name: ' family secret ' },
@@ -78,11 +79,12 @@ it('uses original-language descriptions when English is unavailable', async () =
   );
 });
 
-it('retains appended movie keywords when only the localized details have a synopsis', async () => {
+it('retains movie metadata when only the localized details have a synopsis', async () => {
   const source = new TmdbMetadataSource();
   const document = await source.fetchOne('movie', '12');
   assert.equal(document?.overview, 'A localized description');
   assert.deepEqual(document?.keywords, ['family secret']);
+  assert.equal(document?.runtime, 28);
   assert.deepEqual(
     details.mock.calls.slice(-2).map((call) => call.arguments[1]),
     ['en-US', 'ja']
