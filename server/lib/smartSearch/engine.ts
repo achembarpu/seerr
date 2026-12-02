@@ -34,15 +34,6 @@ const modelName = 'bekko-embedding-v1-a8m-Q8_0.gguf';
 const modelHash =
   '0b0214214287e90ffb98ffb47e1071e5b193fb420d1d99b2ec8aab0ebb507fc0';
 const modelUrl = `https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m-GGUF/resolve/4acacdea60b9393ae247a6ebf5b5707938c9755b/${modelName}`;
-const rerankerName = 'Qwen3-Reranker-0.6B-Q4_K_M.gguf';
-const rerankerHash =
-  '5290f5b9a2636be40baf807feafcfb222e0c4670a083fb3447d87993566190a9';
-const rerankerUrl = `https://huggingface.co/gorse-io/Qwen3-Reranker-0.6B-GGUF/resolve/7af0c7c371b5ad3daf771ce4f6d091a4d38c799a/${rerankerName}`;
-const weights = {
-  embedding: [modelName, modelHash, modelUrl, 118639520],
-  reranking: [rerankerName, rerankerHash, rerankerUrl, 396476320],
-} as const;
-
 async function checksum(
   filename: string,
   signal: AbortSignal
@@ -97,14 +88,9 @@ export class EmbeddingEngine {
   devices: InferenceDevice[] = [];
   activeDevice?: string;
   deviceWarning?: string;
-  constructor(
-    private readonly configuredDevice: () => string = () => 'auto',
-    private readonly mode: keyof typeof weights = 'embedding'
-  ) {}
+  constructor(private readonly configuredDevice: () => string = () => 'auto') {}
   downloadBytes = 0;
-  get downloadTotal(): number {
-    return weights[this.mode][3];
-  }
+  readonly downloadTotal: number = 118639520;
   phase: 'idle' | 'downloading' | 'starting' | 'ready' = 'idle';
 
   private async verifyWeights(
@@ -127,9 +113,8 @@ export class EmbeddingEngine {
   private async model(signal: AbortSignal): Promise<string> {
     const directory = path.join(appDataPath(), 'models');
     await mkdir(directory, { recursive: true });
-    const [name, hash, url] = weights[this.mode];
-    const filename = path.join(directory, name);
-    const verified = await this.verifyWeights(filename, hash, signal);
+    const filename = path.join(directory, modelName);
+    const verified = await this.verifyWeights(filename, modelHash, signal);
     if (verified) {
       this.downloadBytes = this.downloadTotal;
       return filename;
@@ -139,7 +124,7 @@ export class EmbeddingEngine {
     this.downloadBytes = 0;
     const temporary = `${filename}.partial`;
     try {
-      const response = await axios.get<NodeJS.ReadableStream>(url, {
+      const response = await axios.get<NodeJS.ReadableStream>(modelUrl, {
         responseType: 'stream',
         signal,
         timeout: 60000,
@@ -149,7 +134,7 @@ export class EmbeddingEngine {
         this.downloadBytes += chunk.length;
       });
       await pipeline(response.data, createWriteStream(temporary), { signal });
-      if ((await checksum(temporary, signal)) !== hash)
+      if ((await checksum(temporary, signal)) !== modelHash)
         throw new Error('Downloaded model failed SHA-256 verification');
       await rename(temporary, filename);
       return filename;
@@ -174,11 +159,7 @@ export class EmbeddingEngine {
   }
 
   private async launch(signal: AbortSignal): Promise<void> {
-    const configured = this.configuredDevice() || 'auto';
-    const selection =
-      configured === 'external' && this.mode !== 'embedding'
-        ? 'auto'
-        : configured;
+    const selection = this.configuredDevice() || 'auto';
     if (selection === 'external') {
       this.phase = 'starting';
       await this.connectExternal(signal);
@@ -281,47 +262,21 @@ export class EmbeddingEngine {
     const port = await freePort();
     this.baseUrl = `http://127.0.0.1:${port}`;
     const metal = device?.startsWith('MTL');
-    const metalEmbedding = this.mode === 'embedding' && metal;
-    const metalBatch =
-      this.mode === 'reranking' &&
-      metal &&
-      process.env.SEERR_NATIVE_METAL_RERANK === '1';
     const child = spawn(
       binary,
       [
         '--model',
         modelPath,
-        ...(this.mode === 'embedding'
-          ? ['--embedding', '--pooling', 'mean']
-          : ['--reranking', '--pooling', 'rank']),
+        '--embedding',
+        '--pooling',
+        'mean',
         '--ctx-size',
-        this.mode === 'embedding'
-          ? metalEmbedding
-            ? '2048'
-            : '512'
-          : metalBatch
-            ? '8192'
-            : '2048',
+        metal ? '2048' : '512',
         '--threads',
         '2',
         '--parallel',
-        metalEmbedding || metalBatch ? '4' : '1',
-        ...(metalEmbedding
-          ? ['--batch-size', '1024', '--ubatch-size', '1024']
-          : []),
-        ...(metalBatch
-          ? [
-              '--batch-size',
-              '1024',
-              '--ubatch-size',
-              '1024',
-              '--kv-unified',
-              '--kv-unified-per-slot',
-              '2048',
-              '--cache-ram',
-              '0',
-            ]
-          : []),
+        metal ? '4' : '1',
+        ...(metal ? ['--batch-size', '1024', '--ubatch-size', '1024'] : []),
         '--host',
         '127.0.0.1',
         '--port',
@@ -376,8 +331,7 @@ export class EmbeddingEngine {
           continue;
         }
         this.phase = 'ready';
-        if (this.mode === 'embedding') await this.embed(['test']);
-        if (this.mode === 'reranking') await this.rerank('test', ['test']);
+        await this.embed(['test']);
         signal.throwIfAborted();
         this.activeDevice = device ?? 'cpu';
         return;
@@ -468,42 +422,6 @@ export class EmbeddingEngine {
     )
       throw new Error('Invalid embedding response');
     return data;
-  }
-
-  async rerank(
-    query: string,
-    documents: string[],
-    timeout = 6000,
-    signal?: AbortSignal
-  ): Promise<number[]> {
-    if (this.phase !== 'ready') throw new Error('Reranker is not ready');
-    if (!documents.length) return [];
-    const response = await this.local.post<{
-      results: { index: number; relevance_score: number }[];
-    }>(
-      `${this.baseUrl}/v1/rerank`,
-      { model: rerankerName, query, documents },
-      {
-        timeout,
-        signal,
-        headers: { Authorization: `Bearer ${this.key}` },
-        proxy: false,
-      }
-    );
-    const scores = Array<number>(documents.length).fill(NaN);
-    for (const item of response.data.results ?? []) {
-      if (
-        !Number.isInteger(item.index) ||
-        item.index < 0 ||
-        item.index >= scores.length ||
-        Number.isFinite(scores[item.index])
-      )
-        throw new Error('Invalid reranker response');
-      scores[item.index] = item.relevance_score;
-    }
-    if (scores.some((score) => !Number.isFinite(score)))
-      throw new Error('Invalid reranker response');
-    return scores;
   }
 
   stop(): void {

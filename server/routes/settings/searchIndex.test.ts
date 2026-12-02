@@ -52,7 +52,7 @@ describe('smart search settings API', () => {
   });
 });
 
-it('updates reranking without changing existing search settings and restarts the runtime', async () => {
+it('updates refresh settings without enabling search and restarts the runtime', async () => {
   const settings = getSettings();
   const before = { ...settings.main };
   const save = mock.method(settings, 'save', async () => undefined);
@@ -64,30 +64,18 @@ it('updates reranking without changing existing search settings and restarts the
       .post('/api/v1/settings/main')
       .send({
         localTitleSearchRefreshInterval: 'weekly',
-        smartSearchRerank: true,
         smartSearchLiveKeywords: false,
-        smartSearchRerankCandidates: 80,
         smartSearchRefreshInterval: 'weekly',
       })
       .expect(200);
     assert.equal(result.body.localTitleSearchRefreshInterval, 'weekly');
     assert.equal(result.body.smartSearchLiveKeywords, false);
     assert.equal(titleRestart.mock.callCount(), 1);
-    assert.equal(result.body.smartSearchRerank, true);
-    assert.equal(result.body.smartSearchRerankCandidates, 80);
     assert.equal(result.body.smartSearchRefreshInterval, 'weekly');
     assert.equal(settings.main.smartSearch, before.smartSearch);
     assert.equal(settings.main.localTitleSearch, before.localTitleSearch);
     assert.equal(restart.mock.callCount(), 1);
     assert.equal(save.mock.callCount(), 1);
-    await request(app)
-      .post('/api/v1/settings/main')
-      .send({ smartSearchRerank: 'yes' })
-      .expect(400);
-    await request(app)
-      .post('/api/v1/settings/main')
-      .send({ smartSearchRerankCandidates: 81 })
-      .expect(400);
     await request(app)
       .post('/api/v1/settings/main')
       .send({ smartSearchRefreshInterval: 'hourly' })

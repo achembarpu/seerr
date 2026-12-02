@@ -1193,287 +1193,6 @@ describe('bounded search work', () => {
     await Promise.all([first, second]);
     assert.equal(calls, 2);
   });
-
-  it('does not wait for a reranker model still downloading', async () => {
-    const settings = getSettings().main;
-    const original = settings.smartSearchRerank;
-    settings.smartSearchRerank = true;
-    const service = new SmartSearchService(() => true);
-    const internal = service as unknown as {
-      reranker: { phase: string };
-      rerank: (
-        query: string,
-        candidates: { document: SmartDocument; score: number }[]
-      ) => Promise<unknown[]>;
-    };
-    internal.reranker = { phase: 'downloading' };
-    try {
-      const candidates = [{ document, score: 0.5 }];
-      const result = await Promise.race([
-        internal.rerank('query', candidates),
-        delay(500).then(() => {
-          throw new Error('waited for download');
-        }),
-      ]);
-      assert.deepEqual(result, candidates);
-    } finally {
-      settings.smartSearchRerank = original;
-    }
-  });
-});
-
-it('reuses exact reranker scores but re-evaluates changed queries and descriptions', async () => {
-  const settings = getSettings().main;
-  const previous = settings.smartSearchRerank;
-  settings.smartSearchRerank = true;
-  const service = new SmartSearchService(() => true);
-  const calls: { query: string; docs: string[] }[] = [];
-  const internal = service as unknown as {
-    reranker: {
-      phase: string;
-      rerank: (query: string, docs: string[]) => Promise<number[]>;
-    };
-    rerank: (
-      query: string,
-      candidates: { document: SmartDocument; score: number }[]
-    ) => Promise<{ document: SmartDocument; relevanceScore?: number }[]>;
-    rerankerIdle?: NodeJS.Timeout;
-  };
-  internal.reranker = {
-    phase: 'ready',
-    async rerank(query, docs) {
-      calls.push({ query, docs: [...docs] });
-      return docs.map((doc) => (doc.includes('New description') ? 0.9 : 0.6));
-    },
-  };
-  const candidate = (title: string, overview: string, voteAverage = 7) => ({
-    document: { ...document, sourceId: title, title, overview, voteAverage },
-    score: 0.5,
-  });
-  const a = candidate('A', 'Original description');
-  const b = candidate('B', 'Another description');
-  try {
-    const first = await internal.rerank('a query', [a, b]);
-    const second = await internal.rerank('a query', [a, b]);
-    assert.deepEqual(second, first);
-    assert.equal(calls.length, 1);
-    const updated = await internal.rerank('a query', [
-      candidate('A', 'Original description', 9),
-      candidate('B', 'New description'),
-    ]);
-    assert.equal(calls.length, 2);
-    assert.equal(calls[1].docs.length, 1);
-    assert.equal(
-      updated.find((x) => x.document.title === 'A')?.document.voteAverage,
-      9
-    );
-    assert.equal(
-      updated.find((x) => x.document.title === 'B')?.relevanceScore,
-      0.9
-    );
-    await internal.rerank('another query', [a, b]);
-    assert.equal(calls.length, 3);
-    assert.equal(calls[2].docs.length, 2);
-  } finally {
-    if (internal.rerankerIdle) clearTimeout(internal.rerankerIdle);
-    settings.smartSearchRerank = previous;
-  }
-});
-
-it('bounds reranker score cache entries and recomputes evicted scores', async () => {
-  const settings = getSettings().main;
-  const previousEnabled = settings.smartSearchRerank;
-  const previousLimit = settings.smartSearchRerankCandidates;
-  settings.smartSearchRerank = true;
-  settings.smartSearchRerankCandidates = 80;
-  const service = new SmartSearchService(() => true);
-  const calls: number[] = [];
-  const internal = service as unknown as {
-    reranker: {
-      phase: string;
-      rerank: (query: string, docs: string[]) => Promise<number[]>;
-    };
-    rerank: (
-      query: string,
-      candidates: { document: SmartDocument; score: number }[]
-    ) => Promise<unknown[]>;
-    rerankerIdle?: NodeJS.Timeout;
-  };
-  internal.reranker = {
-    phase: 'ready',
-    async rerank(_query, docs) {
-      calls.push(docs.length);
-      return docs.map(() => 0.9);
-    },
-  };
-  const candidates = Array.from({ length: 80 }, (_, index) => ({
-    document: {
-      ...document,
-      sourceId: String(index),
-      title: `Title ${index}`,
-      overview: `Story ${index}`,
-    },
-    score: 0.5,
-  }));
-  try {
-    for (let i = 0; i < 13; i++)
-      await internal.rerank(`query ${i}`, candidates);
-    await internal.rerank('query 0', candidates);
-    assert.equal(calls.length, 14);
-    assert.equal(calls[13], 16);
-  } finally {
-    if (internal.rerankerIdle) clearTimeout(internal.rerankerIdle);
-    settings.smartSearchRerank = previousEnabled;
-    settings.smartSearchRerankCandidates = previousLimit;
-  }
-});
-
-it('retains a valid cache hit if it expires during inference for other documents', async () => {
-  const settings = getSettings().main;
-  const previous = settings.smartSearchRerank;
-  settings.smartSearchRerank = true;
-  let now = 0;
-  const clock = mock.method(performance, 'now', () => now);
-  const service = new SmartSearchService(() => true);
-  const internal = service as unknown as {
-    reranker: {
-      phase: string;
-      rerank: (query: string, docs: string[]) => Promise<number[]>;
-    };
-    rerank: (
-      query: string,
-      candidates: { document: SmartDocument; score: number }[]
-    ) => Promise<{ document: SmartDocument; relevanceScore?: number }[]>;
-    rerankerIdle?: NodeJS.Timeout;
-  };
-  internal.reranker = {
-    phase: 'ready',
-    async rerank(_query, docs) {
-      if (docs.some((doc) => doc.includes('New item'))) now += 2;
-      return docs.map((doc) => (doc.includes('New item') ? 0.8 : 0.9));
-    },
-  };
-  const a = { document: { ...document, title: 'Original item' }, score: 0.5 };
-  const b = {
-    document: {
-      ...document,
-      sourceId: 'new',
-      title: 'New item',
-      overview: 'New item synopsis',
-    },
-    score: 0.4,
-  };
-  try {
-    await internal.rerank('query', [a]);
-    now = 5 * 60 * 1000 - 1;
-    const results = await internal.rerank('query', [a, b]);
-    assert.equal(
-      results.find((item) => item.document.title === 'Original item')
-        ?.relevanceScore,
-      0.9
-    );
-    assert.equal(
-      results.find((item) => item.document.title === 'New item')
-        ?.relevanceScore,
-      0.8
-    );
-  } finally {
-    clock.mock.restore();
-    if (internal.rerankerIdle) clearTimeout(internal.rerankerIdle);
-    settings.smartSearchRerank = previous;
-  }
-});
-
-it('discards cached and in-flight scores when the runtime is reconfigured', async () => {
-  const settings = getSettings().main;
-  const previous = settings.smartSearchRerank;
-  settings.smartSearchRerank = true;
-  const service = new SmartSearchService(() => true);
-  let calls = 0;
-  let finish: ((scores: number[]) => void) | undefined;
-  const internal = service as unknown as {
-    start: () => void;
-    reranker: {
-      phase: string;
-      stop: () => void;
-      rerank: () => Promise<number[]>;
-    };
-    rerank: (
-      query: string,
-      candidates: { document: SmartDocument; score: number }[]
-    ) => Promise<{ reranked?: boolean }[]>;
-    rerankerIdle?: NodeJS.Timeout;
-  };
-  internal.start = () => undefined;
-  internal.reranker = {
-    phase: 'ready',
-    stop() {},
-    async rerank() {
-      calls++;
-      if (calls === 2)
-        return await new Promise((resolve) => {
-          finish = resolve;
-        });
-      return [0.9];
-    },
-  };
-  try {
-    const candidates = [{ document, score: 0.5 }];
-    await internal.rerank('cached', candidates);
-    await internal.rerank('cached', candidates);
-    assert.equal(calls, 1);
-    const ongoing = internal.rerank('in flight', candidates);
-    await Promise.resolve();
-    assert.ok(finish);
-    service.reconfigure();
-    finish([0.9]);
-    assert.equal((await ongoing)[0].reranked, undefined);
-    await internal.rerank('cached', candidates);
-    await internal.rerank('in flight', candidates);
-    assert.equal(calls, 4);
-  } finally {
-    if (internal.rerankerIdle) clearTimeout(internal.rerankerIdle);
-    settings.smartSearchRerank = previous;
-  }
-});
-
-it('never caches failed reranker calls', async () => {
-  const settings = getSettings().main;
-  const previous = settings.smartSearchRerank;
-  settings.smartSearchRerank = true;
-  const service = new SmartSearchService(() => true);
-  let calls = 0;
-  const internal = service as unknown as {
-    reranker: { phase: string; rerank: () => Promise<number[]> };
-    rerank: (
-      query: string,
-      candidates: { document: SmartDocument; score: number }[]
-    ) => Promise<{ reranked?: boolean }[]>;
-    rerankerIdle?: NodeJS.Timeout;
-  };
-  internal.reranker = {
-    phase: 'ready',
-    async rerank() {
-      calls++;
-      if (calls === 1) throw new Error('temporary failure');
-      return [0.9];
-    },
-  };
-  try {
-    const candidates = [{ document, score: 0.5 }];
-    assert.equal(
-      (await internal.rerank('query', candidates))[0].reranked,
-      undefined
-    );
-    assert.equal(
-      (await internal.rerank('query', candidates))[0].reranked,
-      true
-    );
-    assert.equal(calls, 2);
-  } finally {
-    if (internal.rerankerIdle) clearTimeout(internal.rerankerIdle);
-    settings.smartSearchRerank = previous;
-  }
 });
 
 it('uses ratings only to resolve close library-recommendation matches', async () => {
@@ -1571,9 +1290,6 @@ it('uses ratings only to resolve close library-recommendation matches', async ()
 });
 
 it('uses an established rating to break close similar-title ties', async () => {
-  const settings = getSettings().main;
-  const original = settings.smartSearchRerank;
-  settings.smartSearchRerank = false;
   const engine = {
     phase: 'ready' as const,
     downloadBytes: 0,
@@ -1634,18 +1350,11 @@ it('uses an established rating to break close similar-title ties', async () => {
       ];
     },
   };
-  try {
-    const result = await service.similar('movie', 'seed', {});
-    assert.equal(result[0].document.sourceId, 'higher');
-  } finally {
-    settings.smartSearchRerank = original;
-  }
+  const result = await service.similar('movie', 'seed', {});
+  assert.equal(result[0].document.sourceId, 'higher');
 });
 
 it('keeps a stronger obscure similar title ahead of a weaker popular one', async () => {
-  const settings = getSettings().main;
-  const original = settings.smartSearchRerank;
-  settings.smartSearchRerank = false;
   const engine = {
     phase: 'ready' as const,
     downloadBytes: 0,
@@ -1706,12 +1415,8 @@ it('keeps a stronger obscure similar title ahead of a weaker popular one', async
       ];
     },
   };
-  try {
-    const result = await service.similar('movie', 'seed', {});
-    assert.equal(result[0].document.sourceId, 'relevant');
-  } finally {
-    settings.smartSearchRerank = original;
-  }
+  const result = await service.similar('movie', 'seed', {});
+  assert.equal(result[0].document.sourceId, 'relevant');
 });
 
 it('fills More Like This from verified topics and cached public links before asking the provider', async (t) => {
@@ -1810,7 +1515,7 @@ it('starts confirmed fallback while plot matches are still being read', async (t
   t.after(() => service.close());
   let completed = false;
   const lookup = service
-    .similar('movie', seed.sourceId, {}, 'en', { preview: true })
+    .similar('movie', seed.sourceId, {}, 'en', { limit: 12 })
     .then((matches) => {
       completed = true;
       return matches;
@@ -1826,9 +1531,6 @@ it('starts confirmed fallback while plot matches are still being read', async (t
 });
 
 it('reuses indexed and computed vectors only for identical remote descriptions', async () => {
-  const settings = getSettings().main;
-  const original = settings.smartSearchRerank;
-  settings.smartSearchRerank = false;
   const seed = { ...document, sourceId: '1', title: 'Seed' };
   const remoteNoise = {
     ...document,
@@ -1901,31 +1603,27 @@ it('reuses indexed and computed vectors only for identical remote descriptions',
       return [[]];
     },
   };
-  try {
-    const result = await service.similar('movie', '1', {});
-    assert.deepEqual(
-      result.map((item) => item.document.sourceId),
-      ['3', '2']
-    );
-    assert.equal(embedded.length, 1);
-    assert.match(embedded[0], /Unrelated/);
+  const result = await service.similar('movie', '1', {});
+  assert.deepEqual(
+    result.map((item) => item.document.sourceId),
+    ['3', '2']
+  );
+  assert.equal(embedded.length, 1);
+  assert.match(embedded[0], /Unrelated/);
 
-    engine.phase = 'idle';
-    assert.deepEqual(await service.similar('movie', '1', {}), result);
-    assert.equal(embedded.length, 1);
+  engine.phase = 'idle';
+  assert.deepEqual(await service.similar('movie', '1', {}), result);
+  assert.equal(embedded.length, 1);
 
-    engine.phase = 'ready';
-    remoteNoise.overview = 'New Unrelated synopsis';
-    const { similarLists } = service as unknown as {
-      similarLists: { clear(): void };
-    };
-    similarLists.clear();
-    await service.similar('movie', '1', {});
-    assert.equal(embedded.length, 2);
-    assert.match(embedded[1], /New Unrelated synopsis/);
-  } finally {
-    settings.smartSearchRerank = original;
-  }
+  engine.phase = 'ready';
+  remoteNoise.overview = 'New Unrelated synopsis';
+  const { similarLists } = service as unknown as {
+    similarLists: { clear(): void };
+  };
+  similarLists.clear();
+  await service.similar('movie', '1', {});
+  assert.equal(embedded.length, 2);
+  assert.match(embedded[1], /New Unrelated synopsis/);
 });
 
 it('ranks cold-start titles from the local catalog, honoring filters and dismissals', async (t) => {
@@ -2011,7 +1709,6 @@ it('shares one indexed plan across consecutive More Like This shelf and browse r
   t.after(() => service.close());
   const scans = t.mock.method(store, 'searchNeighbors');
   const preview = await service.similar('movie', '1', {}, 'en', {
-    preview: true,
     limit: 12,
   });
   const browse = await service.similar('movie', '1', {}, 'en', { limit: 31 });

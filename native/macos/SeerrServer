@@ -11,7 +11,6 @@ export CONFIG_DIRECTORY HOST PORT UV_THREADPOOL_SIZE
 export NODE_ENV=production NEXT_TELEMETRY_DISABLED=1
 export SEERR_LLAMA_SERVER="$resources/runtime/llama-server"
 export SEERR_VECTOR_EXTENSION="$resources/runtime/seerrvectors.dylib"
-export SEERR_NATIVE_METAL_RERANK=1
 
 # Next writes its image cache in the working directory. Keep the writable
 # cache in Seerr's data directory beside links to the signed release.

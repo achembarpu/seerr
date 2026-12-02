@@ -5,7 +5,6 @@ import useToasts from '@app/hooks/useToasts';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
 import {
-  AdjustmentsHorizontalIcon,
   ArrowDownOnSquareIcon,
   ArrowPathIcon,
   MagnifyingGlassIcon,
@@ -18,7 +17,6 @@ import type { SmartSearchService } from '@server/lib/smartSearch/service';
 import axios from 'axios';
 import { Field, Form, Formik } from 'formik';
 import Link from 'next/link';
-import type { ChangeEvent } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR, { mutate } from 'swr';
 import { indexProgress } from './indexProgress';
@@ -29,14 +27,6 @@ type SmartStatus = ReturnType<SmartSearchService['status']> & {
     indexed: number;
     total: number;
     indexing: boolean;
-    error?: string;
-  };
-  reranker?: {
-    enabled: boolean;
-    phase: string;
-    downloadBytes: number;
-    downloadTotal: number;
-    activeDevice?: string;
     error?: string;
   };
 };
@@ -66,7 +56,7 @@ const messages = defineMessages('components.Settings.SettingsMain', {
   smartSearchStatus: 'Status: {phase}; indexed titles: {count}',
   smartSearchDevice: 'Smart search inference device',
   smartSearchDeviceTip:
-    'Choose a detected GPU or CPU. Automatic uses a GPU when available and falls back to CPU. The host inference service handles embeddings; reranking uses a local device.',
+    'Choose a detected GPU or CPU. Automatic uses a GPU when available and falls back to CPU. The host inference service handles embeddings.',
   smartSearchDeviceAuto: 'Automatic',
   smartSearchDeviceCpu: 'CPU',
   smartSearchDeviceHost: 'Host inference service (for example, macOS Metal)',
@@ -83,8 +73,6 @@ const messages = defineMessages('components.Settings.SettingsMain', {
   smartCardDescription:
     'Find movies and series by their descriptions, and discover similar titles. Uses a locally downloaded embedding model.',
   plexHistorySettings: 'Manage Plex watch history in Linked Accounts',
-  rerankCardTitle: 'Relevance reranking',
-  rerankRequiresSmart: 'Turn on smart search to use reranking.',
   titleSources: 'Title index sources',
   descriptionIndex: 'Description index',
   indexedTitles: 'Indexed titles',
@@ -94,7 +82,6 @@ const messages = defineMessages('components.Settings.SettingsMain', {
   embeddingModelStatus: 'Embedding model: {phase}',
   unsavedChanges: 'You have unsaved changes.',
   embeddingDownload: 'Embedding model download',
-  rerankerDownload: 'Reranker model download',
   searchSettings: 'Search',
   searchSettingsTitle: 'Search Settings',
   searchSettingsDescription: 'Configure local search, indexing and inference.',
@@ -119,16 +106,6 @@ const messages = defineMessages('components.Settings.SettingsMain', {
   popularSeries: 'series',
   scanProgressDetailed: 'Indexing {mediaType} from {period}, page {page}',
   scanPausedDetailed: 'Indexing paused at {period}, {mediaType}, page {page}',
-  rerank: 'Refine More like this with local reranking',
-  rerankTip:
-    'Download a separate 396 MB multilingual model when needed to refine similar-title results. It requires additional inference memory.',
-  rerankStatus: 'Reranker: {phase}',
-  rerankCandidates: 'Maximum candidates to rerank',
-  rerankCandidatesTip:
-    'More candidates can improve coverage but take more time and inference resources.',
-  rerank20: '20 — faster',
-  rerank40: '40 — balanced',
-  rerank80: '80 — more thorough',
   titleRefreshInterval: 'Title index refresh schedule',
   titleRefreshIntervalTip:
     'Daily and weekly check for title updates automatically. Manual only uses the current index until Refresh now is pressed.',
@@ -201,9 +178,7 @@ const SettingsSearch = () => {
       status?.indexing ||
       status?.phase === 'downloading' ||
       status?.phase === 'starting' ||
-      status?.lexical?.indexing ||
-      status?.reranker?.phase === 'downloading' ||
-      status?.reranker?.phase === 'starting'
+      status?.lexical?.indexing
         ? 3000
         : 30000,
     revalidateOnFocus: false,
@@ -259,8 +234,6 @@ const SettingsSearch = () => {
               data.localTitleSearchRefreshInterval ?? 'daily',
             smartSearch: data.smartSearch,
             smartSearchLiveKeywords: data.smartSearchLiveKeywords ?? true,
-            smartSearchRerank: data.smartSearchRerank ?? false,
-            smartSearchRerankCandidates: data.smartSearchRerankCandidates ?? 40,
             smartSearchRefreshInterval:
               data.smartSearchRefreshInterval ?? 'daily',
             smartSearchDevice: data.smartSearchDevice || 'auto',
@@ -287,7 +260,7 @@ const SettingsSearch = () => {
             }
           }}
         >
-          {({ values, setFieldValue, isSubmitting, dirty }) => (
+          {({ values, isSubmitting, dirty }) => (
             <Form className="space-y-6" data-testid="settings-search-form">
               <section className="overflow-hidden rounded-lg bg-gray-800 shadow ring-1 ring-gray-700">
                 <div className="flex items-start justify-between gap-4 p-5 sm:p-6">
@@ -797,119 +770,6 @@ const SettingsSearch = () => {
                               )}
                               bytes={smartStatus.downloadBytes}
                               total={smartStatus.downloadTotal}
-                            />
-                          )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </section>
-
-              <section className="overflow-hidden rounded-lg bg-gray-800 shadow ring-1 ring-gray-700">
-                <div className="flex items-start justify-between gap-4 p-5 sm:p-6">
-                  <div className="flex min-w-0 items-start gap-4">
-                    <div className="rounded-lg bg-indigo-500/10 p-2.5 text-indigo-400 ring-1 ring-inset ring-indigo-500/20">
-                      <AdjustmentsHorizontalIcon className="h-5 w-5" />
-                    </div>
-                    <div>
-                      <h4 className="text-lg font-semibold text-gray-100">
-                        {intl.formatMessage(messages.rerankCardTitle)}
-                      </h4>
-                      <p className="mt-1 max-w-2xl text-sm leading-5 text-gray-400">
-                        {intl.formatMessage(messages.rerankTip)}
-                      </p>
-                      {!values.smartSearch && (
-                        <p className="mt-2 text-sm text-gray-400">
-                          {intl.formatMessage(messages.rerankRequiresSmart)}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                  <label
-                    htmlFor="smartSearchRerank"
-                    className="flex shrink-0 items-center gap-2 text-sm text-gray-300"
-                  >
-                    <span>{intl.formatMessage(messages.enabled)}</span>
-                    <Field
-                      type="checkbox"
-                      id="smartSearchRerank"
-                      name="smartSearchRerank"
-                      disabled={!values.smartSearch}
-                    />
-                  </label>
-                </div>
-                {values.smartSearch && values.smartSearchRerank && (
-                  <div className="space-y-5 border-t border-gray-700 p-5 sm:p-6">
-                    <div className="grid gap-2 sm:grid-cols-3 sm:items-start sm:gap-4">
-                      <label
-                        htmlFor="smartSearchRerankCandidates"
-                        className="text-label"
-                      >
-                        {intl.formatMessage(messages.rerankCandidates)}
-                        <span className="label-tip">
-                          {intl.formatMessage(messages.rerankCandidatesTip)}
-                        </span>
-                      </label>
-                      <div className="sm:col-span-2">
-                        <Field
-                          as="select"
-                          id="smartSearchRerankCandidates"
-                          name="smartSearchRerankCandidates"
-                          className="w-full sm:max-w-xs"
-                          onChange={(event: ChangeEvent<HTMLSelectElement>) =>
-                            setFieldValue(
-                              'smartSearchRerankCandidates',
-                              Number(event.target.value)
-                            )
-                          }
-                        >
-                          <option value={20}>
-                            {intl.formatMessage(messages.rerank20)}
-                          </option>
-                          <option value={40}>
-                            {intl.formatMessage(messages.rerank40)}
-                          </option>
-                          <option value={80}>
-                            {intl.formatMessage(messages.rerank80)}
-                          </option>
-                          {![20, 40, 80].includes(
-                            values.smartSearchRerankCandidates
-                          ) && (
-                            <option value={values.smartSearchRerankCandidates}>
-                              {values.smartSearchRerankCandidates}
-                            </option>
-                          )}
-                        </Field>
-                      </div>
-                    </div>
-                    {smartStatus?.reranker?.enabled && (
-                      <div className="rounded-md bg-gray-900/50 p-4 text-sm text-gray-300 ring-1 ring-gray-700">
-                        <p className="font-medium text-gray-200">
-                          {intl.formatMessage(messages.rerankStatus, {
-                            phase: smartStatus.reranker.phase,
-                          })}
-                        </p>
-                        {smartStatus.reranker.activeDevice && (
-                          <p className="mt-1 text-gray-400">
-                            {intl.formatMessage(
-                              messages.smartSearchActiveDevice,
-                              { device: smartStatus.reranker.activeDevice }
-                            )}
-                          </p>
-                        )}
-                        {smartStatus.reranker.error && (
-                          <p className="mt-1 text-red-400">
-                            {smartStatus.reranker.error}
-                          </p>
-                        )}
-                        {smartStatus.reranker.phase === 'downloading' &&
-                          smartStatus.reranker.downloadTotal > 0 && (
-                            <ModelProgress
-                              label={intl.formatMessage(
-                                messages.rerankerDownload
-                              )}
-                              bytes={smartStatus.reranker.downloadBytes}
-                              total={smartStatus.reranker.downloadTotal}
                             />
                           )}
                       </div>

@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'crypto';
 import { LRUCache } from 'lru-cache';
 import { endianness } from 'node:os';
 import sqlite3 from 'sqlite3';
+import { timeLoopTag } from './plotConcepts';
 import {
   type SmartDocument,
   type SmartFilters,
@@ -14,7 +15,6 @@ import { prepareCosine } from './vectors';
 export interface SmartMatch {
   document: SmartDocument;
   score: number;
-  reranked?: boolean;
   relevanceScore?: number;
   seedTitle?: string;
   seedBasis?: MatchExplanation['basis'];
@@ -1454,7 +1454,8 @@ export class SmartStore {
                 1,
                 first.weight * 0.72 +
                   (second?.weight ?? 0) * 0.43 +
-                  (third?.weight ?? 0) * 0.18
+                  (third?.weight ?? 0) * 0.18 +
+                  (shared.some(({ key }) => key === timeLoopTag) ? 0.2 : 0)
               );
               return [
                 {
@@ -1468,8 +1469,10 @@ export class SmartStore {
                     )
                     .sort(
                       (a, b) =>
+                        Number(b.key === timeLoopTag) -
+                          Number(a.key === timeLoopTag) ||
                         Number(/^based on /iu.test(a.label)) -
-                        Number(/^based on /iu.test(b.label))
+                          Number(/^based on /iu.test(b.label))
                     )
                     .slice(0, 3)
                     .map(({ label }) => label),

@@ -85,6 +85,33 @@ it('uses a second interest and demotes near-identical plots without forcing weak
   );
 });
 
+it('keeps a verified shared time loop when the synopses emphasize different settings', () => {
+  const title = document('repeated-day', { keywords: ['time loop'] });
+  const seed = {
+    document: document('seed', { keywords: ['time loop'] }),
+    vector: quantize([1, 0]),
+  };
+  const pools = [
+    {
+      seed,
+      recency: 1,
+      local: Array.from({ length: 24 }, (_, i) => ({
+        document: document(`setting-${i}`),
+        score: 0.61,
+      })),
+      remote: [],
+      keywords: [{ document: title, score: 0.7, topics: ['time loop'] }],
+    },
+  ];
+  const vectors = new Map([['movie:repeated-day', quantize([0.34, 0.94])]]);
+  for (const mode of ['similar', 'discover'] as const) {
+    const match = rankRecommendationPools(pools, vectors, 30, [], mode).find(
+      ({ document }) => document.sourceId === 'repeated-day'
+    );
+    assert.deepEqual(match?.topics, ['time loop']);
+  }
+});
+
 it('compares good neighbors across seeds with different cosine baselines', () => {
   const pool = (name: string, nearest: number, neighborhood: number) => ({
     recency: 1,

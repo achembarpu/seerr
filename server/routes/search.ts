@@ -177,7 +177,6 @@ searchRoutes.get('/smart', async (req, res, next) => {
       ...card,
       matchScore: matches[index].score,
       searchMethods: matches[index].methods,
-      reranked: matches[index].reranked ?? false,
     }));
     return res
       .status(200)
@@ -440,7 +439,7 @@ searchRoutes.get('/smart/similar', async (req, res, next) => {
       String(req.query.id),
       smartFilters(req.query),
       (req.query.language as string) ?? req.locale,
-      { preview, limit }
+      { limit }
     );
     const results = await smartCards(
       matches.slice(offset, offset + size),

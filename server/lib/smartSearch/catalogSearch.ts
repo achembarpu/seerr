@@ -1,4 +1,5 @@
 import { normalizeTitle } from '@server/lib/searchIndex/ranking';
+import { asksForTimeLoop, timeLoopTag } from './plotConcepts';
 import { asksForShortFilms } from './shortFilmQuery';
 import {
   catalogTagKey,
@@ -29,6 +30,32 @@ const cozyTags = [
   'warm',
   'slice of life',
 ];
+const cozyTagKeys = new Set(cozyTags.map(catalogTagKey));
+const everydayTags = [
+  'everydaylife',
+  'sliceoflife',
+  'ruralarea',
+  'seasidetown',
+  'smalltown',
+  'rurallife',
+  'countryside',
+];
+const intenseTags = [
+  'intense',
+  'suspenseful',
+  'frightening',
+  'violent',
+  'gruesome',
+  'battle',
+  'combat',
+  'revenge',
+];
+const intenseGenres = [28, 53, 27, 80]; // Action, Thriller, Horror, Crime
+const cozyDescriptors =
+  /^(?:cozy|cosy|comforting|heartwarming|wholesome|gentle|family|fantasy|funny|comedy|anime)$/iu;
+const japaneseCozyMovie =
+  /^(?:心温まる|ほのぼの(?:した|とした)?)\s*アニメ映画[。！？]?$/u;
+const timeLoopKey = catalogTagKey(timeLoopTag);
 const romanticComedyTags = ['romantic comedy', 'romcom', 'rom com'];
 const romanticComedyOnly =
   /^(?:(?:a|some) )?(?:romantic comed(?:y|ies)|rom[- ]?coms?)(?: (?:films?|movies?))?[.!?]*$/iu;
@@ -50,6 +77,10 @@ export function catalogSearchQuery(query: string, filters: SmartFilters) {
     eligible.mediaType ??= 'movie';
     eligible.genre ??= 10749;
   }
+  const terms = plotSearchWords(query).filter(
+    (term) => !catalogFormats.test(term)
+  );
+  const wantsLoop = asksForTimeLoop(query);
   return {
     filters: eligible,
     wantsShorts,
@@ -57,10 +88,14 @@ export function catalogSearchQuery(query: string, filters: SmartFilters) {
       wantsRomanticComedy &&
       eligible.mediaType === 'movie' &&
       eligible.genre === 10749,
-    terms: plotSearchWords(query)
-      .filter((term) => !catalogFormats.test(term))
-      .join(' '),
-    tags: wantsCozy ? cozyTags : [],
+    terms: terms.join(' '),
+    tags: [...(wantsCozy ? cozyTags : []), ...(wantsLoop ? [timeLoopTag] : [])],
+    cozyMovie:
+      wantsCozy &&
+      !wantsShorts &&
+      eligible.mediaType === 'movie' &&
+      (terms.every((term) => cozyDescriptors.test(term)) ||
+        japaneseCozyMovie.test(query)),
     embeddingQuery:
       wantsShorts && wantsCozy && eligible.genre === 16
         ? `${query}. A warm, gentle story of kindness and friendship.`
@@ -68,15 +103,17 @@ export function catalogSearchQuery(query: string, filters: SmartFilters) {
   };
 }
 
-function isShort(document: SmartDocument): boolean {
+function isShort(
+  document: SmartDocument,
+  tags: ReadonlyMap<string, string>
+): boolean {
   if (document.mediaType !== 'movie') return false;
   if (typeof document.runtime === 'number' && document.runtime > 0)
     return document.runtime <= 40;
-  const tags = document.keywords?.map(catalogTagKey) ?? [];
-  if (tags.includes('shortcompilation')) return false;
+  if (tags.has('shortcompilation')) return false;
   return (
-    tags.includes('shortfilm') ||
-    tags.includes('shortfilms') ||
+    tags.has('shortfilm') ||
+    tags.has('shortfilms') ||
     /^(?:in )?(?:(?:this is )?(?:a|an)|this|the) (?:award-winning |animated |stop[- ]motion |documentary )*short (?:film\b|documentary\b)|^(?:an?|this) (?:animated|stop[- ]motion) short\b/iu.test(
       document.overview.trim()
     )
@@ -227,29 +264,65 @@ export async function rankCatalogMatches(
     .catch(() => undefined);
   signal?.throwIfAborted();
 
-  const mood = new Set(intent.tags.map(catalogTagKey));
+  const requestedTags = new Set(intent.tags.map(catalogTagKey));
   const candidatesWithFormat = items.flatMap(
     ({ document, methods, similarity, text, tags }) => {
       const exact = exactCatalogTitle(query, document);
-      const short = isShort(document);
+      const catalogTags = new Map(
+        document.keywords?.map((tag) => [catalogTagKey(tag), tag])
+      );
+      const short = isShort(document, catalogTags);
       if (intent.wantsShorts && !short && !exact) return [];
       if (intent.genreOnly && !document.genreIds.includes(35)) return [];
-      const matchingMood = new Set(
-        document.keywords?.map(catalogTagKey).filter((tag) => mood.has(tag))
+      const supported = [...requestedTags].filter((tag) =>
+        catalogTags.has(tag)
       );
+      const moodCount = supported.filter((tag) => cozyTagKeys.has(tag)).length;
+      const cozyMovie = intent.cozyMovie;
+      // A bare mood request has little plot text to compare. Require some
+      // mood evidence before treating an ordinary setting as corroboration.
+      const everyday =
+        cozyMovie &&
+        moodCount > 0 &&
+        everydayTags.some((tag) => catalogTags.has(tag));
+      const intense =
+        cozyMovie &&
+        (intenseGenres.some((genre) => document.genreIds.includes(genre)) ||
+          intenseTags.some((tag) => catalogTags.has(tag)));
+      const moodScore = cozyMovie
+        ? (moodCount > 0 ? 0.13 : 0) +
+          (moodCount > 1 ? 0.085 : 0) +
+          (moodCount > 2 ? 0.048 : 0)
+        : 0.07 * Math.min(3, moodCount);
       const score =
-        (similarity ?? 0) +
+        (similarity ?? 0) * (cozyMovie ? 0.62 : 1) +
         0.055 * (text ?? 0) +
         0.05 * (tags ?? 0) +
         searchAudienceBonus(document.voteCount) +
-        0.07 * Math.min(3, matchingMood.size) -
+        moodScore +
+        (supported.includes(timeLoopKey) ? 0.21 : 0) +
+        (everyday ? 0.078 : 0) -
+        (intense ? 0.075 : 0) -
         (short && !intent.wantsShorts && !exact ? 0.1 : 0);
-      return [{ document, methods, score, exact }];
+      if (supported.length && !methods.includes('tmdb-keyword'))
+        methods.push('tmdb-keyword');
+      return {
+        document,
+        methods,
+        score,
+        exact,
+        topics: supported.slice(0, 3).map((tag) => catalogTags.get(tag)!),
+      };
     }
   );
   return candidatesWithFormat
     .sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score)
-    .map(({ document, methods, score }) => ({ document, methods, score }));
+    .map(({ document, methods, score, topics }) => ({
+      document,
+      methods,
+      score,
+      topics,
+    }));
 }
 
 export { romanticComedyTags };

@@ -26,7 +26,6 @@ import {
   extendedRecommendationNeighbors,
   recommendationKey,
   recommendationLimit,
-  recommendationPreviewLimit,
   recommendationSeedLookback,
   selectRecommendationSeeds,
   standardRecommendationNeighbors,
@@ -80,32 +79,18 @@ const changeWindowDays = 3;
 const maxChangePages = 500;
 const changeFetchConcurrency = 4;
 const changeFetchInterval = 250;
-const rerankCacheLimit = 1024;
-const rerankCacheTtl = 5 * 60 * 1000;
 const denseCacheLimit = 8;
 const denseCacheTtl = 30 * 1000;
 const searchShortlistSize = 30;
 const similarPreviewNeighbors = 80;
 const relatedFallbackTimeout = 850;
 const partialContentTtl = 30_000;
-const defaultRerankLimit = 40;
-const maxRerankLimit = 80;
 
 const shiftDay = (date: string, days: number) =>
   new Date(Date.parse(`${date}T00:00:00Z`) + days * interval)
     .toISOString()
     .slice(0, 10);
 const searchFallbackTimeout = 550;
-
-const rerankLimit = (maximum: number) =>
-  Math.max(
-    1,
-    Math.min(
-      maximum,
-      Number(getSettings().main.smartSearchRerankCandidates) ||
-        defaultRerankLimit
-    )
-  );
 
 const matchKey = ({ document }: SmartMatch) =>
   `${document.mediaType}:${document.source}:${document.sourceId}`;
@@ -182,38 +167,6 @@ const matchesFilters = (doc: SmartDocument, f: SmartFilters): boolean =>
   (f.minRating === undefined || doc.voteAverage >= f.minRating) &&
   (f.minVotes === undefined || doc.voteCount >= f.minVotes);
 
-/** Fuse independent ranked candidate lists without comparing incompatible score scales. */
-export function fuseSmartCandidates(
-  lists: SmartMatch[][],
-  limit = 100
-): SmartMatch[] {
-  const entries = new Map<
-    string,
-    { item: SmartMatch; rank: number; order: number }
-  >();
-  let order = 0;
-  for (const list of lists)
-    list.forEach((item, index) => {
-      const key = matchKey(item);
-      const existing = entries.get(key);
-      if (existing) {
-        existing.rank += 1 / (40 + index + 1);
-        for (const method of item.methods ?? [])
-          if (!existing.item.methods?.includes(method))
-            existing.item.methods?.push(method);
-      } else
-        entries.set(key, {
-          item: { ...item, methods: [...(item.methods ?? [])] },
-          rank: 1 / (40 + index + 1),
-          order: order++,
-        });
-    });
-  return [...entries.values()]
-    .sort((a, b) => b.rank - a.rank || a.order - b.order)
-    .slice(0, limit)
-    .map(({ item, rank }) => ({ ...item, score: rank }));
-}
-
 export class SmartSearchService {
   constructor(
     private readonly enabled: () => boolean = () =>
@@ -234,19 +187,6 @@ export class SmartSearchService {
     private readonly createStore: () => SmartStore = () =>
       new SmartStore(path.join(appDataPath(), 'smart-search.sqlite3'))
   ) {}
-  private readonly reranker = new EmbeddingEngine(
-    () => getSettings().main.smartSearchDevice || 'auto',
-    'reranking'
-  );
-  private rerankerError?: string;
-  private rerankerRetryAt = 0;
-  private rerankerBusy = false;
-  private rerankerDone?: Promise<void>;
-  private rerankCacheGeneration = 0;
-  private readonly rerankScoreCache = new Map<
-    string,
-    { score: number; expiresAt: number }
-  >();
   private retrievalWarning?: string;
   private denseBusy = false;
   private denseWaiters = 0;
@@ -256,7 +196,6 @@ export class SmartSearchService {
     string,
     { version: string; expiresAt: number; matches: SmartMatch[] }
   >();
-  private rerankerIdle?: NodeJS.Timeout;
   private closing = false;
   private store?: SmartStore;
   private opening?: Promise<SmartStore>;
@@ -304,7 +243,7 @@ export class SmartSearchService {
   private readonly similarLists = new LRUCache<
     string,
     Promise<{
-      take: (limit: number, preview: boolean) => Promise<SmartMatch[]>;
+      take: (limit: number) => SmartMatch[];
       complete: boolean;
       contentComplete?: boolean;
     }>
@@ -355,14 +294,6 @@ export class SmartSearchService {
       deviceWarning: this.engine.deviceWarning,
       lexical: this.lexicalStatus(),
       retrievalWarning: this.retrievalWarning,
-      reranker: {
-        enabled: this.rerankerEnabled(),
-        phase: this.reranker.phase,
-        downloadBytes: this.reranker.downloadBytes,
-        downloadTotal: this.reranker.downloadTotal,
-        activeDevice: this.reranker.activeDevice,
-        error: this.rerankerError,
-      },
     };
   }
 
@@ -378,208 +309,14 @@ export class SmartSearchService {
     };
   }
 
-  private rerankerEnabled(): boolean {
-    return this.enabled() && !!getSettings().main.smartSearchRerank;
-  }
-
-  private async prepareReranker(): Promise<void> {
-    if (!this.rerankerEnabled()) return;
-    if (this.reranker.phase !== 'ready') this.clearRerankScores();
-    if (this.rerankerIdle) clearTimeout(this.rerankerIdle);
-    this.rerankerIdle = undefined;
-    if (this.runtimeController.signal.aborted)
-      this.runtimeController = new AbortController();
-    try {
-      await this.reranker.start(this.runtimeController.signal);
-      this.rerankerError = undefined;
-    } catch (error) {
-      this.rerankerError =
-        error instanceof Error ? error.message : String(error);
-      this.rerankerRetryAt = Date.now() + 60000;
-      throw error;
-    }
-  }
-
-  private releaseReranker(): void {
-    if (this.rerankerIdle) clearTimeout(this.rerankerIdle);
-    this.rerankerIdle = setTimeout(
-      () => {
-        this.reranker.stop();
-        this.clearRerankScores();
-        this.rerankerIdle = undefined;
-      },
-      15 * 60 * 1000
-    );
-    this.rerankerIdle.unref();
-  }
-
-  private warmReranker(): void {
-    if (
-      !this.rerankerEnabled() ||
-      this.reranker.phase !== 'idle' ||
-      Date.now() < this.rerankerRetryAt
-    )
-      return;
-    void this.prepareReranker()
-      .then(() => this.releaseReranker())
-      .catch(() => undefined);
-  }
-
-  private clearRerankScores(): void {
-    this.rerankCacheGeneration++;
-    this.rerankScoreCache.clear();
-  }
-
   private clearDenseCache(): void {
     this.denseCacheGeneration++;
     this.denseCache.clear();
   }
 
-  private cachedRerankScore(key: string, now: number): number | undefined {
-    const value = this.rerankScoreCache.get(key);
-    if (!value) return undefined;
-    this.rerankScoreCache.delete(key);
-    if (value.expiresAt <= now) return undefined;
-    this.rerankScoreCache.set(key, value);
-    return value.score;
-  }
-
-  private rememberRerankScore(key: string, score: number, now: number): void {
-    this.rerankScoreCache.delete(key);
-    this.rerankScoreCache.set(key, { score, expiresAt: now + rerankCacheTtl });
-    while (this.rerankScoreCache.size > rerankCacheLimit)
-      this.rerankScoreCache.delete(this.rerankScoreCache.keys().next().value!);
-  }
-
-  private async rerank(
-    query: string,
-    candidates: SmartMatch[],
-    maxCandidates = maxRerankLimit,
-    timeout = 6000,
-    signal?: AbortSignal
-  ): Promise<SmartMatch[]> {
-    signal?.throwIfAborted();
-    if (!this.rerankerEnabled() || !candidates.length) return candidates;
-    if (this.reranker.phase !== 'ready') {
-      this.clearRerankScores();
-      this.warmReranker();
-      return candidates;
-    }
-    const limit = rerankLimit(maxCandidates);
-    const prefix = candidates.slice(0, limit);
-    const docs = prefix.map(({ document }) => documentText(document));
-    const modelQuery = query.slice(0, 600);
-    const keys = docs.map((doc) => JSON.stringify([modelQuery, doc]));
-    const generation = this.rerankCacheGeneration;
-    const readScores = () => {
-      const now = performance.now();
-      return keys.map((key) => this.cachedRerankScore(key, now));
-    };
-    let values = readScores();
-    if (
-      values.some((score) => score === undefined) &&
-      this.rerankerBusy &&
-      this.rerankerDone
-    ) {
-      await Promise.race([
-        this.rerankerDone,
-        delay(750, undefined, { signal }),
-      ]);
-      if (this.rerankerBusy || generation !== this.rerankCacheGeneration)
-        return candidates;
-      values = readScores();
-    }
-    if (!this.rerankerEnabled() || this.reranker.phase !== 'ready')
-      return candidates;
-    const missing = new Map<string, string>();
-    values.forEach((score, index) => {
-      if (score === undefined) missing.set(keys[index], docs[index]);
-    });
-    let finish: () => void = () => undefined;
-    if (missing.size) {
-      this.rerankerBusy = true;
-      this.rerankerDone = new Promise<void>((resolve) => {
-        finish = resolve;
-      });
-    }
-    try {
-      if (missing.size) {
-        const missingKeys = [...missing.keys()];
-        const newScores = await this.reranker.rerank(
-          modelQuery,
-          [...missing.values()],
-          timeout,
-          signal
-        );
-        if (
-          newScores.length !== missingKeys.length ||
-          newScores.some((score) => !Number.isFinite(score))
-        )
-          throw new Error('Invalid reranker response');
-        if (
-          generation !== this.rerankCacheGeneration ||
-          !this.rerankerEnabled() ||
-          this.reranker.phase !== 'ready'
-        )
-          return candidates;
-        const now = performance.now();
-        missingKeys.forEach((key, index) =>
-          this.rememberRerankScore(key, newScores[index], now)
-        );
-        const computed = new Map(
-          missingKeys.map((key, index) => [key, newScores[index]])
-        );
-        // Keep scores that were valid when the request started. A cached
-        // entry can expire while inference for the other documents runs.
-        values = values.map(
-          (score, index) => score ?? computed.get(keys[index])
-        );
-        this.rerankerError = undefined;
-        this.rerankerRetryAt = 0;
-      }
-      const scores = values.map((score) => {
-        if (score === undefined) throw new Error('Incomplete reranker scores');
-        return score;
-      });
-      const baseline = prefix.map(
-        (item, index): SmartMatch => ({
-          ...item,
-          reranked: true,
-          relevanceScore: scores[index],
-        })
-      );
-      const ranked = baseline
-        .map((item, i) => ({ ...item, score: scores[i] }))
-        .sort((a, b) => b.score - a.score);
-      // The model can demote good cross-language matches. Combine rankings
-      // without comparing uncalibrated scores, retaining a retrieval bias.
-      return fuseSmartCandidates([baseline, ranked, ranked], limit).concat(
-        candidates.slice(limit)
-      );
-    } catch (error) {
-      signal?.throwIfAborted();
-      this.clearRerankScores();
-      this.rerankerError =
-        error instanceof Error ? error.message : String(error);
-      logger.warn('Smart reranking unavailable; using hybrid order', {
-        label: 'Smart Search',
-        errorMessage: this.rerankerError,
-      });
-      return candidates;
-    } finally {
-      if (missing.size) {
-        this.rerankerBusy = false;
-        finish();
-        this.rerankerDone = undefined;
-      }
-      this.releaseReranker();
-    }
-  }
-
   start(): void {
     if (this.closing) return;
     if (!this.enabled()) {
-      this.clearRerankScores();
       this.clearDenseCache();
       this.relatedEmbeddings.clear();
       this.recommendationLists.clear();
@@ -596,8 +333,6 @@ export class SmartSearchService {
       if (this.idleTimer) clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
       this.engine.stop();
-      this.reranker.stop();
-      if (this.rerankerIdle) clearTimeout(this.rerankerIdle);
       return;
     }
     this.store?.resumeLexical();
@@ -627,7 +362,6 @@ export class SmartSearchService {
     this.recommendationLists.clear();
     this.catalogCandidates.clear();
     this.similarLists.clear();
-    this.clearRerankScores();
     this.clearDenseCache();
     this.relatedEmbeddings.clear();
     if (this.timer) clearTimeout(this.timer);
@@ -637,8 +371,6 @@ export class SmartSearchService {
     this.runtimeController.abort();
     this.stopCatalogRefresh();
     this.engine.stop();
-    this.reranker.stop();
-    if (this.rerankerIdle) clearTimeout(this.rerankerIdle);
     if (!this.controller) this.start();
   }
 
@@ -1811,18 +1543,15 @@ export class SmartSearchService {
     filters: SmartFilters,
     language?: string,
     {
-      preview = false,
       limit = 30,
       mode = 'similar',
       indexedOnly = false,
     }: {
-      preview?: boolean;
       limit?: number;
       mode?: Extract<RecommendationMode, 'similar' | 'related'>;
       indexedOnly?: boolean;
     } = {}
   ): Promise<SmartMatch[]> {
-    if (!preview && !this.closing) this.warmReranker();
     const applied = { ...filters, mediaType: filters.mediaType ?? type };
     const key = JSON.stringify([
       type,
@@ -1864,7 +1593,7 @@ export class SmartSearchService {
     };
     try {
       const { take, complete } = await pending;
-      const matches = await take(limit, preview);
+      const matches = take(limit);
       if (!matches.length || !complete) drop();
       return matches;
     } catch (error) {
@@ -1929,7 +1658,7 @@ export class SmartSearchService {
         mode
       );
       return {
-        take: async (limit: number) => rank(limit),
+        take: rank,
         complete: !this.enabled(),
       };
     }
@@ -2022,57 +1751,8 @@ export class SmartSearchService {
 
     const hydrated = await this.hydrateRecommendationPools(store, [pool]);
     const rank = createRecommendationRanker(hydrated.pools, vectors, [], mode);
-    let refinement: Promise<SmartMatch[]> | undefined;
-    const prefix = recommendationPreviewLimit;
-    const budget = 8;
-    const take = async (limit: number, preview: boolean) => {
-      const candidates = rank(limit);
-      const accelerated =
-        !!this.reranker.activeDevice &&
-        !/cpu|accelerate/i.test(this.reranker.activeDevice);
-      if (
-        preview ||
-        !accelerated ||
-        !seed.document.overview ||
-        !this.rerankerEnabled() ||
-        this.reranker.phase !== 'ready' ||
-        candidates.length < prefix + budget
-      )
-        return candidates;
-      // The carousel and browse page share the strongest deterministic
-      // matches. The model can refine the next group once, on demand.
-      refinement ??= (async () => {
-        const block = rank(prefix + budget).slice(prefix);
-        if (this.rerankerBusy || block[0].score - block.at(-1)!.score > 0.1)
-          return block;
-        const query = `Find a similar story with a comparable premise, central conflict and tone. ${documentText(seed.document)}`;
-        const inferred = (await this.rerank(query, block, budget, 700)).filter(
-          ({ reranked }) => reranked
-        );
-        if (!inferred.length) return block;
-        const order = new Map(
-          inferred.map((item, index) => [matchKey(item), index])
-        );
-        return block
-          .slice(0, inferred.length)
-          .map((item, index) => ({
-            item,
-            score:
-              item.score +
-              (0.07 * (index - (order.get(matchKey(item)) ?? index))) / budget,
-          }))
-          .sort((a, b) => b.score - a.score)
-          .map(({ item }): SmartMatch => ({ ...item, reranked: true }))
-          .concat(block.slice(inferred.length));
-      })();
-      return [
-        ...candidates.slice(0, prefix),
-        ...(await refinement),
-        ...candidates.slice(prefix + budget),
-      ].slice(0, limit);
-    };
     return {
-      take,
+      take: rank,
       complete: !!indexedNeighbors,
       contentComplete: content.complete && hydrated.complete,
     };
@@ -2568,7 +2248,6 @@ export class SmartSearchService {
   }
 
   async close(): Promise<void> {
-    this.clearRerankScores();
     this.clearDenseCache();
     this.relatedEmbeddings.clear();
     this.relatedContent.clear();
@@ -2585,8 +2264,6 @@ export class SmartSearchService {
     this.controller?.abort();
     this.runtimeController.abort();
     this.engine.stop();
-    this.reranker.stop();
-    if (this.rerankerIdle) clearTimeout(this.rerankerIdle);
     await this.inFlight;
     await this.keywordWork;
     await this.catalogWork;

@@ -349,14 +349,12 @@ it('only ranks a preview or enough to fill the requested More Like This page', a
     assert.equal(preview.results.length, 12);
     assert.equal(preview.totalPages, 1);
     assert.deepEqual(similar.mock.calls.at(-1)?.arguments[4], {
-      preview: true,
       limit: 12,
     });
     const { body: first } = await request(app).get(url).expect(200);
     assert.equal(first.results.length, 30);
     assert.equal(first.totalPages, 2);
     assert.deepEqual(similar.mock.calls.at(-1)?.arguments[4], {
-      preview: false,
       limit: 31,
     });
     const { body: second } = await request(app)
@@ -365,7 +363,6 @@ it('only ranks a preview or enough to fill the requested More Like This page', a
     assert.equal(second.results[0].id, 31);
     assert.equal(second.results[0].matchExplanation.seedTitle, 'Original');
     assert.deepEqual(similar.mock.calls.at(-1)?.arguments[4], {
-      preview: false,
       limit: 61,
     });
   } finally {
