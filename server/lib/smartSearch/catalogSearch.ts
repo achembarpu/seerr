@@ -4,6 +4,7 @@ import type { CatalogQueryPlan, QueryFormat } from './queryInterpreter';
 import { asksForShortFilms } from './shortFilmQuery';
 import {
   catalogTagKey,
+  ratingEvidence,
   searchAudienceBonus,
   type SmartMatch,
   type SmartStore,
@@ -210,6 +211,7 @@ export async function rankCatalogMatches(
         0.05 * (tags ?? 0) +
         0.18 * (inferredTags ?? 0) +
         (genreFit ? 0.14 : 0) +
+        0.065 * ratingEvidence(document) +
         searchAudienceBonus(document.voteCount) -
         (short && !intent.wantsShorts && !exact ? 0.1 : 0);
       const topics = document.keywords

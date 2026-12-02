@@ -1,5 +1,5 @@
 import type { CatalogRecommendation } from './catalogRecommendations';
-import { catalogTagKey, type SmartMatch } from './store';
+import { catalogTagKey, ratingEvidence, type SmartMatch } from './store';
 import type { RelatedDocument, SmartDocument, SmartMediaType } from './types';
 import { prepareCosine } from './vectors';
 
@@ -29,20 +29,6 @@ const titleKey = (title: string) => title.replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
 const titleFamily = (title: string) => titleKey(title.split(':', 1)[0]);
 const titleWords = (title: string) =>
   ` ${title.replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim()} `;
-
-/** Shrink noisy ratings toward the catalog average. */
-export function ratingEvidence(doc: SmartDocument): number {
-  const { voteAverage, voteCount } = doc;
-  if (
-    !Number.isFinite(voteAverage) ||
-    !Number.isFinite(voteCount) ||
-    voteAverage <= 0 ||
-    voteCount <= 0
-  )
-    return 0;
-  const confidence = voteCount / (voteCount + 250);
-  return Math.max(-1, Math.min(1, (voteAverage - 6.7) / 3.3)) * confidence;
-}
 
 type Seed = { document: SmartDocument; vector: Buffer };
 

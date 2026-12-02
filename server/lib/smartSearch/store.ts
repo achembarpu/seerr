@@ -93,6 +93,22 @@ const nativeVoteBonuses = Buffer.from(
 // Search uses audience evidence during candidate selection as well as ranking.
 export const searchAudienceBonus = (votes: number) =>
   0.18 * Math.min(1, Math.log1p(Math.max(0, votes)) / Math.log1p(1000));
+/** Shrink noisy ratings toward the catalog average. */
+export function ratingEvidence(
+  doc: Pick<SmartDocument, 'voteAverage' | 'voteCount'>
+): number {
+  const { voteAverage, voteCount } = doc;
+  if (
+    !Number.isFinite(voteAverage) ||
+    !Number.isFinite(voteCount) ||
+    voteAverage <= 0 ||
+    voteCount <= 0
+  )
+    return 0;
+  const confidence = voteCount / (voteCount + 250);
+  return Math.max(-1, Math.min(1, (voteAverage - 6.7) / 3.3)) * confidence;
+}
+
 const searchVoteBonuses = Buffer.from(
   Float64Array.from({ length: 1001 }, (_, votes) => searchAudienceBonus(votes))
     .buffer

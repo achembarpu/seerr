@@ -6,14 +6,13 @@ import { describe, it, mock } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import os from 'os';
 import path from 'path';
-import { ratingEvidence } from './recommendations';
 import {
   SmartSearchService,
   hasStrongLocalResults,
   localSearchEvidence,
 } from './service';
 import type { SmartMatch } from './store';
-import { SmartStore, documentHash } from './store';
+import { SmartStore, documentHash, ratingEvidence } from './store';
 import type { MetadataSource, SmartDocument } from './types';
 import { quantize } from './vectors';
 

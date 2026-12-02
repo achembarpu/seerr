@@ -148,6 +148,30 @@ it('returns only supported shorts for a short-film request', async () => {
   });
 });
 
+it('uses ratings for comparably relevant results without burying a stronger plot', async () => {
+  await withCatalog(async (service, store) => {
+    await store.upsertBatch([
+      {
+        document: movie(1, { voteAverage: 5, voteCount: 400 }),
+        vector: quantize([0.8, 0.6]),
+      },
+      {
+        document: movie(2, { voteAverage: 8, voteCount: 400 }),
+        vector: quantize([0.8, 0.6]),
+      },
+      {
+        document: movie(3, { voteAverage: 0, voteCount: 0 }),
+        vector: quantize([1, 0]),
+      },
+    ]);
+    const result = await service.search('a traveler reaches a village', {});
+    assert.deepEqual(
+      result.matches.slice(0, 3).map(({ document }) => document.sourceId),
+      ['3', '2', '1']
+    );
+  });
+});
+
 it('pins exact catalog titles and keeps a strong obscure plot match eligible', async () => {
   await withCatalog(async (service, store) => {
     await store.upsertBatch([
