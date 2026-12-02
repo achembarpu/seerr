@@ -4,7 +4,7 @@ name: Smart Search macOS build
 
 on:
   push:
-    branches: [smart-search]
+    branches: [nas-custom]
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.repository == 'achembarpu/seerr' && github.ref == 'refs/heads/smart-search'
+    if: github.repository == 'achembarpu/seerr' && github.ref == 'refs/heads/nas-custom'
     runs-on: macos-26
     timeout-minutes: 45
     env:
