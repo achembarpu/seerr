@@ -1,3 +1,4 @@
+import { normalizeTitle } from '@server/lib/searchIndex/ranking';
 import type { MatchExplanation } from '@server/models/Search';
 import { createHash, randomUUID } from 'crypto';
 import { LRUCache } from 'lru-cache';
@@ -886,6 +887,28 @@ export class SmartStore {
       this.lexicalTotal = await this.count();
     }
     this.lexicalComplete = reachedEnd;
+  }
+
+  /** Resolve a proposed title against the catalog, with no fuzzy substitution. */
+  async findExactTitle(
+    title: string,
+    filters: SmartFilters,
+    signal?: AbortSignal
+  ): Promise<SmartDocument | undefined> {
+    const normalized = normalizeTitle(title);
+    if (!normalized) return;
+    const { clauses, values } = metadataConditions(filters);
+    const rows = await this.readSearchRows<{ document: string }>(
+      `SELECT d.document FROM smart_fts
+      CROSS JOIN smart_documents d ON d.id = smart_fts.rowid
+      WHERE ${['smart_fts MATCH ?', ...clauses].join(' AND ')}
+      ORDER BY smart_fts.title = ? COLLATE NOCASE DESC, d.voteCount DESC, d.id LIMIT 40`,
+      [`title : "${normalized}"`, ...values, title],
+      signal
+    );
+    return rows
+      .map(({ document }) => JSON.parse(document) as SmartDocument)
+      .find((document) => normalizeTitle(document.title) === normalized);
   }
 
   async searchLexical(

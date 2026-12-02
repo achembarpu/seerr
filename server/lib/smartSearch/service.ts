@@ -11,6 +11,7 @@ import {
   readCatalogRecommendationsForTitles,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
+import { DiscoverySearch, isDiscoveryQuery } from './discoverySearch';
 import { EmbeddingEngine } from './engine';
 import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
@@ -303,6 +304,9 @@ export class SmartSearchService {
     { version: string; expiresAt: number; matches: SmartMatch[] }
   >();
   private rerankerIdle?: NodeJS.Timeout;
+  private readonly discovery = new DiscoverySearch(
+    () => getSettings().main.smartSearchDevice
+  );
   private closing = false;
   private store?: SmartStore;
   private opening?: Promise<SmartStore>;
@@ -401,6 +405,7 @@ export class SmartSearchService {
       deviceWarning: this.engine.deviceWarning,
       lexical: this.lexicalStatus(),
       retrievalWarning: this.retrievalWarning,
+      discovery: this.discovery.status(),
       reranker: {
         enabled: this.rerankerEnabled(),
         phase: this.reranker.phase,
@@ -635,6 +640,7 @@ export class SmartSearchService {
   start(): void {
     if (this.closing) return;
     if (!this.enabled()) {
+      this.discovery.stop();
       this.clearRerankScores();
       this.clearDenseCache();
       this.relatedEmbeddings.clear();
@@ -684,6 +690,7 @@ export class SmartSearchService {
   }
 
   reconfigure(): void {
+    this.discovery.stop();
     this.recommendationLists.clear();
     this.catalogCandidates.clear();
     this.similarLists.clear();
@@ -1562,6 +1569,34 @@ export class SmartSearchService {
       this.retrievalWarning = String(error);
       return undefined;
     });
+    const discover =
+      store &&
+      getSettings().main.smartSearchDiscovery &&
+      isDiscoveryQuery(query);
+    let provideCandidates: (matches?: SmartMatch[]) => void = () => undefined;
+    const discovery = discover
+      ? this.discovery.search(
+          query,
+          {
+            original: new Promise<SmartMatch[] | undefined>((resolve) => {
+              provideCandidates = resolve;
+            }),
+            store,
+            filters,
+            source: this.source.id,
+            embed: async (phrases, discoverySignal) => {
+              await this.startEngine();
+              return this.engine.embed(phrases, discoverySignal, 1500);
+            },
+            scan: (vectors, discoverySignal) =>
+              this.runDenseScan(
+                () => store.searchMany(vectors, filters, 12, discoverySignal),
+                discoverySignal
+              ),
+          },
+          signal
+        )
+      : undefined;
     // Keep the exact same query and shortlist used by the final rerank. The
     // leading dense hits are protected there, so they can be scored while
     // independent text searches are still in flight.
@@ -1602,7 +1637,7 @@ export class SmartSearchService {
     const pendingDense = Promise.allSettled([densePromise]);
     const speculativePreload = densePromise
       .then((dense) =>
-        textPending
+        textPending && !discovery
           ? this.preloadSearchRerank(
               rerankQuery,
               dense.map((item) => ({
@@ -1654,7 +1689,7 @@ export class SmartSearchService {
           fallback.result,
           (async () => {
             await speculativePreload;
-            if (fallback.pending)
+            if (fallback.pending && !discovery)
               await this.preloadSearchRerank(
                 rerankQuery,
                 denseMatches,
@@ -1732,6 +1767,17 @@ export class SmartSearchService {
             !audienceKeys.has(matchKey(item))
         ),
       ].slice(0, 100);
+      // When both original retrieval channels already identify the premise,
+      // keep that evidence ahead of generated suggestions.
+      if (
+        evidence.size >= 2 &&
+        dense.slice(0, 12).some((item) => evidence.has(matchKey(item)))
+      )
+        provideCandidates();
+      else provideCandidates(candidates);
+      const discovered = await discovery;
+      signal?.throwIfAborted();
+      if (discovered?.length) return discovered;
       const shortlist = searchRerankShortlist(
         candidates,
         denseMatches,
@@ -1780,6 +1826,7 @@ export class SmartSearchService {
         .map(({ item, rank }) => ({ ...item, score: rank }));
       return ranked.slice(0, searchShortlistSize);
     } finally {
+      provideCandidates();
       this.unloadWhenIdle();
     }
   }
@@ -2748,6 +2795,7 @@ export class SmartSearchService {
   }
 
   async close(): Promise<void> {
+    this.discovery.stop();
     this.clearRerankScores();
     this.clearDenseCache();
     this.relatedEmbeddings.clear();

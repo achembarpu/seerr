@@ -162,6 +162,7 @@ export interface MainSettings {
   localTitleSearchRefreshInterval: 'daily' | 'weekly' | 'manual';
   smartSearch: boolean;
   smartSearchLiveKeywords: boolean;
+  smartSearchDiscovery: boolean;
   smartSearchRerank: boolean;
   smartSearchRerankCandidates: number;
   smartSearchRefreshInterval: 'daily' | 'weekly' | 'manual';
@@ -449,6 +450,7 @@ class Settings {
         localTitleSearchRefreshInterval: 'daily',
         smartSearch: false,
         smartSearchLiveKeywords: true,
+        smartSearchDiscovery: false,
         smartSearchRerank: false,
         smartSearchRerankCandidates: 40,
         smartSearchRefreshInterval: 'daily',

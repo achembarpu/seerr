@@ -47,6 +47,7 @@ const messages = defineMessages('components.Search', {
   inferredMovie: 'Movies',
   inferredSeries: 'Series',
   inferredAnimation: 'Animation',
+  inferredDocumentary: 'Documentary',
   inferredFilters: 'Interpreted as:',
   removeInferredFilter: 'Remove inferred filter: {filter}',
   imdbAttribution:
@@ -298,7 +299,11 @@ const SearchResults = ({
             },
             inferredGenre && {
               key: 'genre' as const,
-              label: intl.formatMessage(messages.inferredAnimation),
+              label: intl.formatMessage(
+                inferredGenre === 99
+                  ? messages.inferredDocumentary
+                  : messages.inferredAnimation
+              ),
             },
           ]
             .filter((item): item is NonNullable<typeof item> => !!item)

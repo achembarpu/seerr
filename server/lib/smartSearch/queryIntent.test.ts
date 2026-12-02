@@ -27,6 +27,17 @@ it('extracts format and animation from descriptive discovery requests', () => {
     mediaType: 'movie',
     genre: undefined,
   });
+  assert.deepEqual(inferSearchIntent('space exploration documentary'), {
+    genre: 99,
+  });
+  assert.deepEqual(inferSearchIntent('documentary film about the moon'), {
+    mediaType: 'movie',
+    genre: 99,
+  });
+  assert.deepEqual(inferSearchIntent('心温まるアニメ映画'), {
+    mediaType: 'movie',
+    genre: 16,
+  });
 });
 
 it('does not turn titles, exclusions, or mixed requests into filters', () => {
@@ -36,6 +47,8 @@ it('does not turn titles, exclusions, or mixed requests into filters', () => {
     'movies without animation',
     'movies and tv shows',
     '"animated movie"',
+    'animated movies and documentaries',
+    '心温まるアニメ映画以外',
   ]) {
     assert.deepEqual(inferSearchIntent(query), {}, query);
   }

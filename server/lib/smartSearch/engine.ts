@@ -38,6 +38,24 @@ const rerankerName = 'Qwen3-Reranker-0.6B-Q4_K_M.gguf';
 const rerankerHash =
   '5290f5b9a2636be40baf807feafcfb222e0c4670a083fb3447d87993566190a9';
 const rerankerUrl = `https://huggingface.co/gorse-io/Qwen3-Reranker-0.6B-GGUF/resolve/7af0c7c371b5ad3daf771ce4f6d091a4d38c799a/${rerankerName}`;
+const generatorName = 'Qwen3-4B-Instruct-2507-Q4_K_M.gguf';
+const decisionName = 'd1-omni-600M-AD-Q6_K.gguf';
+const weights = {
+  embedding: [modelName, modelHash, modelUrl, 118639520],
+  reranking: [rerankerName, rerankerHash, rerankerUrl, 396476320],
+  generation: [
+    generatorName,
+    '8cdb57cbb880d313736a9bc4e3d3d2485f145b5e19cf33783746e753e82641fc',
+    `https://huggingface.co/lmstudio-community/Qwen3-4B-Instruct-2507-GGUF/resolve/4edb920b6f14e3b9284d4502a6485103d72cde05/${generatorName}`,
+    2497280448,
+  ],
+  decision: [
+    decisionName,
+    '227ccbc75e3660cf2f89cc8d69af6f2a936b0de62f4906a129c8a9c62edf4675',
+    `https://huggingface.co/AtomicChat/d1-omni-600M-GGUF/resolve/dbff1578a6d2d7209ae21d30f433372f0af63496/${decisionName}`,
+    346765184,
+  ],
+} as const;
 
 async function checksum(
   filename: string,
@@ -95,11 +113,11 @@ export class EmbeddingEngine {
   deviceWarning?: string;
   constructor(
     private readonly configuredDevice: () => string = () => 'auto',
-    private readonly mode: 'embedding' | 'reranking' = 'embedding'
+    private readonly mode: keyof typeof weights = 'embedding'
   ) {}
   downloadBytes = 0;
   get downloadTotal(): number {
-    return this.mode === 'embedding' ? 118639520 : 396476320;
+    return weights[this.mode][3];
   }
   phase: 'idle' | 'downloading' | 'starting' | 'ready' = 'idle';
 
@@ -123,12 +141,13 @@ export class EmbeddingEngine {
   private async model(signal: AbortSignal): Promise<string> {
     const directory = path.join(appDataPath(), 'models');
     await mkdir(directory, { recursive: true });
-    const name = this.mode === 'embedding' ? modelName : rerankerName;
-    const hash = this.mode === 'embedding' ? modelHash : rerankerHash;
-    const url = this.mode === 'embedding' ? modelUrl : rerankerUrl;
+    const [name, hash, url] = weights[this.mode];
     const filename = path.join(directory, name);
     const verified = await this.verifyWeights(filename, hash, signal);
-    if (verified) return filename;
+    if (verified) {
+      this.downloadBytes = this.downloadTotal;
+      return filename;
+    }
     if (verified === false) await unlink(filename);
     this.phase = 'downloading';
     this.downloadBytes = 0;
@@ -171,7 +190,7 @@ export class EmbeddingEngine {
   private async launch(signal: AbortSignal): Promise<void> {
     const configured = this.configuredDevice() || 'auto';
     const selection =
-      configured === 'external' && this.mode === 'reranking'
+      configured === 'external' && this.mode !== 'embedding'
         ? 'auto'
         : configured;
     if (selection === 'external') {
@@ -288,7 +307,16 @@ export class EmbeddingEngine {
         modelPath,
         ...(this.mode === 'embedding'
           ? ['--embedding', '--pooling', 'mean']
-          : ['--reranking', '--pooling', 'rank']),
+          : this.mode === 'reranking'
+            ? ['--reranking', '--pooling', 'rank']
+            : [
+                '--batch-size',
+                '1024',
+                '--ubatch-size',
+                '1024',
+                '--cache-ram',
+                '0',
+              ]),
         '--ctx-size',
         this.mode === 'embedding'
           ? metalEmbedding
@@ -372,7 +400,9 @@ export class EmbeddingEngine {
         }
         this.phase = 'ready';
         if (this.mode === 'embedding') await this.embed(['test']);
-        else await this.rerank('test', ['test']);
+        if (this.mode === 'reranking') await this.rerank('test', ['test']);
+        if (this.mode === 'decision')
+          await this.scoreDiscovery('test', ['test'], signal);
         signal.throwIfAborted();
         this.activeDevice = device ?? 'cpu';
         return;
@@ -463,6 +493,81 @@ export class EmbeddingEngine {
     )
       throw new Error('Invalid embedding response');
     return data;
+  }
+
+  async expandDiscovery(
+    instructions: string,
+    query: string,
+    schema: object,
+    signal: AbortSignal
+  ): Promise<unknown> {
+    if (this.phase !== 'ready') throw new Error('Generator is not ready');
+    const { data } = await this.local.post<{
+      choices?: { finish_reason?: string; message?: { content?: string } }[];
+    }>(
+      `${this.baseUrl}/v1/chat/completions`,
+      {
+        messages: [
+          { role: 'system', content: instructions },
+          { role: 'user', content: query },
+        ],
+        response_format: { type: 'json_schema', json_schema: { schema } },
+        max_tokens: 300,
+        temperature: 0,
+      },
+      { signal, headers: { Authorization: `Bearer ${this.key}` } }
+    );
+    const choice = data.choices?.[0];
+    if (choice?.finish_reason !== 'stop' || !choice.message?.content)
+      throw new Error('Incomplete discovery plan');
+    return JSON.parse(choice.message.content) as unknown;
+  }
+
+  async scoreDiscovery(
+    query: string,
+    documents: string[],
+    signal: AbortSignal
+  ): Promise<number[]> {
+    if (this.phase !== 'ready') throw new Error('Decision model is not ready');
+    const { data } = await this.local.post<{
+      answers?: Record<string, { score?: number }>;
+    }>(
+      `${this.baseUrl}/v1/systemone`,
+      {
+        state: query,
+        questions: Object.fromEntries(
+          documents.map((document, index) => [
+            index,
+            {
+              type: 'score',
+              instructions: `How well does this candidate match the viewing request? ${document}`,
+              criteria: [
+                'not relevant',
+                'weak match',
+                'partly relevant',
+                'strong match',
+              ],
+            },
+          ])
+        ),
+      },
+      {
+        timeout: 5000,
+        signal,
+        headers: { Authorization: `Bearer ${this.key}` },
+      }
+    );
+    return documents.map((_, index) => {
+      const score = data.answers?.[index]?.score;
+      if (
+        typeof score !== 'number' ||
+        !Number.isFinite(score) ||
+        score < 0 ||
+        score > 3
+      )
+        throw new Error('Invalid discovery relevance score');
+      return score;
+    });
   }
 
   async rerank(
