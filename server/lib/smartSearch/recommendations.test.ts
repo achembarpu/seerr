@@ -1123,66 +1123,6 @@ it('prefers same-format near ties while allowing stronger cross-format stories',
   assert.equal(ranked(0.65)[0].document.sourceId, 'movie');
 });
 
-it('uses explicit horror tone for close matches without excluding stronger or unknown matches', () => {
-  const seed = document('seed', {
-    mediaType: 'tv',
-    keywords: ['superhero', 'vigilante'],
-  });
-  const sameTone = document('same tone', { mediaType: 'tv' });
-  const horror = document('horror', {
-    mediaType: 'tv',
-    keywords: ['Horror'],
-  });
-  const ranked = (seedDocument: SmartDocument, horrorScore: number) =>
-    rankRecommendationPools(
-      [
-        {
-          seed: { document: seedDocument, vector: quantize([1, 0]) },
-          recency: 1,
-          remote: [],
-          local: [
-            { document: sameTone, score: 0.6 },
-            { document: horror, score: horrorScore },
-          ],
-        },
-      ],
-      new Map(),
-      2,
-      [],
-      'similar'
-    );
-  assert.equal(ranked(seed, 0.62)[0].document.sourceId, 'same tone');
-  assert.equal(ranked(seed, 0.7)[0].document.sourceId, 'horror');
-  assert.equal(
-    ranked({ ...seed, keywords: ['horror'] }, 0.62)[0].document.sourceId,
-    'horror'
-  );
-  assert.equal(
-    ranked({ ...seed, keywords: [] }, 0.62)[0].document.sourceId,
-    'horror'
-  );
-  const horrorMovie = document('horror movie', { genreIds: [80, 9648, 27] });
-  const nonHorrorMovie = document('other movie');
-  const movies = rankRecommendationPools(
-    [
-      {
-        seed: { document: document('movie seed'), vector: quantize([1, 0]) },
-        recency: 1,
-        remote: [],
-        local: [
-          { document: nonHorrorMovie, score: 0.6 },
-          { document: horrorMovie, score: 0.62 },
-        ],
-      },
-    ],
-    new Map(),
-    2,
-    [],
-    'similar'
-  );
-  assert.equal(movies[0].document.sourceId, 'other movie');
-});
-
 it('uses tone to separate weak neighbors without suppressing corroborated drama', () => {
   const seed = {
     document: document('seed', {

@@ -11,10 +11,15 @@ import {
   readCatalogRecommendationsForTitles,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
-import { catalogSearchQuery, rankCatalogMatches } from './catalogSearch';
-import { EmbeddingEngine } from './engine';
+import {
+  catalogSearchQuery,
+  rankCatalogMatches,
+  type SearchInferenceOptions,
+} from './catalogSearch';
+import { EmbeddingEngine, QueryEngine } from './engine';
 import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
+import { QueryInterpreter, type QueryFormat } from './queryInterpreter';
 import {
   catalogRelevance,
   createRecommendationRanker,
@@ -162,6 +167,12 @@ const matchesFilters = (doc: SmartDocument, f: SmartFilters): boolean =>
   (f.minRating === undefined || doc.voteAverage >= f.minRating) &&
   (f.minVotes === undefined || doc.voteCount >= f.minVotes);
 
+interface CatalogSearchResults {
+  matches: SmartMatch[];
+  inferredFormat?: QueryFormat;
+  inferredGenre?: number;
+}
+
 export class SmartSearchService {
   constructor(
     private readonly enabled: () => boolean = () =>
@@ -180,7 +191,8 @@ export class SmartSearchService {
     ),
     private readonly source: MetadataSource = new TmdbMetadataSource(),
     private readonly createStore: () => SmartStore = () =>
-      new SmartStore(path.join(appDataPath(), 'smart-search.sqlite3'))
+      new SmartStore(path.join(appDataPath(), 'smart-search.sqlite3')),
+    private readonly interpreter?: Pick<QueryInterpreter, 'interpret' | 'stop'>
   ) {}
   private retrievalWarning?: string;
   private denseBusy = false;
@@ -328,6 +340,7 @@ export class SmartSearchService {
       if (this.idleTimer) clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
       this.engine.stop();
+      this.interpreter?.stop();
       return;
     }
     this.store?.resumeLexical();
@@ -366,6 +379,7 @@ export class SmartSearchService {
     this.runtimeController.abort();
     this.stopCatalogRefresh();
     this.engine.stop();
+    this.interpreter?.stop();
     if (!this.controller) this.start();
   }
 
@@ -1218,14 +1232,13 @@ export class SmartSearchService {
     query: string,
     filters: SmartFilters,
     language?: string,
-    signal?: AbortSignal
-  ) {
+    signal?: AbortSignal,
+    options?: SearchInferenceOptions
+  ): Promise<CatalogSearchResults> {
     signal?.throwIfAborted();
-    if (!this.enabled()) return [];
+    if (!this.enabled()) return { matches: [] };
     this.prepareSearchKeywords();
     const store = await this.open().catch(() => undefined);
-    const intent = catalogSearchQuery(query, filters);
-    const constraints = intent.filters;
     try {
       if (store) {
         const document = await store
@@ -1234,18 +1247,33 @@ export class SmartSearchService {
         signal?.throwIfAborted();
         if (document) {
           this.retrievalWarning = undefined;
-          return [
-            {
-              document,
-              score: 1,
-              methods: ['lexical'] as SmartMatch['methods'],
-            },
-          ];
+          return {
+            matches: [
+              {
+                document,
+                score: 1,
+                methods: ['lexical'] as SmartMatch['methods'],
+              },
+            ],
+          };
         }
       }
+      const warming =
+        store &&
+        withDeadline(this.startEngine(), 2000).then(
+          () => true,
+          () => false
+        );
+      const plan = store
+        ? await this.interpreter?.interpret(query, signal)
+        : undefined;
+      signal?.throwIfAborted();
+      const intent = catalogSearchQuery(query, filters, plan, options);
+      const constraints = intent.filters;
       const semantic = (async () => {
         if (!store) return { vector: undefined, dense: [] };
-        await withDeadline(this.startEngine(), 2000);
+        if (!(await warming))
+          throw new Error('Local embedding model is unavailable');
         signal?.throwIfAborted();
         const [embedding] = await this.engine.embed(
           [query.replace(/\s+/gu, ' ').trim()],
@@ -1259,18 +1287,24 @@ export class SmartSearchService {
         };
       })();
       const pendingSemantic = Promise.allSettled([semantic]);
-      const [lexical, tags, shortTags] = await Promise.allSettled([
-        store?.searchLexical(query, constraints, 100, signal) ?? [],
-        store?.searchKeywords(query, constraints, 100, signal) ?? [],
-        intent.wantsShorts
-          ? (store?.searchCatalogTags(
-              ['short film'],
-              constraints,
-              signal,
-              250
-            ) ?? [])
-          : [],
-      ]);
+      const [lexical, tags, inferredTags, shortTags] = await Promise.allSettled(
+        [
+          store?.searchLexical(query, constraints, 100, signal) ?? [],
+          store?.searchKeywords(query, constraints, 100, signal) ?? [],
+          plan?.tags.length
+            ? (store?.searchCatalogTags(plan.tags, constraints, signal, 220) ??
+              [])
+            : [],
+          intent.wantsShorts
+            ? (store?.searchCatalogTags(
+                ['short film'],
+                constraints,
+                signal,
+                250
+              ) ?? [])
+            : [],
+        ]
+      );
       signal?.throwIfAborted();
       const available = (result: PromiseSettledResult<SmartMatch[]>) =>
         result.status === 'fulfilled' ? result.value : [];
@@ -1306,7 +1340,7 @@ export class SmartSearchService {
       this.retrievalWarning =
         !store ||
         failed ||
-        [embedded, lexical, tags, shortTags].some(
+        [embedded, lexical, tags, inferredTags, shortTags].some(
           (result) => result.status === 'rejected'
         )
           ? 'Some search sources are unavailable; showing available results.'
@@ -1319,6 +1353,7 @@ export class SmartSearchService {
           dense,
           lexical: available(lexical),
           tags: available(tags),
+          inferredTags: available(inferredTags),
           shortTags: available(shortTags),
           remote: documents
             .filter((document) => matchesFilters(document, constraints))
@@ -1327,7 +1362,11 @@ export class SmartSearchService {
         store,
         signal
       );
-      return ordered.slice(0, searchShortlistSize);
+      return {
+        matches: ordered.slice(0, searchShortlistSize),
+        inferredFormat: intent.inferredFormat,
+        inferredGenre: intent.inferredGenre,
+      };
     } finally {
       this.unloadWhenIdle();
     }
@@ -2227,6 +2266,7 @@ export class SmartSearchService {
     this.controller?.abort();
     this.runtimeController.abort();
     this.engine.stop();
+    this.interpreter?.stop();
     await this.inFlight;
     await this.keywordWork;
     await this.catalogWork;
@@ -2235,4 +2275,12 @@ export class SmartSearchService {
     this.store = undefined;
   }
 }
-export default new SmartSearchService();
+export default new SmartSearchService(
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  new QueryInterpreter(
+    new QueryEngine(() => getSettings().main.smartSearchDevice || 'auto')
+  )
+);

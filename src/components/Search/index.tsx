@@ -14,8 +14,7 @@ import {
   SparklesIcon,
 } from '@heroicons/react/24/outline';
 import { MediaStatus } from '@server/constants/media';
-import { inferSearchIntent } from '@server/lib/smartSearch/queryIntent';
-import { asksForShortFilms } from '@server/lib/smartSearch/shortFilmQuery';
+import type { QueryFormat } from '@server/lib/smartSearch/queryInterpreter';
 import axios from 'axios';
 import { useRouter } from 'next/router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -47,6 +46,7 @@ const messages = defineMessages('components.Search', {
   smartSearching: 'Searching descriptions…',
   inferredMovie: 'Movies',
   inferredSeries: 'Series',
+  inferredShorts: 'Short films',
   inferredAnimation: 'Animation',
   inferredDocumentary: 'Documentary',
   inferredFilters: 'Interpreted as:',
@@ -111,6 +111,8 @@ const supportsSemanticSearch = (query: string, filters: SearchFilters) =>
 interface SearchResponse {
   enabled?: boolean;
   ready?: boolean;
+  inferredFormat?: QueryFormat;
+  inferredGenre?: number;
   results: SearchItem[];
 }
 
@@ -156,11 +158,38 @@ const SearchResults = ({
     genre?: boolean;
   }>({ query: '' });
   const disabled = disabledIntent.query === query ? disabledIntent : { query };
-  const intent = smartEnabled ? inferSearchIntent(query) : {};
+  const params = new URLSearchParams({ query });
+  for (const [key, value] of Object.entries({
+    mediaType: filters.type,
+    originalLanguage: filters.language,
+    yearFrom: filters.yearFrom,
+    yearTo: filters.yearTo,
+    minRating: filters.rating,
+    minVotes: filters.votes,
+    genre: filters.genre,
+  }))
+    if (value) params.set(key, value);
+  if (disabled.mediaType) params.set('inferMediaType', 'false');
+  if (disabled.genre) params.set('inferGenre', 'false');
+  const descriptionKey = smartEnabled
+    ? `/api/v1/search/smart?${serializeSmartSearchParams(params)}`
+    : null;
+  const latest = useSearchResponse(descriptionKey);
+  const smart = latest?.data;
+  const smartError = latest?.error;
+  const smartLoading = smartEnabled && !latest;
+
+  const inferredFormat = !disabled.mediaType
+    ? smart?.inferredFormat
+    : undefined;
   const inferredType =
-    !filters.type && !disabled.mediaType ? intent.mediaType : undefined;
+    inferredFormat === 'short'
+      ? 'movie'
+      : inferredFormat === 'movie' || inferredFormat === 'tv'
+        ? inferredFormat
+        : undefined;
   const inferredGenre =
-    !filters.genre && !disabled.genre ? intent.genre : undefined;
+    !filters.genre && !disabled.genre ? smart?.inferredGenre : undefined;
   const effectiveFilters = useMemo(
     () => ({
       ...filters,
@@ -223,26 +252,6 @@ const SearchResults = ({
   );
   const titlesLoading =
     (isLoadingInitialData && !firstResultData) || fuzzyLoading;
-  const params = new URLSearchParams({ query });
-  for (const [key, value] of Object.entries({
-    mediaType: filters.type,
-    originalLanguage: filters.language,
-    yearFrom: filters.yearFrom,
-    yearTo: filters.yearTo,
-    minRating: filters.rating,
-    minVotes: filters.votes,
-    genre: filters.genre,
-  }))
-    if (value) params.set(key, value);
-  if (disabled.mediaType) params.set('inferMediaType', 'false');
-  if (disabled.genre) params.set('inferGenre', 'false');
-  const descriptionKey = smartEnabled
-    ? `/api/v1/search/smart?${serializeSmartSearchParams(params)}`
-    : null;
-  const latest = useSearchResponse(descriptionKey);
-  const smart = latest?.data;
-  const smartError = latest?.error;
-  const smartLoading = smartEnabled && !latest;
 
   const descriptions = useMemo(
     () => visible(smart?.results ?? []),
@@ -251,7 +260,7 @@ const SearchResults = ({
   const shortsOnly = !!(
     smart?.enabled &&
     smart.ready &&
-    asksForShortFilms(query)
+    inferredFormat === 'short'
   );
   const matches = useMemo(() => {
     const titleMatches = shortsOnly ? ranked.filter(({ pin }) => pin) : ranked;
@@ -298,19 +307,23 @@ const SearchResults = ({
             inferredType && {
               key: 'mediaType' as const,
               label: intl.formatMessage(
-                inferredType === 'movie'
-                  ? messages.inferredMovie
-                  : messages.inferredSeries
+                inferredFormat === 'short'
+                  ? messages.inferredShorts
+                  : inferredType === 'movie'
+                    ? messages.inferredMovie
+                    : messages.inferredSeries
               ),
             },
-            inferredGenre && {
-              key: 'genre' as const,
-              label: intl.formatMessage(
-                inferredGenre === 99
-                  ? messages.inferredDocumentary
-                  : messages.inferredAnimation
-              ),
-            },
+            inferredGenre
+              ? {
+                  key: 'genre' as const,
+                  label: intl.formatMessage(
+                    inferredGenre === 99
+                      ? messages.inferredDocumentary
+                      : messages.inferredAnimation
+                  ),
+                }
+              : undefined,
           ]
             .filter((item): item is NonNullable<typeof item> => !!item)
             .map(({ key, label }) => (

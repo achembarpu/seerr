@@ -1647,17 +1647,22 @@ export class SmartStore {
     signal?: AbortSignal,
     limit = 100
   ): Promise<SmartMatch[]> {
-    const labels = new Set(tags.map(catalogTagKey).filter(Boolean));
+    const labels = new Map(
+      tags.map((tag, index) => [catalogTagKey(tag), index] as const)
+    );
     const terms = new Set<string>();
     for (const tag of tags) {
       const words = wordsIn(foldText(tag));
       if (!words.length) continue;
       const joined = words.join('');
-      const spaced = joined.replace(
-        /^(?:heartwarming|lighthearted)$/u,
-        (word) => `${word.slice(0, 5)} ${word.slice(5)}`
-      );
-      for (const parts of [words, [joined], spaced.split(' ')])
+      const forms = [words, [joined]];
+      // The public catalog uses compact, spaced and hyphenated tag spellings.
+      // Retrieve possible word boundaries and verify the whole tag below.
+      if (words.length === 1 && /^[a-z]{8,24}$/u.test(joined)) {
+        for (let split = 3; split <= joined.length - 3; split++)
+          forms.push([joined.slice(0, split), joined.slice(split)]);
+      }
+      for (const parts of forms)
         terms.add(`(${parts.map((word) => ftsTerms([word])).join(' AND ')})`);
     }
     if (!terms.size) return [];
@@ -1670,26 +1675,48 @@ export class SmartStore {
       }>(
         `SELECT d.id, smart_keywords.keywords, d.voteCount AS votes
           FROM smart_keywords CROSS JOIN smart_documents d ON d.id = smart_keywords.rowid
-          WHERE ${['smart_keywords MATCH ?', ...clauses].join(' AND ')}`,
+          WHERE ${['smart_keywords MATCH ?', ...clauses].join(' AND ')}
+          ORDER BY votes DESC, d.id`,
         [[...terms].join(' OR '), ...values],
         connection
       );
       signal?.throwIfAborted();
-      const hits = rows
-        .map(({ id, keywords, votes }) => ({
-          id,
-          votes,
-          score: new Set(
-            keywords
-              .split('\n')
-              .map(catalogTagKey)
-              .filter((tag) => labels.has(tag))
-          ).size,
-        }))
-        .filter(({ score }) => score)
+      const frequencies = new Map<string, number>();
+      const hits = rows.flatMap(({ id, keywords, votes }) => {
+        const matched = new Map<string, string>();
+        for (const tag of keywords.split('\n')) {
+          const key = catalogTagKey(tag);
+          if (labels.has(key)) matched.set(key, tag);
+        }
+        if (!matched.size) return [];
+        for (const key of matched.keys())
+          frequencies.set(key, (frequencies.get(key) ?? 0) + 1);
+        return [{ id, votes, matched }];
+      });
+      const seen = new Map<string, number>();
+      const ranked = hits
+        .flatMap(({ id, votes, matched }) => {
+          let score = 0;
+          let include = false;
+          for (const key of matched.keys()) {
+            const count = (seen.get(key) ?? 0) + 1;
+            seen.set(key, count);
+            if (count <= (tags.length === 1 ? limit : 65)) include = true;
+            const rarity = Math.max(
+              0.35,
+              Math.min(
+                1,
+                Math.log(65000 / ((frequencies.get(key) ?? 0) + 1)) / 8
+              )
+            );
+            score += rarity / (1 + (labels.get(key) ?? 0) / 5);
+          }
+          if (!include) return [];
+          return [{ id, votes, score: Math.min(2.5, score) }];
+        })
         .sort((a, b) => b.score - a.score || b.votes - a.votes || a.id - b.id)
         .slice(0, limit);
-      const [matches] = await this.loadDenseDocuments([hits], connection);
+      const [matches] = await this.loadDenseDocuments([ranked], connection);
       return matches.map((match) => ({ ...match, methods: ['tmdb-keyword'] }));
     }, signal);
   }

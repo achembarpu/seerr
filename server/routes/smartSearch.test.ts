@@ -28,39 +28,43 @@ const status = mock.method(smartSearch, 'status', () => ({
   downloadBytes: 0,
   downloadTotal: 1,
 }));
-const search = mock.method(smartSearch, 'search', async () => [
-  {
-    score: 0.9,
-    document: {
-      source: 'tmdb',
-      sourceId: '1',
-      mediaType: 'movie' as const,
-      title: 'Example',
-      overview: 'A mystery',
-      originalLanguage: 'fr',
-      year: 2020,
-      genreIds: [9648],
-      voteAverage: 7,
-      voteCount: 20,
-      popularity: 2,
-      card: {
-        id: 1,
-        mediaType: 'movie',
+const search = mock.method(smartSearch, 'search', async () => ({
+  matches: [
+    {
+      score: 0.9,
+      document: {
+        source: 'tmdb',
+        sourceId: '1',
+        mediaType: 'movie' as const,
         title: 'Example',
-        originalTitle: 'Example',
         overview: 'A mystery',
-        genreIds: [9648],
         originalLanguage: 'fr',
+        year: 2020,
+        genreIds: [9648],
         voteAverage: 7,
         voteCount: 20,
         popularity: 2,
-        adult: false,
-        video: false,
-        releaseDate: '2020-01-01',
+        card: {
+          id: 1,
+          mediaType: 'movie',
+          title: 'Example',
+          originalTitle: 'Example',
+          overview: 'A mystery',
+          genreIds: [9648],
+          originalLanguage: 'fr',
+          voteAverage: 7,
+          voteCount: 20,
+          popularity: 2,
+          adult: false,
+          video: false,
+          releaseDate: '2020-01-01',
+        },
       },
     },
-  },
-]);
+  ],
+  inferredFormat: 'movie' as const,
+  inferredGenre: 16,
+}));
 const similar = mock.method(smartSearch, 'similar', async () => []);
 const related = mock.method(Media, 'getRelatedMedia', async () => []);
 after(() => {
@@ -97,41 +101,30 @@ it('passes structured filters through the validated smart search endpoint', asyn
     .expect(400);
 });
 
-it('infers query filters, honors explicit filters, and allows removing them', async () => {
-  await request(app)
+it('passes explicit filters and controls for inferred filters to local search', async () => {
+  const response = await request(app)
     .get('/api/v1/search/smart')
     .query({ query: 'cozy animated movie' })
     .expect(200);
-  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.mediaType, 'movie');
-  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.genre, 16);
-  await request(app)
-    .get('/api/v1/search/smart')
-    .query({ query: 'cozy animated movie', mediaType: 'tv', genre: 18 })
-    .expect(200);
-  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.mediaType, 'tv');
-  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.genre, 18);
-  await request(app)
-    .get('/api/v1/search/smart')
-    .query({ query: 'cozy animated movie', inferMediaType: 'false' })
-    .expect(200);
-  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.mediaType, undefined);
-  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.genre, 16);
-  await request(app)
-    .get('/api/v1/search/smart')
-    .query({ query: 'cozy animated movie', inferGenre: 'false' })
-    .expect(200);
-  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.mediaType, 'movie');
-  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.genre, undefined);
+  assert.equal(response.body.inferredFormat, 'movie');
+  assert.equal(response.body.inferredGenre, 16);
   await request(app)
     .get('/api/v1/search/smart')
     .query({
       query: 'cozy animated movie',
+      mediaType: 'tv',
+      genre: 18,
       inferMediaType: 'false',
       inferGenre: 'false',
     })
     .expect(200);
-  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.mediaType, undefined);
-  assert.equal(search.mock.calls.at(-1)?.arguments[1]?.genre, undefined);
+  const arguments_ = search.mock.calls.at(-1)?.arguments;
+  assert.equal(arguments_?.[1]?.mediaType, 'tv');
+  assert.equal(arguments_?.[1]?.genre, 18);
+  assert.deepEqual(arguments_?.[4], {
+    inferMediaType: false,
+    inferGenre: false,
+  });
 });
 
 it('serves a valid paginated response for similar-title sliders', async () => {

@@ -127,7 +127,7 @@ it('starts required fallback before the vector scan finishes', async () => {
   try {
     await waitFor(() => started);
     finishDense();
-    const matches = await search;
+    const { matches } = await search;
     assert.equal(matches[0]?.document.sourceId, document.sourceId);
   } finally {
     finishDense();
@@ -320,7 +320,7 @@ describe('smart search lifecycle', () => {
       assert.equal(service.status().count, 2);
       assert.equal(embeds, 2);
       assert.equal(
-        (await service.search('mystery', { language: 'fr' })).length,
+        (await service.search('mystery', { language: 'fr' })).matches.length,
         2
       );
       const recommendations = await service.recommendations(
@@ -806,7 +806,7 @@ describe('hybrid retrieval resilience', () => {
     try {
       service.start();
       await waitFor(() => service.status().count === 1);
-      const results = await service.search('barber murder', {});
+      const { matches: results } = await service.search('barber murder', {});
       assert.ok(
         results.some(
           (result) =>
@@ -817,7 +817,7 @@ describe('hybrid retrieval resilience', () => {
       assert.ok(results.some((result) => result.document.sourceId === '21'));
       assert.ok(service.status().retrievalWarning);
       providerCanHelp = false;
-      const local = await service.search('barber murder', {});
+      const { matches: local } = await service.search('barber murder', {});
       assert.equal(liveLookups, 1);
       assert.deepEqual(
         local.map(({ document, methods }) => [document.sourceId, methods]),
@@ -825,7 +825,10 @@ describe('hybrid retrieval resilience', () => {
       );
       providerCanHelp = true;
       settings.smartSearchLiveKeywords = false;
-      assert.deepEqual(await service.search('barber murder', {}), local);
+      assert.deepEqual(
+        (await service.search('barber murder', {})).matches,
+        local
+      );
       assert.equal(liveLookups, 1);
     } finally {
       await service.close();

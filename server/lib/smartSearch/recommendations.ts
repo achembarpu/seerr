@@ -1,5 +1,5 @@
 import type { CatalogRecommendation } from './catalogRecommendations';
-import type { SmartMatch } from './store';
+import { catalogTagKey, type SmartMatch } from './store';
 import type { RelatedDocument, SmartDocument, SmartMediaType } from './types';
 import { prepareCosine } from './vectors';
 
@@ -147,31 +147,28 @@ const formatGenres = new Map([
 const genreProfile = (doc: SmartDocument) =>
   new Set(doc.genreIds.flatMap((id) => formatGenres.get(id) ?? id));
 
-const hasHorrorTone = (doc: SmartDocument) =>
-  doc.genreIds.includes(27) ||
-  !!doc.keywords?.some((keyword) => keyword.trim().toLowerCase() === 'horror');
-
 function storyPrior(seed: SmartDocument, doc: SmartDocument): number {
   const genres = genreProfile(seed);
   const other = genreProfile(doc);
   const distinctive = [...genres].filter((id) => id !== 18 && id !== 36);
   const shared = distinctive.filter((id) => other.has(id)).length;
   const genreFit = shared ? (2 * shared) / (genres.size + other.size) : 0;
+  let tagFit = 0;
+  if (seed.keywords?.length && doc.keywords?.length) {
+    const seedTags = new Set(seed.keywords.map(catalogTagKey).filter(Boolean));
+    const tags = new Set(doc.keywords.map(catalogTagKey).filter(Boolean));
+    const shared = [...tags].filter((tag) => seedTags.has(tag)).length;
+    if (shared) tagFit = (2 * shared) / (seedTags.size + tags.size);
+  }
   const mismatched = (genre: number) =>
     genres.size && other.size && genres.has(genre) !== other.has(genre);
   const genreMismatch =
     distinctive.length &&
     [...other].some((id) => id !== 18 && id !== 36) &&
     !shared;
-  // TV has no TMDB horror genre, so missing keywords do not establish that
-  // a series is non-horror. Movies can use their explicit genre metadata.
-  const knownSeedTone =
-    !!seed.keywords?.length ||
-    (seed.mediaType === 'movie' && !!seed.genreIds.length);
-  const horrorMismatch =
-    knownSeedTone && !hasHorrorTone(seed) && hasHorrorTone(doc);
   return (
     0.065 * genreFit +
+    0.045 * tagFit +
     (seed.originalLanguage && seed.originalLanguage === doc.originalLanguage
       ? 0.014
       : 0) +
@@ -181,7 +178,6 @@ function storyPrior(seed: SmartDocument, doc: SmartDocument): number {
     (seed.mediaType === doc.mediaType ? 0 : 0.009) -
     (mismatched(99) ? 0.15 : 0) -
     (mismatched(16) ? 0.055 : 0) -
-    (horrorMismatch ? 0.04 : 0) -
     (mismatched(10764) || mismatched(10767) ? 0.1 : 0) -
     (genreMismatch ? 0.038 : 0)
   );
@@ -290,10 +286,10 @@ function plotSupport(
   const source = seed.genreIds.flatMap((id) => formatGenres.get(id) ?? id);
   const genres = candidate.genreIds.flatMap((id) => formatGenres.get(id) ?? id);
   if (!source.length || !genres.length) return 0.6;
-  const changeInTone = [16, 27, 99].some(
+  const formatMismatch = [16, 99].some(
     (id) => source.includes(id) !== genres.includes(id)
   );
-  if (changeInTone) return 0.35;
+  if (formatMismatch) return 0.35;
   const distinctive = source.filter((id) => id !== 18);
   if (!distinctive.length || distinctive.some((id) => genres.includes(id)))
     return 1;

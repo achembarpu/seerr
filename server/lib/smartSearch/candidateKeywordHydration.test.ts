@@ -25,17 +25,17 @@ it('uses sidecar-only candidate themes in similar and personalized rankings', as
     popularity: 10,
     card: { posterPath: '/poster.jpg' },
   });
-  const seed = { ...doc('1', 'Seed'), keywords: ['superhero'] };
-  const nonHorror = doc('2', 'Non-horror');
-  const horror = doc('3', 'Horror');
+  const seed = { ...doc('1', 'Seed'), keywords: ['stage magician'] };
+  const peer = doc('2', 'Peer');
+  const other = doc('3', 'Other');
   await store.upsertBatch(
-    [seed, nonHorror, horror].map((document) => ({ document, vector }))
+    [seed, peer, other].map((document) => ({ document, vector }))
   );
-  await store.setKeywords('tmdb', 'tv', '3', ['horror']);
+  await store.setKeywords('tmdb', 'tv', '2', ['stage magician']);
   t.mock.method(store, 'searchNeighbors', async () => [
     [
-      { document: horror, score: 0.62 },
-      { document: nonHorror, score: 0.6 },
+      { document: other, score: 0.62 },
+      { document: peer, score: 0.6 },
     ],
   ]);
   t.mock.method(store, 'searchRelatedPlots', async () => []);
@@ -60,9 +60,9 @@ it('uses sidecar-only candidate themes in similar and personalized rankings', as
   });
   assert.equal(similar[0]?.document.sourceId, '2');
   assert.deepEqual(
-    similar.find(({ document }) => document.sourceId === '3')?.document
+    similar.find(({ document }) => document.sourceId === '2')?.document
       .keywords,
-    ['horror']
+    ['stage magician']
   );
   const internals = service as unknown as {
     candidateVectors: (...args: unknown[]) => Promise<unknown>;
@@ -99,7 +99,7 @@ it('uses sidecar-only candidate themes in similar and personalized rankings', as
     }),
   ]);
   assert.equal(personalized[0]?.document.sourceId, '2');
-  assert.equal(horror.keywords, undefined);
+  assert.equal(other.keywords, undefined);
 });
 
 it('bounds stalled hydration, isolates late results, and retries after the short cache period', async (t) => {
@@ -122,16 +122,16 @@ it('bounds stalled hydration, isolates late results, and retries after the short
     popularity: 10,
     card: { posterPath: '/poster.jpg' },
   };
-  const seed = { ...base, keywords: ['superhero'] };
-  const peer = { ...base, sourceId: '2', title: 'Non-horror' };
-  const horror = { ...base, sourceId: '3', title: 'Horror' };
+  const seed = { ...base, keywords: ['stage magician'] };
+  const peer = { ...base, sourceId: '2', title: 'Peer' };
+  const other = { ...base, sourceId: '3', title: 'Other' };
   await store.upsertBatch(
-    [seed, peer, horror].map((document) => ({ document, vector }))
+    [seed, peer, other].map((document) => ({ document, vector }))
   );
-  await store.setKeywords('tmdb', 'tv', '3', ['horror']);
+  await store.setKeywords('tmdb', 'tv', '2', ['stage magician']);
   t.mock.method(store, 'searchNeighbors', async () => [
     [
-      { document: horror, score: 0.62 },
+      { document: other, score: 0.62 },
       { document: peer, score: 0.6 },
     ],
   ]);
@@ -151,9 +151,9 @@ it('bounds stalled hydration, isolates late results, and retries after the short
       if (++attempts === 1) {
         await stalled;
         const candidate = documents.find(
-          (document) => document.sourceId === '3'
+          (document) => document.sourceId === '2'
         );
-        if (candidate) candidate.keywords = ['horror'];
+        if (candidate) candidate.keywords = ['stage magician'];
         return;
       }
       return original(documents, signal);
@@ -187,7 +187,7 @@ it('bounds stalled hydration, isolates late results, and retries after the short
   release();
   await delay(5);
   assert.equal(first[0].document.keywords, undefined);
-  assert.equal((horror as SmartDocument).keywords, undefined);
+  assert.equal((peer as SmartDocument).keywords, undefined);
   now += 30_001;
   await delay(5);
   assert.equal(

@@ -1,4 +1,6 @@
 import { normalizeTitle } from '@server/lib/searchIndex/ranking';
+import { inferSearchIntent } from './queryIntent';
+import type { CatalogQueryPlan, QueryFormat } from './queryInterpreter';
 import { asksForShortFilms } from './shortFilmQuery';
 import {
   catalogTagKey,
@@ -9,13 +11,48 @@ import {
 import type { SmartDocument, SmartFilters } from './types';
 import { prepareCosine } from './vectors';
 
-export function catalogSearchQuery(query: string, filters: SmartFilters) {
-  const wantsShorts = asksForShortFilms(query);
+export interface SearchInferenceOptions {
+  inferMediaType?: boolean;
+  inferGenre?: boolean;
+}
+
+export function catalogSearchQuery(
+  query: string,
+  filters: SmartFilters,
+  plan?: CatalogQueryPlan,
+  options: SearchInferenceOptions = {}
+) {
+  const fallback = inferSearchIntent(query);
+  const format: QueryFormat =
+    plan?.format ??
+    (asksForShortFilms(query) ? 'short' : (fallback.mediaType ?? 'any'));
+  const inferredFormat =
+    format !== 'any' &&
+    options.inferMediaType !== false &&
+    (!filters.mediaType ||
+      (filters.mediaType === 'movie' && format === 'short'))
+      ? format
+      : undefined;
+  const inferredGenre =
+    options.inferGenre !== false && filters.genre === undefined
+      ? fallback.genre
+      : undefined;
   return {
-    filters: wantsShorts
-      ? { ...filters, mediaType: filters.mediaType ?? ('movie' as const) }
-      : filters,
-    wantsShorts,
+    filters: {
+      ...filters,
+      mediaType:
+        filters.mediaType ??
+        (inferredFormat === 'short' ? 'movie' : inferredFormat),
+      genre: filters.genre ?? inferredGenre,
+    },
+    inferredFormat,
+    inferredGenre,
+    wantsShorts: inferredFormat === 'short',
+    tagHints: new Set(plan?.tags.map(catalogTagKey)),
+    genreHints:
+      filters.genre === undefined && options.inferGenre !== false
+        ? (plan?.genreIds ?? [])
+        : [],
   };
 }
 
@@ -63,6 +100,7 @@ type Candidate = {
   similarity?: number;
   text?: number;
   tags?: number;
+  inferredTags?: number;
 };
 
 export async function rankCatalogMatches(
@@ -73,6 +111,7 @@ export async function rankCatalogMatches(
     dense,
     lexical,
     tags,
+    inferredTags = [],
     shortTags,
     remote,
   }: {
@@ -80,6 +119,7 @@ export async function rankCatalogMatches(
     dense: SmartMatch[];
     lexical: SmartMatch[];
     tags: SmartMatch[];
+    inferredTags?: SmartMatch[];
     shortTags: SmartMatch[];
     remote: SmartMatch[];
   },
@@ -89,7 +129,7 @@ export async function rankCatalogMatches(
   const candidates = new Map<string, Candidate>();
   const add = (
     items: SmartMatch[],
-    field: 'similarity' | 'text' | 'tags' | undefined,
+    field: 'similarity' | 'text' | 'tags' | 'inferredTags' | undefined,
     method: NonNullable<SmartMatch['methods']>[number]
   ) => {
     items.forEach((item, index) => {
@@ -100,7 +140,9 @@ export async function rankCatalogMatches(
       };
       if (field) {
         const score =
-          field === 'similarity' ? item.score : 1 / (1 + index / 15);
+          field === 'similarity' || field === 'inferredTags'
+            ? item.score
+            : 1 / (1 + index / 15);
         entry[field] = Math.max(entry[field] ?? -Infinity, score);
       }
       if (!entry.methods.includes(method)) entry.methods.push(method);
@@ -110,6 +152,7 @@ export async function rankCatalogMatches(
   add(dense, 'similarity', 'semantic');
   add(lexical, 'text', 'lexical');
   add(tags, 'tags', 'tmdb-keyword');
+  add(inferredTags, 'inferredTags', 'tmdb-keyword');
   add(shortTags, undefined, 'tmdb-keyword');
   add(remote, 'tags', 'tmdb-keyword');
   const items = [...candidates.values()];
@@ -151,21 +194,34 @@ export async function rankCatalogMatches(
   signal?.throwIfAborted();
 
   return items
-    .flatMap(({ document, methods, similarity, text, tags }) => {
+    .flatMap(({ document, methods, similarity, text, tags, inferredTags }) => {
       const exact = exactCatalogTitle(query, document);
       const short = isShort(
         document,
         new Map(document.keywords?.map((tag) => [catalogTagKey(tag), tag]))
       );
       if (intent.wantsShorts && !short && !exact) return [];
+      const genreFit =
+        intent.genreHints.length > 0 &&
+        intent.genreHints.every((id) => document.genreIds.includes(id));
       const score =
         (similarity ?? 0) +
         0.055 * (text ?? 0) +
         0.05 * (tags ?? 0) +
+        0.18 * (inferredTags ?? 0) +
+        (genreFit ? 0.14 : 0) +
         searchAudienceBonus(document.voteCount) -
         (short && !intent.wantsShorts && !exact ? 0.1 : 0);
-      return [{ document, methods, score, exact }];
+      const topics = document.keywords
+        ?.filter((tag) => intent.tagHints.has(catalogTagKey(tag)))
+        .slice(0, 3);
+      return [{ document, methods, score, exact, topics }];
     })
     .sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score)
-    .map(({ document, methods, score }) => ({ document, methods, score }));
+    .map(({ document, methods, score, topics }) => ({
+      document,
+      methods,
+      score,
+      ...(topics?.length ? { topics } : {}),
+    }));
 }

@@ -14,7 +14,6 @@ import {
   explainMatch,
   explanationTerms,
 } from '@server/lib/smartSearch/explanation';
-import { inferSearchIntent } from '@server/lib/smartSearch/queryIntent';
 import {
   recommendationKey,
   recommendationLimit,
@@ -155,21 +154,15 @@ searchRoutes.get('/smart', async (req, res, next) => {
         enabled: status.enabled,
         ready: status.count > 0,
       });
-    const explicit = smartFilters(req.query);
-    const intent = inferSearchIntent(query.slice(0, 500));
-    const matches = await smartSearch.search(
+    const { matches, inferredFormat, inferredGenre } = await smartSearch.search(
       query.slice(0, 500),
-      {
-        ...explicit,
-        mediaType:
-          explicit.mediaType ??
-          (req.query.inferMediaType === 'false' ? undefined : intent.mediaType),
-        genre:
-          explicit.genre ??
-          (req.query.inferGenre === 'false' ? undefined : intent.genre),
-      },
+      smartFilters(req.query),
       (req.query.language as string) ?? req.locale,
-      controller.signal
+      controller.signal,
+      {
+        inferMediaType: req.query.inferMediaType !== 'false',
+        inferGenre: req.query.inferGenre !== 'false',
+      }
     );
     const results = (
       await smartCards(matches, req.user, { query: query.slice(0, 500) })
@@ -178,9 +171,13 @@ searchRoutes.get('/smart', async (req, res, next) => {
       matchScore: matches[index].score,
       searchMethods: matches[index].methods,
     }));
-    return res
-      .status(200)
-      .json({ results, enabled: true, ready: smartSearch.status().count > 0 });
+    return res.status(200).json({
+      results,
+      inferredFormat,
+      inferredGenre,
+      enabled: true,
+      ready: smartSearch.status().count > 0,
+    });
   } catch (error) {
     if (!controller.signal.aborted) return next(error);
   } finally {

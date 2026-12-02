@@ -30,10 +30,20 @@ export function parseDevices(output: string): InferenceDevice[] {
 }
 
 const externalModelAlias = 'seerr-bekko-q8-0b021421';
-const modelName = 'bekko-embedding-v1-a8m-Q8_0.gguf';
-const modelHash =
-  '0b0214214287e90ffb98ffb47e1071e5b193fb420d1d99b2ec8aab0ebb507fc0';
-const modelUrl = `https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m-GGUF/resolve/4acacdea60b9393ae247a6ebf5b5707938c9755b/${modelName}`;
+const embeddingModel = {
+  name: 'bekko-embedding-v1-a8m-Q8_0.gguf',
+  hash: '0b0214214287e90ffb98ffb47e1071e5b193fb420d1d99b2ec8aab0ebb507fc0',
+  bytes: 118639520,
+  repository: 'hotchpotch/bekko-embedding-v1-a8m-GGUF',
+  revision: '4acacdea60b9393ae247a6ebf5b5707938c9755b',
+};
+const queryModel = {
+  name: 'Qwen3.5-4B-Q3_K_M.gguf',
+  hash: 'd6981ab4d77ba712b48ef69d69042d75b5e39b9dce5fb5a5b054fd08e06afb95',
+  bytes: 2293388448,
+  repository: 'unsloth/Qwen3.5-4B-GGUF',
+  revision: 'e87f176479d0855a907a41277aca2f8ee7a09523',
+};
 async function checksum(
   filename: string,
   signal: AbortSignal
@@ -71,11 +81,11 @@ async function freePort(): Promise<number> {
 }
 
 /** Manages the bundled inference process; model weights are downloaded on opt-in. */
-export class EmbeddingEngine {
+abstract class InferenceRuntime {
   private process?: ChildProcess;
   private starting?: Promise<void>;
-  private baseUrl = '';
-  private externalKey?: string;
+  protected baseUrl = '';
+  protected externalKey?: string;
   private verifiedWeights?: string;
   get externalAvailable(): boolean {
     return (
@@ -83,14 +93,22 @@ export class EmbeddingEngine {
     );
   }
   // Do not pass local inference traffic through the configured outbound proxy.
-  private readonly local = axios.create({ proxy: false });
-  private readonly key = randomBytes(24).toString('hex');
+  protected readonly local = axios.create({ proxy: false });
+  protected readonly key = randomBytes(24).toString('hex');
   devices: InferenceDevice[] = [];
   activeDevice?: string;
   deviceWarning?: string;
-  constructor(private readonly configuredDevice: () => string = () => 'auto') {}
+  constructor(
+    private readonly configuredDevice: () => string,
+    private readonly embedding: boolean
+  ) {}
+  private get weights() {
+    return this.embedding ? embeddingModel : queryModel;
+  }
   downloadBytes = 0;
-  readonly downloadTotal: number = 118639520;
+  get downloadTotal(): number {
+    return this.weights.bytes;
+  }
   phase: 'idle' | 'downloading' | 'starting' | 'ready' = 'idle';
 
   private async verifyWeights(
@@ -113,8 +131,9 @@ export class EmbeddingEngine {
   private async model(signal: AbortSignal): Promise<string> {
     const directory = path.join(appDataPath(), 'models');
     await mkdir(directory, { recursive: true });
-    const filename = path.join(directory, modelName);
-    const verified = await this.verifyWeights(filename, modelHash, signal);
+    const { name, hash, repository, revision } = this.weights;
+    const filename = path.join(directory, name);
+    const verified = await this.verifyWeights(filename, hash, signal);
     if (verified) {
       this.downloadBytes = this.downloadTotal;
       return filename;
@@ -124,17 +143,20 @@ export class EmbeddingEngine {
     this.downloadBytes = 0;
     const temporary = `${filename}.partial`;
     try {
-      const response = await axios.get<NodeJS.ReadableStream>(modelUrl, {
-        responseType: 'stream',
-        signal,
-        timeout: 60000,
-        maxRedirects: 5,
-      });
+      const response = await axios.get<NodeJS.ReadableStream>(
+        `https://huggingface.co/${repository}/resolve/${revision}/${name}`,
+        {
+          responseType: 'stream',
+          signal,
+          timeout: 60000,
+          maxRedirects: 5,
+        }
+      );
       response.data.on('data', (chunk: Buffer) => {
         this.downloadBytes += chunk.length;
       });
       await pipeline(response.data, createWriteStream(temporary), { signal });
-      if ((await checksum(temporary, signal)) !== modelHash)
+      if ((await checksum(temporary, signal)) !== hash)
         throw new Error('Downloaded model failed SHA-256 verification');
       await rename(temporary, filename);
       return filename;
@@ -159,7 +181,10 @@ export class EmbeddingEngine {
   }
 
   private async launch(signal: AbortSignal): Promise<void> {
-    const selection = this.configuredDevice() || 'auto';
+    const configured = this.configuredDevice();
+    const selection =
+      (!this.embedding && configured === 'external' ? 'auto' : configured) ||
+      'auto';
     if (selection === 'external') {
       this.phase = 'starting';
       await this.connectExternal(signal);
@@ -244,7 +269,7 @@ export class EmbeddingEngine {
     this.externalKey = key;
     this.phase = 'ready';
     try {
-      await this.embed(['test']);
+      await this.verifyRuntime?.();
       signal.throwIfAborted();
       this.activeDevice = 'external';
     } catch (error) {
@@ -267,16 +292,22 @@ export class EmbeddingEngine {
       [
         '--model',
         modelPath,
-        '--embedding',
-        '--pooling',
-        'mean',
-        '--ctx-size',
-        metal ? '2048' : '512',
-        '--threads',
-        '2',
-        '--parallel',
-        metal ? '4' : '1',
-        ...(metal ? ['--batch-size', '1024', '--ubatch-size', '1024'] : []),
+        ...(this.embedding
+          ? [
+              '--embedding',
+              '--pooling',
+              'mean',
+              '--ctx-size',
+              metal ? '2048' : '512',
+              '--threads',
+              '2',
+              '--parallel',
+              metal ? '4' : '1',
+              ...(metal
+                ? ['--batch-size', '1024', '--ubatch-size', '1024']
+                : []),
+            ]
+          : ['--ctx-size', '2048', '--threads', '4', '--parallel', '1']),
         '--host',
         '127.0.0.1',
         '--port',
@@ -331,7 +362,7 @@ export class EmbeddingEngine {
           continue;
         }
         this.phase = 'ready';
-        await this.embed(['test']);
+        await this.verifyRuntime?.();
         signal.throwIfAborted();
         this.activeDevice = device ?? 'cpu';
         return;
@@ -343,6 +374,26 @@ export class EmbeddingEngine {
       this.phase = 'idle';
       throw error;
     }
+  }
+
+  protected verifyRuntime?(): Promise<void>;
+
+  stop(): void {
+    this.process?.kill();
+    this.process = undefined;
+    this.externalKey = undefined;
+    this.activeDevice = undefined;
+    this.phase = 'idle';
+  }
+}
+
+export class EmbeddingEngine extends InferenceRuntime {
+  constructor(configuredDevice: () => string = () => 'auto') {
+    super(configuredDevice, true);
+  }
+
+  protected async verifyRuntime(): Promise<void> {
+    await this.embed(['test']);
   }
 
   async embed(
@@ -423,12 +474,28 @@ export class EmbeddingEngine {
       throw new Error('Invalid embedding response');
     return data;
   }
+}
 
-  stop(): void {
-    this.process?.kill();
-    this.process = undefined;
-    this.externalKey = undefined;
-    this.activeDevice = undefined;
-    this.phase = 'idle';
+export class QueryEngine extends InferenceRuntime {
+  constructor(configuredDevice: () => string) {
+    super(configuredDevice, false);
+  }
+
+  async complete(
+    body: object,
+    signal: AbortSignal
+  ): Promise<string | undefined> {
+    if (this.phase !== 'ready') return undefined;
+    const { data } = await this.local.post<{
+      choices?: { finish_reason?: string; message?: { content?: string } }[];
+    }>(`${this.baseUrl}/v1/chat/completions`, body, {
+      signal,
+      timeout: 2000,
+      headers: { Authorization: `Bearer ${this.key}` },
+    });
+    const output = data.choices?.[0];
+    return output?.finish_reason === 'stop'
+      ? output.message?.content
+      : undefined;
   }
 }

@@ -5748,7 +5748,7 @@ paths:
           schema: { type: string, enum: [movie, tv] }
         - in: query
           name: inferMediaType
-          description: Set to false to suppress the media type inferred from the query.
+          description: Set to false to suppress the format inferred from the query.
           schema: { type: string, enum: ['false'] }
         - in: query
           name: inferGenre
@@ -5780,6 +5780,9 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+                properties:
+                  inferredFormat: { type: string, enum: [movie, tv, short] }
+                  inferredGenre: { type: integer }
   /search/smart/recommendations:
     get:
       summary: Recommend media for the current user
