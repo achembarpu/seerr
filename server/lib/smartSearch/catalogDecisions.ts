@@ -42,6 +42,11 @@ export class CatalogDecisions {
     ttl: 30 * 60 * 1000,
   });
 
+  private readonly fits = new LRUCache<string, number[]>({
+    max: 64,
+    ttl: 30 * 60 * 1000,
+  });
+
   constructor(
     private readonly engine: Pick<
       DecisionEngine,
@@ -130,28 +135,32 @@ export class CatalogDecisions {
       ])
     );
     try {
-      const { fit } = await this.engine.decide(
-        { request: query },
-        {
-          fit: {
-            type: 'choice',
-            instructions:
-              "Which catalog title best fits the viewer's whole request? Use the recorded synopsis and actual tags. Consider tone, plot, genre and format. A single shared word is weak evidence.",
-            criteria,
-          },
-        },
-        signal
-      );
       signal?.throwIfAborted();
-      const scores = shortlist.map(
-        (_, index) => fit?.probabilities[`r${index}`]
-      );
-      if (
-        scores.some(
-          (score) => !Number.isFinite(score) || score < 0 || score > 1
+      const key = JSON.stringify([query, Object.values(criteria)]);
+      let scores = this.fits.get(key);
+      if (!scores) {
+        const { fit } = await this.engine.decide(
+          { request: query },
+          {
+            fit: {
+              type: 'choice',
+              instructions:
+                "Which catalog title best fits the viewer's whole request? Use the recorded synopsis and actual tags. Consider tone, plot, genre and format. A single shared word is weak evidence.",
+              criteria,
+            },
+          },
+          signal
+        );
+        signal?.throwIfAborted();
+        scores = shortlist.map((_, index) => fit?.probabilities[`r${index}`]);
+        if (
+          scores.some(
+            (score) => !Number.isFinite(score) || score < 0 || score > 1
+          )
         )
-      )
-        return matches;
+          return matches;
+        this.fits.set(key, scores);
+      }
       const best = Math.max(...scores);
       if (!best) return matches;
 
@@ -172,6 +181,7 @@ export class CatalogDecisions {
   stop(): void {
     this.requests.clear();
     this.tags.clear();
+    this.fits.clear();
     this.engine.stop();
   }
 }

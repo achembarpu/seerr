@@ -1375,6 +1375,18 @@ export class SmartSearchService {
       const embeddedQuery = Promise.allSettled([embedding]).then(
         ([result]) => result
       );
+      const constraints = intent.filters;
+      // These catalog paths can run while the model scores potential tags.
+      const denseSearch = embedding.then(([vector]) =>
+        store && vector
+          ? this.searchDense(vector, constraints, 700, signal)
+          : []
+      );
+      const pendingDense = Promise.allSettled([denseSearch]);
+      const localText = Promise.allSettled([
+        store?.searchLexical(topic, constraints, 100, signal) ?? [],
+        store?.searchKeywords(topic, constraints, 100, signal) ?? [],
+      ]);
       const tagsFromModel =
         analysis && decisions
           ? await (async () => {
@@ -1388,14 +1400,13 @@ export class SmartSearchService {
             })()
           : [];
       signal?.throwIfAborted();
-      const constraints = intent.filters;
       const semantic = (async () => {
         const result = await embeddedQuery;
         if (result.status === 'rejected') throw result.reason;
         const [vector] = result.value;
         if (!store || !vector) return { vector, dense: [], tagNeighbors: [] };
-        const [dense, tagNeighbors] = await Promise.all([
-          this.searchDense(vector, constraints, 700, signal),
+        const [[scan], tagNeighbors] = await Promise.all([
+          pendingDense,
           this.tagIndex
             ?.search(
               store,
@@ -1406,13 +1417,13 @@ export class SmartSearchService {
             )
             .catch(() => []) ?? [],
         ]);
-        return { vector, dense, tagNeighbors };
+        if (scan.status === 'rejected') throw scan.reason;
+        return { vector, dense: scan.value, tagNeighbors };
       })();
       const pendingSemantic = Promise.allSettled([semantic]);
-      const [lexical, tags, inferredTags, shortTags] = await Promise.allSettled(
-        [
-          store?.searchLexical(topic, constraints, 100, signal) ?? [],
-          store?.searchKeywords(topic, constraints, 100, signal) ?? [],
+      const [[lexical, tags], [inferredTags, shortTags]] = await Promise.all([
+        localText,
+        Promise.allSettled([
           tagsFromModel.length
             ? (store?.searchCatalogTags(
                 tagsFromModel,
@@ -1429,8 +1440,8 @@ export class SmartSearchService {
                 250
               ) ?? [])
             : [],
-        ]
-      );
+        ]),
+      ]);
       signal?.throwIfAborted();
       const available = (result: PromiseSettledResult<SmartMatch[]>) =>
         result.status === 'fulfilled' ? result.value : [];

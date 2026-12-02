@@ -81,10 +81,25 @@ it('holds eligibility and scores constant when the decision model reorders a lis
     candidates[0],
   ]);
   assert.equal(candidates[0].score, 0.65);
+  const rescored = candidates.map((candidate) => ({
+    ...candidate,
+    score: candidate.score + 0.01,
+  }));
+  assert.deepEqual(await decisions.rerank('films about fishing', rescored), [
+    rescored[1],
+    rescored[0],
+  ]);
+  assert.equal(calls, 1);
+
+  const revised = [
+    { ...candidates[0], document: { ...candidates[0].document, keywords: [] } },
+    candidates[1],
+  ];
+  await decisions.rerank('films about fishing', revised);
   const clearLeader = [candidates[0], match('C', 0.5)];
   assert.equal(
     await decisions.rerank('films about fishing', clearLeader),
     clearLeader
   );
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
 });
