@@ -80,7 +80,10 @@ it('uses interpreted tags only from the actual catalog and honors user format ch
           }),
           vector: quantize([0.75, 0.25]),
         },
-        { document: movie(2), vector: quantize([1, 0]) },
+        {
+          document: movie(2, { card: { id: 2, originalTitle: '遠い島' } }),
+          vector: quantize([1, 0]),
+        },
         {
           document: movie(3, { mediaType: 'tv' }),
           vector: quantize([0.75, 0.25]),
@@ -115,6 +118,10 @@ it('uses interpreted tags only from the actual catalog and honors user format ch
       calls = 0;
       assert.equal(
         (await service.search('Film 2', {})).matches[0].document.sourceId,
+        '2'
+      );
+      assert.equal(
+        (await service.search('遠い島', {})).matches[0].document.sourceId,
         '2'
       );
       assert.equal(calls, 0);

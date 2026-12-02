@@ -225,6 +225,11 @@ const storedKeywords = (document: string): string =>
   `COALESCE((SELECT group_concat(substr(value, 1, ${maxKeywordLength}), char(10))
     FROM json_each(${document}, '$.keywords') WHERE type = 'text' AND key < ${maxKeywords}), '')`;
 
+const originalTitleKey = `NULLIF(COALESCE(
+  json_extract(document, '$.card.originalTitle'),
+  json_extract(document, '$.card.originalName')
+), json_extract(document, '$.title'))`;
+
 const metadataConditions = (filters: SmartFilters) => {
   const clauses = [];
   const values: (string | number)[] = [];
@@ -467,6 +472,11 @@ export class SmartStore {
     );
     await this.run(
       'CREATE INDEX IF NOT EXISTS smart_original_language ON smart_documents(language)'
+    );
+    await this.run(
+      `CREATE INDEX IF NOT EXISTS smart_original_titles ON smart_documents
+        (${originalTitleKey} COLLATE NOCASE, voteCount DESC)
+        WHERE ${originalTitleKey} IS NOT NULL`
     );
     await this.installVectorTable();
     await this.compactDatabase();
@@ -930,9 +940,18 @@ export class SmartStore {
       [`title : "${normalized}"`, ...values, title],
       signal
     );
-    return rows
+    const display = rows
       .map(({ document }) => JSON.parse(document) as SmartDocument)
       .find((document) => normalizeTitle(document.title) === normalized);
+    if (display) return display;
+    const [alias] = await this.readSearchRows<{ document: string }>(
+      `SELECT d.document FROM smart_documents d
+      WHERE ${[`${originalTitleKey} = ? COLLATE NOCASE`, ...clauses].join(' AND ')}
+      ORDER BY d.voteCount DESC, d.id LIMIT 1`,
+      [title.trim().normalize('NFC'), ...values],
+      signal
+    );
+    return alias ? (JSON.parse(alias.document) as SmartDocument) : undefined;
   }
 
   async searchLexical(
