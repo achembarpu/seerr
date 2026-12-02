@@ -1970,6 +1970,42 @@ it('recommends from local reverse links for a watched title missing from the ind
   assert.equal(matches[0].seedBasis, 'history');
 });
 
+it('uses provider matches when the on-demand seed is slow', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const peer = { ...document, sourceId: '2', title: 'Related title' };
+  const source: MetadataSource = {
+    id: 'tmdb',
+    fetchOne: async () => new Promise<never>(() => {}),
+    fetchPage: async () => ({ documents: [], totalPages: 0 }),
+    fetchRelated: async () => [{ ...peer, providerRanks: { similar: 0 } }],
+  };
+  const service = new SmartSearchService(
+    () => true,
+    {
+      phase: 'ready',
+      downloadBytes: 0,
+      downloadTotal: 0,
+      async start() {},
+      stop() {},
+      async embed() {
+        return [[1, 0]];
+      },
+    },
+    source,
+    () => store
+  );
+  t.after(() => service.close());
+  const started = performance.now();
+  const matches = await service.recommendations(
+    [{ type: 'movie', id: '1', basis: 'requests' }],
+    {},
+    undefined
+  );
+  assert.ok(performance.now() - started < 1800);
+  assert.equal(matches[0]?.document.sourceId, '2');
+});
+
 it('merges feedback and playback on the same title before selecting seeds', async (t) => {
   const store = new SmartStore(':memory:');
   await store.initialize();

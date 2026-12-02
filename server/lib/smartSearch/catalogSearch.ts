@@ -161,7 +161,8 @@ export async function rankCatalogMatches(
   add(shortTags, undefined, 'tmdb-keyword');
   add(remote, 'tags', 'tmdb-keyword');
   const items = [...candidates.values()];
-  if (store && vector) {
+  const scoreRemainingVectors = async () => {
+    if (!store || !vector) return;
     // Compare text-only and tag-only candidates using the same vector score.
     const groups = new Map<string, Candidate[]>();
     for (const item of items) {
@@ -189,9 +190,10 @@ export async function rankCatalogMatches(
         }
       })
     );
-  }
+  };
   const documents = items.map(({ document }) => document);
   await Promise.allSettled([
+    scoreRemainingVectors(),
     store?.hydrateKeywords?.(documents, signal),
     store?.hydrateRatings?.(documents, signal),
   ]);

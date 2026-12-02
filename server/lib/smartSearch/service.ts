@@ -89,6 +89,7 @@ const denseCacheTtl = 30 * 1000;
 const searchShortlistSize = 30;
 const similarPreviewNeighbors = 80;
 const relatedFallbackTimeout = 850;
+const interactiveSeedTimeout = 700;
 const partialContentTtl = 30_000;
 const tagRefreshInterval = 15 * 60 * 1000;
 
@@ -1315,12 +1316,39 @@ export class SmartSearchService {
     filters: SmartFilters,
     language?: string,
     signal?: AbortSignal,
-    options?: SearchInferenceOptions
+    options?: SearchInferenceOptions,
+    deadline?: number
   ): Promise<CatalogSearchResults> {
     signal?.throwIfAborted();
     if (!this.enabled()) return { matches: [] };
     this.prepareSearchKeywords();
     const store = await this.open().catch(() => undefined);
+    const optional = async <T>(
+      work: (stageSignal?: AbortSignal) => Promise<T>,
+      fallback: T,
+      maximum: number
+    ): Promise<T> => {
+      if (deadline === undefined) return work(signal);
+      // Leave room for rank materialization and the route's card hydration.
+      const timeout = Math.min(
+        maximum,
+        Math.floor(deadline - performance.now() - 100)
+      );
+      signal?.throwIfAborted();
+      if (timeout <= 0) return fallback;
+      const stage = new AbortController();
+      const cancel = () => stage.abort(signal?.reason);
+      signal?.addEventListener('abort', cancel, { once: true });
+      try {
+        return await withDeadline(work(stage.signal), timeout);
+      } catch {
+        stage.abort();
+        signal?.throwIfAborted();
+        return fallback;
+      } finally {
+        signal?.removeEventListener('abort', cancel);
+      }
+    };
     try {
       if (store) {
         const document = await store
@@ -1343,13 +1371,21 @@ export class SmartSearchService {
       const decisions = this.decisions;
       const warming =
         store &&
-        withDeadline(this.startEngine(), 2000).then(
+        withDeadline(
+          this.startEngine(),
+          deadline === undefined ? 2000 : 550
+        ).then(
           () => true,
           () => false
         );
-      const analysis = store
-        ? await decisions?.describe(query, signal)
-        : undefined;
+      const analysis =
+        store && decisions
+          ? await optional(
+              (stage) => decisions.describe(query, stage),
+              undefined,
+              450
+            )
+          : undefined;
       const originalTopic = searchTopic(query);
       const request = analysis ?? { topic: originalTopic };
       const intent = catalogSearchQuery(request, filters, options);
@@ -1363,13 +1399,17 @@ export class SmartSearchService {
           analysis && this.tagIndex?.ready
             ? plotSearchWords(topic).slice(0, 4)
             : [];
-        return (
-          await this.engine.embed(
-            [topic, ...fragments],
-            signal ?? AbortSignal.timeout(3000),
-            3000
-          )
-        ).map(quantize);
+        const vectors = await optional(
+          (stage) =>
+            this.engine.embed(
+              [topic, ...fragments],
+              stage ?? AbortSignal.timeout(3000),
+              3000
+            ),
+          [],
+          750
+        );
+        return vectors.map(quantize);
       })();
       // Keep local lexical results available if embedding inference is cold.
       const embeddedQuery = Promise.allSettled([embedding]).then(
@@ -1396,7 +1436,11 @@ export class SmartSearchService {
               const labels = vector
                 ? (this.tagIndex?.labels(vector, fragments) ?? [])
                 : [];
-              return decisions.selectTags(topic, labels, signal);
+              return optional(
+                (stage) => decisions.selectTags(topic, labels, stage),
+                [],
+                450
+              );
             })()
           : [];
       signal?.throwIfAborted();
@@ -1455,7 +1499,15 @@ export class SmartSearchService {
         getSettings().main.smartSearchLiveKeywords !== false &&
         this.source.canSearchRelated?.(topic) !== false;
       const upstream = () =>
-        this.startSearchFallback(topic, constraints, language, signal);
+        this.startSearchFallback(
+          topic,
+          constraints,
+          language,
+          signal,
+          deadline === undefined
+            ? searchFallbackTimeout
+            : Math.min(400, Math.floor(deadline - performance.now() - 140))
+        );
       const earlyFallback =
         allowFallback && !evidence.size ? upstream() : undefined;
       const [embedded] = await pendingSemantic;
@@ -1502,10 +1554,14 @@ export class SmartSearchService {
         signal
       );
       const ranked =
-        this.decisions &&
+        decisions &&
         ordered.length &&
         !exactCatalogTitle(query, ordered[0].document)
-          ? await this.decisions.rerank(topic, ordered, signal)
+          ? await optional(
+              (stage) => decisions.rerank(topic, ordered, stage),
+              ordered,
+              650
+            )
           : ordered;
       signal?.throwIfAborted();
       return {
@@ -1521,10 +1577,13 @@ export class SmartSearchService {
     query: string,
     filters: SmartFilters,
     language?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    wait = searchFallbackTimeout
   ) {
+    if (wait <= 0 || signal?.aborted)
+      return Promise.resolve({ documents: [], failed: false });
     const controller = new AbortController();
-    const deadline = AbortSignal.timeout(searchFallbackTimeout);
+    const deadline = AbortSignal.timeout(wait);
     const abort = () => controller.abort(signal?.reason);
     const timeout = () => controller.abort(deadline.reason);
     signal?.addEventListener('abort', abort, { once: true });
@@ -1538,7 +1597,7 @@ export class SmartSearchService {
             language,
             controller.signal
           ) ?? Promise.resolve([]),
-          searchFallbackTimeout + 50
+          wait + 50
         );
         return { documents, failed: false };
       } catch {
@@ -1750,6 +1809,20 @@ export class SmartSearchService {
     }
   }
 
+  private async fetchRelatedWithinBudget(
+    type: SmartMediaType,
+    id: string,
+    language?: string
+  ): Promise<RelatedDocument[]> {
+    if (!this.source.fetchRelated) return [];
+    const deadline = AbortSignal.timeout(relatedFallbackTimeout);
+    // Sources that support cancellation can return feeds that finished in time.
+    return withDeadline(
+      this.source.fetchRelated(type, id, language, deadline),
+      relatedFallbackTimeout + 25
+    );
+  }
+
   private async prepareSimilar(
     type: SmartMediaType,
     id: string,
@@ -1761,17 +1834,10 @@ export class SmartSearchService {
     const eligible = (doc: SmartDocument) =>
       matchesFilters(doc, filters) &&
       (doc.mediaType !== type || doc.sourceId !== id);
-    const loadRelated = async () => {
-      if (!this.source.fetchRelated) return [];
-      const deadline = AbortSignal.timeout(relatedFallbackTimeout);
-      // Let the source return any completed feed after it cancels the slow
-      // one. Keep an outer bound for sources that don't implement cancellation.
-      const related = await withDeadline(
-        this.source.fetchRelated(type, id, language, deadline),
-        relatedFallbackTimeout + 25
+    const loadRelated = async () =>
+      (await this.fetchRelatedWithinBudget(type, id, language)).filter(
+        eligible
       );
-      return related.filter(eligible);
-    };
     let relatedLookup: Promise<RelatedDocument[]> | undefined;
     const relatedFromSource = () =>
       (relatedLookup ??= loadRelated().catch(() => []));
@@ -1793,7 +1859,7 @@ export class SmartSearchService {
                       void this.seed(type, id).catch(() => undefined);
                   })
             ),
-            1800
+            interactiveSeedTimeout
           ).catch(() => undefined)
         : undefined;
     const store = this.store;
@@ -2261,9 +2327,7 @@ export class SmartSearchService {
     const remote = Promise.all(
       sources.map(({ type, id }, index) =>
         !localOnly && index < 3 && this.source.fetchRelated
-          ? withDeadline(this.source.fetchRelated(type, id, language)).catch(
-              () => []
-            )
+          ? this.fetchRelatedWithinBudget(type, id, language).catch(() => [])
           : []
       )
     );
@@ -2272,7 +2336,9 @@ export class SmartSearchService {
         ({ type, id, indexed }, index) =>
           indexed ??
           (!localOnly && index < 3
-            ? withDeadline(this.seed(type, id), 2000).catch(() => undefined)
+            ? withDeadline(this.seed(type, id), interactiveSeedTimeout).catch(
+                () => undefined
+              )
             : undefined)
       )
     );

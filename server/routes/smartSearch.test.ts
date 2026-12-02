@@ -1,5 +1,6 @@
 import Media from '@server/entity/Media';
 import smartSearch from '@server/lib/smartSearch/service';
+import type { SmartMatch } from '@server/lib/smartSearch/store';
 import express from 'express';
 import * as OpenApiValidator from 'express-openapi-validator';
 import assert from 'node:assert/strict';
@@ -28,7 +29,7 @@ const status = mock.method(smartSearch, 'status', () => ({
   downloadBytes: 0,
   downloadTotal: 1,
 }));
-const search = mock.method(smartSearch, 'search', async () => ({
+const searchResult = {
   matches: [
     {
       score: 0.9,
@@ -63,8 +64,13 @@ const search = mock.method(smartSearch, 'search', async () => ({
     },
   ],
   inferredFormat: 'movie' as const,
-}));
-const similar = mock.method(smartSearch, 'similar', async () => []);
+};
+const search = mock.method(smartSearch, 'search', async () => searchResult);
+const similar = mock.method(
+  smartSearch,
+  'similar',
+  async (): Promise<SmartMatch[]> => []
+);
 const related = mock.method(Media, 'getRelatedMedia', async () => []);
 after(() => {
   status.mock.restore();
@@ -162,4 +168,30 @@ it('reports readiness after the index opens during a search', async () => {
     .expect(200);
   assert.equal(response.body.ready, true);
   assert.equal(response.body.results[0].title, 'Example');
+});
+
+it('ends stalled search and similar-title requests with a retryable response', async () => {
+  search.mock.mockImplementationOnce(async () => new Promise<never>(() => {}));
+  // Similarity finishes, but the per-user card lookup never returns.
+  related.mock.mockImplementationOnce(async () => new Promise<never>(() => {}));
+  similar.mock.mockImplementationOnce(async () => searchResult.matches);
+  const [results, titles] = await Promise.all([
+    request(app)
+      .get('/api/v1/search/smart')
+      .query({ query: 'a mystery' })
+      .expect(503),
+    request(app)
+      .get('/api/v1/search/smart/similar')
+      .query({ id: 12, mediaType: 'movie' })
+      .expect(503),
+  ]);
+  for (const response of [results, titles]) {
+    assert.equal(response.headers['retry-after'], '1');
+    assert.equal(response.headers['cache-control'], 'no-store');
+    assert.match(response.body.message, /took too long/);
+  }
+  const call = search.mock.calls.findLast(
+    ({ arguments: [query] }) => query === 'a mystery'
+  );
+  assert.equal(call?.arguments[3]?.aborted, true);
 });

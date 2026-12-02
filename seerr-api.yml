@@ -47,6 +47,20 @@ servers:
         default: http://localhost:5055
 
 components:
+  responses:
+    SmartReadTimeout:
+      description: Smart discovery could not finish within the response budget.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [message]
+            properties:
+              message: { type: string }
   schemas:
     Blocklist:
       type: object
@@ -5782,6 +5796,8 @@ paths:
                 additionalProperties: true
                 properties:
                   inferredFormat: { type: string, enum: [movie, tv, short] }
+        '503':
+          $ref: '#/components/responses/SmartReadTimeout'
   /search/smart/recommendations:
     get:
       summary: Recommend media for the current user
@@ -5824,6 +5840,8 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+        '503':
+          $ref: '#/components/responses/SmartReadTimeout'
   /search/smart/recommendations/feedback:
     put:
       summary: Save or clear your recommendation feedback for a title
@@ -5893,6 +5911,8 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+        '503':
+          $ref: '#/components/responses/SmartReadTimeout'
   /search/suggestions:
     get:
       summary: Search local title suggestions

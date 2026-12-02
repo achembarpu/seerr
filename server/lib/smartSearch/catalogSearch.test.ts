@@ -288,10 +288,65 @@ it('passes equivalent requested formats to search and reranking as filters', asy
   );
 });
 
+it('returns catalog matches when optional query interpretation stalls', async () => {
+  await withCatalog(
+    async (service, store) => {
+      await store.upsertBatch([
+        { document: movie(1), vector: quantize([1, 0]) },
+      ]);
+      const { matches } = await service.search(
+        'hidden village',
+        {},
+        undefined,
+        undefined,
+        undefined,
+        performance.now() + 230
+      );
+      assert.equal(matches[0]?.document.sourceId, '1');
+      assert.ok(matches[0]?.methods?.includes('lexical'));
+    },
+    {
+      describe: async () => new Promise<never>(() => {}),
+    }
+  );
+});
+
+it('returns the original catalog order when reranking stalls', async () => {
+  let reranked = false;
+  await withCatalog(
+    async (service, store) => {
+      await store.upsertBatch([
+        { document: movie(1), vector: quantize([1, 0]) },
+        { document: movie(2), vector: quantize([0, 1]) },
+      ]);
+      const { matches } = await service.search(
+        'hidden village',
+        {},
+        undefined,
+        undefined,
+        undefined,
+        performance.now() + 500
+      );
+      assert.equal(reranked, true);
+      assert.deepEqual(
+        matches.map(({ document }) => document.sourceId),
+        ['1', '2']
+      );
+    },
+    {
+      describe: async () => undefined,
+      rerank: async () => {
+        reranked = true;
+        return new Promise<never>(() => {});
+      },
+    }
+  );
+});
+
 async function withCatalog(
   run: (service: SmartSearchService, store: SmartStore) => Promise<void>,
   model?: Pick<CatalogDecisions, 'describe'> &
-    Partial<Pick<CatalogDecisions, 'selectTags'>>,
+    Partial<Pick<CatalogDecisions, 'selectTags' | 'rerank'>>,
   trace?: { embedding: string[]; rerank: string[] }
 ) {
   const directory = await mkdtemp(path.join(tmpdir(), 'seerr-catalog-search-'));
@@ -328,10 +383,12 @@ async function withCatalog(
           available: true,
           describe: model.describe,
           selectTags: model.selectTags ?? (async () => []),
-          async rerank(topic, matches) {
-            trace?.rerank.push(topic);
-            return matches;
-          },
+          rerank:
+            model.rerank ??
+            (async (topic, matches) => {
+              trace?.rerank.push(topic);
+              return matches;
+            }),
           stop() {},
         }
       : undefined

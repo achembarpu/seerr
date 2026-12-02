@@ -42,7 +42,12 @@ import {
   mapTvResult,
   mediaByIdentity,
 } from '@server/models/Search';
-import { Router } from 'express';
+import {
+  Router,
+  type Request,
+  type RequestHandler,
+  type Response,
+} from 'express';
 import { LRUCache } from 'lru-cache';
 import { In } from 'typeorm';
 
@@ -140,11 +145,50 @@ const titleCards = new LRUCache<string, MediaCard | false>({
 // previous text. Share in-flight requests without holding on to completed ones.
 const pendingTitleCards = new Map<string, Promise<MediaCard | false>>();
 
-searchRoutes.get('/smart', async (req, res, next) => {
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  res.once('close', abort);
-  try {
+// Reserve time for Express to serialize and flush the response. Late work
+// must not write headers or start a new fallback after this budget expires.
+const smartReadBudget = 1900;
+
+const boundedSmartRead =
+  (
+    read: (
+      req: Request,
+      res: Response,
+      signal: AbortSignal,
+      deadline: number
+    ) => Promise<unknown>
+  ): RequestHandler =>
+  async (req, res, next) => {
+    const controller = new AbortController();
+    const deadline = performance.now() + smartReadBudget;
+    const timer = setTimeout(() => {
+      controller.abort();
+      if (!res.headersSent && !res.destroyed) {
+        res.set('Cache-Control', 'no-store');
+        res.set('Retry-After', '1');
+        res
+          .status(503)
+          .json({ message: 'Smart discovery took too long. Try again.' });
+      }
+    }, smartReadBudget);
+    const disconnect = () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+    res.once('close', disconnect);
+    try {
+      await read(req, res, controller.signal, deadline);
+    } catch (error) {
+      if (!controller.signal.aborted) next(error);
+    } finally {
+      clearTimeout(timer);
+      res.off('close', disconnect);
+    }
+  };
+
+searchRoutes.get(
+  '/smart',
+  boundedSmartRead(async (req, res, signal, deadline) => {
     const query =
       typeof req.query.query === 'string' ? req.query.query.trim() : '';
     const status = smartSearch.status();
@@ -158,12 +202,14 @@ searchRoutes.get('/smart', async (req, res, next) => {
       query.slice(0, 500),
       smartFilters(req.query),
       (req.query.language as string) ?? req.locale,
-      controller.signal,
+      signal,
       {
         inferMediaType: req.query.inferMediaType !== 'false',
         inferGenre: req.query.inferGenre !== 'false',
-      }
+      },
+      deadline
     );
+    signal.throwIfAborted();
     const results = (
       await smartCards(matches, req.user, { query: query.slice(0, 500) })
     ).map((card, index) => ({
@@ -171,21 +217,19 @@ searchRoutes.get('/smart', async (req, res, next) => {
       matchScore: matches[index].score,
       searchMethods: matches[index].methods,
     }));
+    signal.throwIfAborted();
     return res.status(200).json({
       results,
       inferredFormat,
       enabled: true,
       ready: smartSearch.status().count > 0,
     });
-  } catch (error) {
-    if (!controller.signal.aborted) return next(error);
-  } finally {
-    res.off('close', abort);
-  }
-});
+  })
+);
 
-searchRoutes.get('/smart/recommendations', async (req, res, next) => {
-  try {
+searchRoutes.get(
+  '/smart/recommendations',
+  boundedSmartRead(async (req, res, signal) => {
     if (!req.user)
       return res.status(401).json({ message: 'User missing from request.' });
     res.set('Cache-Control', 'private, no-store');
@@ -255,6 +299,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
         take: recommendationSeedLookback,
       }),
     ]);
+    signal.throwIfAborted();
     const interests = new Map(
       requested.map((entry) => [recommendationKey(entry.type, entry.id), entry])
     );
@@ -313,6 +358,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
           ...(intended.length ? { supplemental: intended } : {}),
         })
       : [];
+    signal.throwIfAborted();
     let basis: NonNullable<MatchExplanation['basis']> | 'none' = matches.length
       ? (matches[0].seedBasis ?? (liked.length ? 'feedback' : 'history'))
       : 'none';
@@ -323,6 +369,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
         req.locale,
         fallbackOptions
       );
+      signal.throwIfAborted();
       if (matches.length)
         basis = matches[0].seedBasis ?? intended[0].basis ?? 'requests';
     }
@@ -338,6 +385,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
         order: { mediaAddedAt: 'DESC', id: 'DESC' },
         take: recommendationSeedLookback,
       });
+      signal.throwIfAborted();
       const librarySeeds = library
         .filter(
           (media) =>
@@ -357,6 +405,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
             fallbackOptions
           )
         : [];
+      signal.throwIfAborted();
       if (matches.length) basis = 'library';
       else {
         matches = await smartSearch.catalogDiscovery(
@@ -369,6 +418,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
         if (matches.length) basis = 'catalog';
       }
     }
+    signal.throwIfAborted();
     const results = await smartCards(
       matches.slice(offset, offset + size),
       req.user,
@@ -377,6 +427,7 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
         basis: basis === 'none' ? undefined : basis,
       }
     );
+    signal.throwIfAborted();
     return res.status(200).json({
       page,
       totalPages: preview ? 1 : Math.max(1, Math.ceil(matches.length / size)),
@@ -384,10 +435,8 @@ searchRoutes.get('/smart/recommendations', async (req, res, next) => {
       results,
       basis,
     });
-  } catch (error) {
-    return next(error);
-  }
-});
+  })
+);
 
 searchRoutes.put('/smart/recommendations/feedback', async (req, res, next) => {
   try {
@@ -424,8 +473,9 @@ searchRoutes.put('/smart/recommendations/feedback', async (req, res, next) => {
   }
 });
 
-searchRoutes.get('/smart/similar', async (req, res, next) => {
-  try {
+searchRoutes.get(
+  '/smart/similar',
+  boundedSmartRead(async (req, res, signal) => {
     const type = req.query.mediaType as SmartMediaType;
     const { preview, page, size, offset, limit } = recommendationWindow(
       req.query
@@ -437,21 +487,21 @@ searchRoutes.get('/smart/similar', async (req, res, next) => {
       (req.query.language as string) ?? req.locale,
       { limit }
     );
+    signal.throwIfAborted();
     const results = await smartCards(
       matches.slice(offset, offset + size),
       req.user,
       { related: true }
     );
+    signal.throwIfAborted();
     return res.status(200).json({
       page,
       totalPages: preview ? 1 : Math.max(1, Math.ceil(matches.length / size)),
       totalResults: preview ? results.length : matches.length,
       results,
     });
-  } catch (error) {
-    return next(error);
-  }
-});
+  })
+);
 
 searchRoutes.get('/suggestions', async (req, res) => {
   const query =

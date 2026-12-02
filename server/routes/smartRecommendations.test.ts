@@ -96,6 +96,25 @@ it('only uses the current user’s request history for recommendations', async (
   ]);
 });
 
+it('ends a stalled recommendation profile request before starting ranking', async () => {
+  const titles = mock.method(
+    plexWatchHistory,
+    'titles',
+    async () => new Promise<never>(() => {})
+  );
+  const calls = recommendations.mock.callCount();
+  try {
+    await request(app)
+      .get('/search/smart/recommendations')
+      .expect('Retry-After', '1')
+      .expect(503);
+    assert.equal(titles.mock.callCount(), 1);
+    assert.equal(recommendations.mock.callCount(), calls);
+  } finally {
+    titles.mock.restore();
+  }
+});
+
 it('keeps the newest request or watchlist activity for the same title', async () => {
   libraryRows = [];
   try {
