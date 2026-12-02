@@ -1563,6 +1563,7 @@ export class SmartSearchService {
       this.enabled(),
       mode,
       indexedOnly,
+      await this.store?.ratingsVersion?.(),
     ]);
     let plan = this.similarLists.get(key);
     if (!plan) {
@@ -1883,11 +1884,13 @@ export class SmartSearchService {
       })),
     }));
     try {
+      const candidates = [...documents.values()];
+      const signal = AbortSignal.timeout(1000);
       await withDeadline(
-        store.hydrateKeywords(
-          [...documents.values()],
-          AbortSignal.timeout(1000)
-        ),
+        Promise.all([
+          store.hydrateKeywords(candidates, signal),
+          store.hydrateRatings?.(candidates, signal),
+        ]),
         1025
       );
       return { pools: copied, complete: true };
@@ -1926,6 +1929,7 @@ export class SmartSearchService {
       dismissed,
       exclude,
       supplemental,
+      await this.store?.ratingsVersion?.(),
     ]);
     let work = this.recommendationLists.get(key);
     if (!work) {
@@ -2177,6 +2181,7 @@ export class SmartSearchService {
       cohortKey,
       [...rejected].sort(),
       negatives,
+      await this.store?.ratingsVersion?.(),
     ]);
     let work = this.recommendationLists.get(key);
     if (!work) {
@@ -2206,8 +2211,10 @@ export class SmartSearchService {
           });
         }
         const groups = await cohort;
+        const candidates = groups.flat().map((document) => ({ ...document }));
+        await store.hydrateRatings?.(candidates, AbortSignal.timeout(1000));
         const byId = new Map<string, SmartMatch>();
-        for (const doc of groups.flat()) {
+        for (const doc of candidates) {
           const id = recommendationKey(doc.mediaType, doc.sourceId);
           if (!rejected.has(id))
             byId.set(id, {

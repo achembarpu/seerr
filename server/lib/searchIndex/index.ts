@@ -30,6 +30,7 @@ export interface TitleMatch extends IndexedTitle {
 export interface ImdbRating {
   sourceId: string;
   votes: number;
+  average?: number;
 }
 
 interface CandidateRow extends IndexedTitle {

@@ -44,6 +44,12 @@ const queryModel = {
   repository: 'unsloth/Qwen3.5-4B-GGUF',
   revision: 'e87f176479d0855a907a41277aca2f8ee7a09523',
 };
+const lowMemoryQueryModel = {
+  ...queryModel,
+  name: 'Qwen3.5-4B-UD-IQ3_XXS.gguf',
+  hash: '00aab66a2359a9afc52f0ab757e61f9be1656e6fcaba8468bd95579a8b2cbc40',
+  bytes: 1949047968,
+};
 async function checksum(
   filename: string,
   signal: AbortSignal
@@ -102,8 +108,13 @@ abstract class InferenceRuntime {
     private readonly configuredDevice: () => string,
     private readonly embedding: boolean
   ) {}
+  private readonly queryWeights =
+    process.env.SEERR_QUERY_MODEL === 'low-memory'
+      ? lowMemoryQueryModel
+      : queryModel;
+
   private get weights() {
-    return this.embedding ? embeddingModel : queryModel;
+    return this.embedding ? embeddingModel : this.queryWeights;
   }
   downloadBytes = 0;
   get downloadTotal(): number {

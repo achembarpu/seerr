@@ -25,7 +25,8 @@ const imdbTypes: Record<string, IndexedTitle['mediaType']> = Object.assign(
 type Lines = AsyncIterable<readonly string[]>;
 
 export async function* parseImdbRatings(
-  lines: Lines
+  lines: Lines,
+  includeAverage = false
 ): AsyncGenerator<ImdbRating> {
   let header = true;
   for await (const chunk of lines) {
@@ -36,10 +37,18 @@ export async function* parseImdbRatings(
         header = false;
         continue;
       }
-      const [sourceId, , count] = line.split('\t');
+      const [sourceId, score, count] = line.split('\t');
       const votes = Number(count);
-      if (/^tt\d+$/.test(sourceId) && Number.isSafeInteger(votes) && votes >= 0)
-        yield { sourceId, votes };
+      if (
+        !/^tt\d+$/.test(sourceId) ||
+        !Number.isSafeInteger(votes) ||
+        votes < 0
+      )
+        continue;
+      const average = includeAverage ? Number(score) : undefined;
+      yield average !== undefined && average >= 1 && average <= 10
+        ? { sourceId, votes, average }
+        : { sourceId, votes };
     }
   }
   if (header) throw new Error('IMDb ratings dataset is empty');

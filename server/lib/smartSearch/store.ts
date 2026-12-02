@@ -3,7 +3,13 @@ import type { MatchExplanation } from '@server/models/Search';
 import { createHash, randomUUID } from 'crypto';
 import { LRUCache } from 'lru-cache';
 import { endianness } from 'node:os';
+import path from 'node:path';
 import sqlite3 from 'sqlite3';
+import {
+  hydrateCatalogRatings,
+  ratingSnapshotName,
+  ratingSnapshotVersion,
+} from './ratingSnapshot';
 import {
   type SmartDocument,
   type SmartFilters,
@@ -312,6 +318,22 @@ export class SmartStore {
   ) {
     this.db = new sqlite3.Database(filename);
   }
+  async ratingsVersion(): Promise<string | undefined> {
+    if (isTransientDatabase(this.filename)) return undefined;
+    return ratingSnapshotVersion(
+      path.join(path.dirname(this.filename), ratingSnapshotName)
+    ).catch(() => undefined);
+  }
+
+  async hydrateRatings(documents: SmartDocument[], signal?: AbortSignal) {
+    if (isTransientDatabase(this.filename)) return;
+    await hydrateCatalogRatings(
+      path.join(path.dirname(this.filename), ratingSnapshotName),
+      documents,
+      signal
+    ).catch(() => undefined);
+  }
+
   get vectorBackend() {
     return this.vectorExtensionLoaded && this.canLoadVectorExtension
       ? 'sqlite'

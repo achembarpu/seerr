@@ -1,4 +1,5 @@
 import type { CatalogRecommendation } from './catalogRecommendations';
+import { externalRatingEvidence } from './ratingSnapshot';
 import { catalogTagKey, ratingEvidence, type SmartMatch } from './store';
 import type { RelatedDocument, SmartDocument, SmartMediaType } from './types';
 import { prepareCosine } from './vectors';
@@ -176,7 +177,7 @@ const logStrength = (count: number, saturation: number) =>
 
 function qualityPrior(doc: SmartDocument, mode: RecommendationMode): number {
   const editorial =
-    0.085 * ratingEvidence(doc) +
+    0.085 * (ratingEvidence(doc) + externalRatingEvidence(doc.catalogRating)) +
     0.055 * logStrength(doc.voteCount, 2000) +
     0.015 * logStrength(doc.popularity, 80);
   return (

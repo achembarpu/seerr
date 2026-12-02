@@ -1,3 +1,5 @@
+import type { CatalogRating } from './ratingSnapshot';
+
 export const smartMediaTypes = ['movie', 'tv'] as const;
 export type SmartMediaType = (typeof smartMediaTypes)[number];
 
@@ -13,6 +15,7 @@ export interface SmartDocument {
   genreIds: number[];
   keywords?: string[];
   runtime?: number;
+  catalogRating?: CatalogRating;
   voteAverage: number;
   voteCount: number;
   popularity: number;

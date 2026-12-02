@@ -1,6 +1,7 @@
 import { normalizeTitle } from '@server/lib/searchIndex/ranking';
 import { inferSearchIntent } from './queryIntent';
 import type { CatalogQueryPlan, QueryFormat } from './queryInterpreter';
+import { externalRatingEvidence } from './ratingSnapshot';
 import { asksForShortFilms } from './shortFilmQuery';
 import {
   catalogTagKey,
@@ -186,12 +187,11 @@ export async function rankCatalogMatches(
       })
     );
   }
-  await store
-    ?.hydrateKeywords?.(
-      items.map(({ document }) => document),
-      signal
-    )
-    .catch(() => undefined);
+  const documents = items.map(({ document }) => document);
+  await Promise.allSettled([
+    store?.hydrateKeywords?.(documents, signal),
+    store?.hydrateRatings?.(documents, signal),
+  ]);
   signal?.throwIfAborted();
 
   return items
@@ -211,7 +211,9 @@ export async function rankCatalogMatches(
         0.05 * (tags ?? 0) +
         0.18 * (inferredTags ?? 0) +
         (genreFit ? 0.14 : 0) +
-        0.065 * ratingEvidence(document) +
+        0.065 *
+          (ratingEvidence(document) +
+            2 * externalRatingEvidence(document.catalogRating)) +
         searchAudienceBonus(document.voteCount) -
         (short && !intent.wantsShorts && !exact ? 0.1 : 0);
       const topics = document.keywords

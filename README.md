@@ -91,6 +91,9 @@ Administrators can enable local smart search in Search Settings. Seerr downloads
 
 For descriptive searches, the local Qwen3.5 4B interpreter reads the query once and suggests a format, genres, and plot or mood tags. Seerr downloads the pinned 2.29 GB Q3_K_M weights on first use and verifies their SHA-256 hash. Exact display and original titles found by the catalog title lookup skip interpretation. When model startup or CPU inference exceeds the search deadline, Seerr uses the original query with embeddings, text and literal tags. [Model release and Apache 2.0 license](https://huggingface.co/Qwen/Qwen3.5-4B)
 
+Set `SEERR_QUERY_MODEL=low-memory` in the server environment and restart to use the 1.95 GB UD-IQ3_XXS quantization. It trades a little ranking relevance for lower memory use and faster warm inference on Metal. Only the selected query model runs. [Pinned model files](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/tree/e87f176479d0855a907a41277aca2f8ee7a09523)
+
+
 Seerr ranks one shortlist using the original query embedding, indexed text, actual TMDB tags and metadata. Suggested tags contribute only when they match whole tags in the catalog. Genre suggestions can help order close matches. A small audience and rating adjustment lets strong matches with few votes compete. The search uses the existing synopsis vectors and tag postings.
 
 **Matches** shows ordinary TMDB and local typo results. Turn on **Smart search** to add description results to the same grid. Strong title matches stay at the top, and rank fusion combines the remaining results into a list of up to 25 titles. With Smart search off, Matches shows up to 20 results initially and can be expanded. Search filters cover type, genre, original language, year, TMDB rating and vote count. A format inferred from the query appears as a removable chip. User-selected filters take precedence.
@@ -108,6 +111,19 @@ Movie and series pages show one **More like this** row using local and TMDB cand
 Search Settings shows source status, downloads, model/device state and index checkpoints. Each index has independent daily, weekly or manual refresh. **Refresh now** checks for changes or resumes an interrupted scan. **Rescan catalog** walks the description catalog again and reuses embeddings when their input text matches. The current index remains searchable during the scan. Automatic failures retry after one hour. Rating and artwork updates reuse the existing vectors and text postings, and no-op refreshes retain cached matches. Disabling a feature stops its background work while retaining downloaded models and indexes. The inference processes unload after inactivity.
 
 The device selector in Search Settings chooses automatic, CPU, or a detected GPU. Automatic tries the first detected GPU and falls back to CPU if startup or a test embedding fails. A specifically selected device reports an error if unavailable. The status shows the active device and any fallback. Changing the selection restarts indexing from its checkpoint. The Docker runtime includes Vulkan support for GPUs accessible to the Linux container. On Linux, expose a compatible render device (for example `--device /dev/dri`) and grant the `node` user access to its render group. NVIDIA also requires its container toolkit, Vulkan driver and graphics capability. GPU models, drivers, container permissions and host VM support vary; CPU fallback remains available. The Vulkan container has not been validated on every GPU or driver.
+
+### Local IMDb and Rotten Tomatoes ratings
+
+On a personal, non-commercial Seerr instance, you can import an optional local ratings snapshot. Run the command from a built checkout, using the same configuration directory as the Seerr instance. The command can be run again to refresh the snapshot.
+
+```sh
+CONFIG_DIRECTORY=/path/to/seerr/config node dist/scripts/refreshSmartRatings.js
+```
+
+The import downloads IMDb audience ratings, exact IMDb and TMDB ID links from Wikidata, and dated Tomatometer statements from Wikidata. It matches movie and series IDs separately and rejects ambiguous links. Tomatometer coverage is much broader for movies than for series, and some snapshots are historical. The command atomically replaces `smart-ratings.sqlite3`. Search, Recommended and More Like This read that file in local batches and treat absent ratings as neutral. Ratings are small adjustments to relevance. [IMDb dataset and terms](https://developer.imdb.com/non-commercial-datasets/) [Wikidata data access and license](https://www.wikidata.org/wiki/Wikidata:Data_access)
+
+For an offline import, pass `--from-directory path` with `title.ratings.tsv.gz`, `wd-movie-ids.tsv`, `wd-tv-ids.tsv` and `wd-rt-scores.tsv` exported with the queries in the importer.
+
 
 ### macOS app
 
