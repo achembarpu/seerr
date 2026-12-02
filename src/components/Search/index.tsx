@@ -15,6 +15,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { MediaStatus } from '@server/constants/media';
 import { inferSearchIntent } from '@server/lib/smartSearch/queryIntent';
+import { asksForShortFilms } from '@server/lib/smartSearch/shortFilmQuery';
 import axios from 'axios';
 import { useRouter } from 'next/router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -108,6 +109,7 @@ const supportsSemanticSearch = (query: string, filters: SearchFilters) =>
   !isDirectLookup(query) && filters.type !== 'person';
 
 interface SearchResponse {
+  enabled?: boolean;
   ready?: boolean;
   results: SearchItem[];
 }
@@ -246,13 +248,17 @@ const SearchResults = ({
     () => visible(smart?.results ?? []),
     [smart?.results, visible]
   );
-  const matches = useMemo(
-    () =>
-      descriptions.length
-        ? mergeSearchResults(ranked, descriptions, effectiveFilters)
-        : ranked.map(({ item }) => item),
-    [ranked, descriptions, effectiveFilters]
+  const shortsOnly = !!(
+    smart?.enabled &&
+    smart.ready &&
+    asksForShortFilms(query)
   );
+  const matches = useMemo(() => {
+    const titleMatches = shortsOnly ? ranked.filter(({ pin }) => pin) : ranked;
+    return descriptions.length
+      ? mergeSearchResults(titleMatches, descriptions, effectiveFilters)
+      : titleMatches.map(({ item }) => item);
+  }, [ranked, descriptions, effectiveFilters, shortsOnly]);
   const shownTitles = matches.slice(
     0,
     smartEnabled ? smartResultLimit : matchLimit

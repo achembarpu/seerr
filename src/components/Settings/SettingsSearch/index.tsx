@@ -119,9 +119,9 @@ const messages = defineMessages('components.Settings.SettingsMain', {
   popularSeries: 'series',
   scanProgressDetailed: 'Indexing {mediaType} from {period}, page {page}',
   scanPausedDetailed: 'Indexing paused at {period}, {mediaType}, page {page}',
-  rerank: 'Improve relevance with local reranking',
+  rerank: 'Refine More like this with local reranking',
   rerankTip:
-    'Download a separate 396 MB multilingual model when needed to refine search and similar-title results. It requires additional inference memory.',
+    'Download a separate 396 MB multilingual model when needed to refine similar-title results. It requires additional inference memory.',
   rerankStatus: 'Reranker: {phase}',
   rerankCandidates: 'Maximum candidates to rerank',
   rerankCandidatesTip:
@@ -136,11 +136,6 @@ const messages = defineMessages('components.Settings.SettingsMain', {
   liveKeywords: 'Allow TMDB keyword fallback',
   liveKeywordsTip:
     'Search the local indexes first. If the local evidence is weak, TMDB can help find additional plot matches. Turn this off to keep plot searches local.',
-  discoverySearch: 'Expand descriptive searches with local models',
-  discoverySearchTip:
-    'Use the local catalog to find examples and related titles for mood and plot searches. The first descriptive search starts a 2.85 GB model download. Search works during the download.',
-  discoverySearchStatus:
-    'Query model: {generator}. Relevance model: {decision}.',
   smartRefreshIntervalTip:
     'Daily and weekly run the initial scan and check for updates automatically. Manual only requires Refresh now to start or resume indexing and to check for updates.',
   refreshDaily: 'Daily',
@@ -207,8 +202,6 @@ const SettingsSearch = () => {
       status?.phase === 'downloading' ||
       status?.phase === 'starting' ||
       status?.lexical?.indexing ||
-      status?.discovery?.generator === 'downloading' ||
-      status?.discovery?.decision === 'downloading' ||
       status?.reranker?.phase === 'downloading' ||
       status?.reranker?.phase === 'starting'
         ? 3000
@@ -266,7 +259,6 @@ const SettingsSearch = () => {
               data.localTitleSearchRefreshInterval ?? 'daily',
             smartSearch: data.smartSearch,
             smartSearchLiveKeywords: data.smartSearchLiveKeywords ?? true,
-            smartSearchDiscovery: data.smartSearchDiscovery ?? false,
             smartSearchRerank: data.smartSearchRerank ?? false,
             smartSearchRerankCandidates: data.smartSearchRerankCandidates ?? 40,
             smartSearchRefreshInterval:
@@ -551,50 +543,6 @@ const SettingsSearch = () => {
                       >
                         {intl.formatMessage(messages.liveKeywordsTip)}
                       </p>
-                    </div>
-                    <div>
-                      <label className="flex items-center gap-2 text-sm text-gray-300">
-                        <Field
-                          type="checkbox"
-                          name="smartSearchDiscovery"
-                          aria-describedby="smart-search-discovery-tip"
-                        />
-                        {intl.formatMessage(messages.discoverySearch)}
-                      </label>
-                      <p
-                        id="smart-search-discovery-tip"
-                        className="mt-1.5 text-xs leading-5 text-gray-400"
-                      >
-                        {intl.formatMessage(messages.discoverySearchTip)}
-                      </p>
-                      {data.smartSearchDiscovery && smartStatus?.discovery && (
-                        <div className="mt-1.5 text-xs text-gray-400">
-                          {intl.formatMessage(messages.discoverySearchStatus, {
-                            generator: smartStatus.discovery.generator,
-                            decision: smartStatus.discovery.decision,
-                          })}
-                          {(smartStatus.discovery.generator === 'downloading' ||
-                            smartStatus.discovery.decision ===
-                              'downloading') && (
-                            <ModelProgress
-                              label={intl.formatMessage(
-                                messages.smartSearchDownload,
-                                {
-                                  percent: Math.round(
-                                    (100 * smartStatus.discovery.downloaded) /
-                                      smartStatus.discovery.total
-                                  ),
-                                }
-                              )}
-                              bytes={smartStatus.discovery.downloaded}
-                              total={smartStatus.discovery.total}
-                            />
-                          )}
-                          {smartStatus.discovery.error && (
-                            <p>{smartStatus.discovery.error}</p>
-                          )}
-                        </div>
-                      )}
                     </div>
                     <div className="grid gap-4 sm:grid-cols-2">
                       <div>

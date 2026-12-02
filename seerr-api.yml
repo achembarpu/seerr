@@ -287,9 +287,6 @@ components:
         smartSearchLiveKeywords:
           type: boolean
           example: true
-        smartSearchDiscovery:
-          type: boolean
-          example: false
         smartSearchRerank:
           type: boolean
           example: false

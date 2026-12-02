@@ -91,6 +91,13 @@ const denseVoteBonuses = Array.from(
 const nativeVoteBonuses = Buffer.from(
   Float64Array.from(denseVoteBonuses).buffer
 );
+// Search uses audience evidence during candidate selection as well as ranking.
+export const searchAudienceBonus = (votes: number) =>
+  0.18 * Math.min(1, Math.log1p(Math.max(0, votes)) / Math.log1p(1000));
+const searchVoteBonuses = Buffer.from(
+  Float64Array.from({ length: 1001 }, (_, votes) => searchAudienceBonus(votes))
+    .buffer
+);
 const littleEndian = endianness() === 'LE';
 
 type NeighborOptions = {
@@ -1634,10 +1641,12 @@ export class SmartStore {
       }));
   }
 
+  /** Retrieve candidates with the requested catalog labels, including spelling variants. */
   async searchCatalogTags(
     tags: readonly string[],
     filters: SmartFilters,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    limit = 100
   ): Promise<SmartMatch[]> {
     const labels = new Set(tags.map(catalogTagKey).filter(Boolean));
     const terms = new Set<string>();
@@ -1645,7 +1654,6 @@ export class SmartStore {
       const words = wordsIn(foldText(tag));
       if (!words.length) continue;
       const joined = words.join('');
-      // TMDB has both joined and spaced spellings for these compounds.
       const spaced = joined.replace(
         /^(?:heartwarming|lighthearted)$/u,
         (word) => `${word.slice(0, 5)} ${word.slice(5)}`
@@ -1655,31 +1663,36 @@ export class SmartStore {
     }
     if (!terms.size) return [];
     const { clauses, values } = metadataConditions(filters);
-    const rows = await this.readSearchRows<{
-      document: string;
-      keywords: string;
-    }>(
-      `SELECT d.document, smart_keywords.keywords
-      FROM smart_keywords CROSS JOIN smart_documents d ON d.id = smart_keywords.rowid
-      WHERE ${['smart_keywords MATCH ?', ...clauses].join(' AND ')}
-      ORDER BY smart_keywords.rank, smart_keywords.rowid LIMIT 100`,
-      [[...terms].join(' OR '), ...values],
-      signal
-    );
-    return rows
-      .map(({ document, keywords }) => ({
-        document: JSON.parse(document) as SmartDocument,
-        score: new Set(
-          keywords
-            .split('\n')
-            .map(catalogTagKey)
-            .filter((tag) => labels.has(tag))
-        ).size,
-      }))
-      .filter(({ score }) => score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 8)
-      .map((item) => ({ ...item, methods: ['tmdb-keyword'] }));
+    return this.readSearch(async (connection) => {
+      const rows = await this.all<{
+        id: number;
+        keywords: string;
+        votes: number;
+      }>(
+        `SELECT d.id, smart_keywords.keywords, d.voteCount AS votes
+          FROM smart_keywords CROSS JOIN smart_documents d ON d.id = smart_keywords.rowid
+          WHERE ${['smart_keywords MATCH ?', ...clauses].join(' AND ')}`,
+        [[...terms].join(' OR '), ...values],
+        connection
+      );
+      signal?.throwIfAborted();
+      const hits = rows
+        .map(({ id, keywords, votes }) => ({
+          id,
+          votes,
+          score: new Set(
+            keywords
+              .split('\n')
+              .map(catalogTagKey)
+              .filter((tag) => labels.has(tag))
+          ).size,
+        }))
+        .filter(({ score }) => score)
+        .sort((a, b) => b.score - a.score || b.votes - a.votes || a.id - b.id)
+        .slice(0, limit);
+      const [matches] = await this.loadDenseDocuments([hits], connection);
+      return matches.map((match) => ({ ...match, methods: ['tmdb-keyword'] }));
+    }, signal);
   }
 
   async nextKeywordEnrichment(
@@ -2142,7 +2155,8 @@ export class SmartStore {
     conditions: string[],
     params: (string | number)[],
     limit: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    catalog = false
   ): Promise<DenseHit[][] | undefined> {
     if (
       !this.vectorExtension ||
@@ -2155,6 +2169,8 @@ export class SmartStore {
       !(await this.loadNativeReader(snapshot))
     )
       return undefined;
+    const voteColumn = catalog ? 'min(voteCount, 1000)' : 'voteCount';
+    const voteTable = catalog ? searchVoteBonuses : nativeVoteBonuses;
     const headQuery = `SELECT
       (SELECT value FROM smart_state WHERE key='compactEpoch') AS epoch,
       COALESCE((SELECT MAX(seq) FROM smart_neighbor_changes), 0) AS sequence,
@@ -2225,12 +2241,12 @@ export class SmartStore {
           async (reader, index) =>
             (
               await this.all<{ hits: Buffer | null }>(
-                `SELECT seerr_top_batch(?, ?, ?, vector, voteCount, id, ?) AS hits FROM smart_vectors ${scanIndex} WHERE id > ? AND id <= ?${conditions.length ? ` AND ${conditions.join(' AND ')}` : ''}`,
+                `SELECT seerr_top_batch(?, ?, ?, vector, ${voteColumn}, id, ?) AS hits FROM smart_vectors ${scanIndex} WHERE id > ? AND id <= ?${conditions.length ? ` AND ${conditions.join(' AND ')}` : ''}`,
                 [
                   query,
                   vectors[0].length,
                   limit,
-                  nativeVoteBonuses,
+                  voteTable,
                   Math.floor((maximum * index) / vectorPartitions),
                   Math.floor((maximum * (index + 1)) / vectorPartitions),
                   ...params,
@@ -2269,8 +2285,8 @@ export class SmartStore {
       for (let i = 0; i < values.length; i += 500) {
         const batch = values.slice(i, i + 500);
         const found = await this.all<{ id: number; bonus: number }>(
-          `SELECT id, seerr_votes(?, voteCount) AS bonus FROM smart_vectors WHERE id IN (${batch.map(() => '?').join(',')})`,
-          [nativeVoteBonuses, ...batch],
+          `SELECT id, seerr_votes(?, ${voteColumn}) AS bonus FROM smart_vectors WHERE id IN (${batch.map(() => '?').join(',')})`,
+          [voteTable, ...batch],
           readers[0]
         );
         found.forEach(({ id, bonus }) => bonuses.set(id, bonus));
@@ -2309,7 +2325,8 @@ export class SmartStore {
     filters: (string | number)[],
     limit: number,
     signal?: AbortSignal,
-    readAhead = false
+    readAhead = false,
+    catalog = false
   ): Promise<DenseHit[][] | undefined> {
     if (
       limit > 1024 ||
@@ -2335,6 +2352,8 @@ export class SmartStore {
       await (this.denseReadAhead ??= this.readAheadDensePages(snapshot));
     }
     signal?.throwIfAborted();
+    const voteColumn = catalog ? 'min(voteCount, 1000)' : 'voteCount';
+    const voteTable = catalog ? searchVoteBonuses : nativeVoteBonuses;
     const interrupt = () => snapshot.interrupt();
     signal?.addEventListener('abort', interrupt, { once: true });
     try {
@@ -2362,13 +2381,13 @@ export class SmartStore {
         vectors.every(({ length }) => length === vectors[0].length)
       ) {
         const [{ hits }] = await this.all<{ hits: Buffer | null }>(
-          `SELECT seerr_top_batch(?, ?, ?, vector, voteCount, id, ?) AS hits
+          `SELECT seerr_top_batch(?, ?, ?, vector, ${voteColumn}, id, ?) AS hits
            FROM smart_vectors ${scanIndex} WHERE ${conditions.join(' AND ')}`,
           [
             Buffer.concat(vectors),
             vectors[0].length,
             limit,
-            nativeVoteBonuses,
+            voteTable,
             0,
             ...filters,
           ],
@@ -2388,13 +2407,13 @@ export class SmartStore {
       }
       const expressions = vectors.map((_, index) =>
         this.nativeVoteRanking
-          ? `seerr_top_votes(?, ?, vector, voteCount, id, ?) AS hits${index}`
-          : `seerr_top(?, ?, vector, seerr_votes(?, voteCount), id) AS hits${index}`
+          ? `seerr_top_votes(?, ?, vector, ${voteColumn}, id, ?) AS hits${index}`
+          : `seerr_top(?, ?, vector, seerr_votes(?, ${voteColumn}), id) AS hits${index}`
       );
       const [row] = await this.all<Record<string, Buffer | null>>(
         `SELECT ${expressions.join(', ')} FROM smart_vectors ${scanIndex} WHERE ${conditions.join(' AND ')}`,
         [
-          ...vectors.flatMap((vector) => [vector, limit, nativeVoteBonuses]),
+          ...vectors.flatMap((vector) => [vector, limit, voteTable]),
           0,
           ...filters,
         ],
@@ -2453,9 +2472,19 @@ export class SmartStore {
     vector: Buffer,
     filters: SmartFilters = {},
     limit = 30,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    catalog = false
   ): Promise<SmartMatch[]> {
-    return (await this.searchMany([vector], filters, limit, signal))[0];
+    return (
+      await this.searchVectors(
+        [vector],
+        filters,
+        limit,
+        signal,
+        undefined,
+        catalog
+      )
+    )[0];
   }
 
   async searchMany(
@@ -2507,7 +2536,8 @@ export class SmartStore {
     filters: SmartFilters,
     limit: number,
     signal?: AbortSignal,
-    neighbors?: NeighborOptions
+    neighbors?: NeighborOptions,
+    catalog = false
   ): Promise<SmartMatch[][]> {
     signal?.throwIfAborted();
     if (this.closing) throw new Error('Search index is closing');
@@ -2529,6 +2559,7 @@ export class SmartStore {
       const hits = await this.scanDense(snapshot, vectors, filters, limit, {
         signal,
         transient,
+        catalog,
       });
       if (transient)
         return hits.map((group) =>
@@ -2580,10 +2611,12 @@ export class SmartStore {
       signal,
       transient,
       ids,
+      catalog = false,
     }: {
       signal?: AbortSignal;
       transient?: boolean;
       ids?: ReadonlySet<number>;
+      catalog?: boolean;
     } = {}
   ): Promise<DenseHit[][]> {
     const conditions = ['id > ?'];
@@ -2635,7 +2668,8 @@ export class SmartStore {
           conditions.slice(1),
           params,
           limit,
-          signal
+          signal,
+          catalog
         );
         if (parallel) return parallel;
       }
@@ -2647,7 +2681,8 @@ export class SmartStore {
         params,
         limit,
         signal,
-        !ids && !filters.language
+        !ids && !filters.language,
+        catalog
       );
       if (native) return native;
     }
@@ -2676,9 +2711,10 @@ export class SmartStore {
         // This bonus is independent of the query. Keep the exact order
         // when scanning several independent seeds in the same transaction.
         const votes = Math.max(0, row.voteCount);
-        const bonus =
-          denseVoteBonuses[votes] ??
-          0.015 * Math.min(1, Math.log1p(votes) / Math.log(1001));
+        const bonus = catalog
+          ? searchAudienceBonus(votes)
+          : (denseVoteBonuses[votes] ??
+            0.015 * Math.min(1, Math.log1p(votes) / Math.log(1001)));
         const candidate = new Int8Array(
           row.vector.buffer,
           row.vector.byteOffset,

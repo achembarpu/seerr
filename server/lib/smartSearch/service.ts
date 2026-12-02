@@ -11,7 +11,12 @@ import {
   readCatalogRecommendationsForTitles,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
-import { DiscoverySearch, isDiscoveryQuery } from './discoverySearch';
+import {
+  catalogSearchQuery,
+  rankCatalogMatches,
+  rankRomanticComedies,
+  romanticComedyTags,
+} from './catalogSearch';
 import { EmbeddingEngine } from './engine';
 import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
@@ -19,7 +24,6 @@ import {
   catalogRelevance,
   createRecommendationRanker,
   extendedRecommendationNeighbors,
-  ratingEvidence,
   recommendationKey,
   recommendationLimit,
   recommendationPreviewLimit,
@@ -30,7 +34,6 @@ import {
   type RecommendationPool,
   type RecommendationSeed,
 } from './recommendations';
-import { shortFilmWeight, shortFilmsForSearch } from './shortFilms';
 import {
   SmartStore,
   documentHash,
@@ -93,7 +96,6 @@ const shiftDay = (date: string, days: number) =>
     .toISOString()
     .slice(0, 10);
 const searchFallbackTimeout = 550;
-const wordSegmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
 
 const rerankLimit = (maximum: number) =>
   Math.max(
@@ -212,56 +214,6 @@ export function fuseSmartCandidates(
     .map(({ item, rank }) => ({ ...item, score: rank }));
 }
 
-/** Give each retrieval signal room in the expensive rerank pass. */
-export function searchRerankShortlist(
-  candidates: SmartMatch[],
-  dense: SmartMatch[],
-  words: number,
-  budget: number
-) {
-  // Short queries leave more ambiguity. Keep the configured candidate budget
-  // for those queries and for deliberately small budgets.
-  if (
-    words <= 4 ||
-    budget < defaultRerankLimit ||
-    candidates.length < defaultRerankLimit
-  )
-    return { candidates, limit: budget };
-
-  const firstPage = candidates.slice(0, searchShortlistSize);
-  const topDense = new Set(dense.slice(0, 12).map(matchKey));
-  const kept = new Set(firstPage.slice(0, 15));
-  for (const method of ['lexical', 'tmdb-keyword'] as const) {
-    for (const match of firstPage
-      .filter((item) => item.methods?.includes(method))
-      .slice(0, 3))
-      kept.add(match);
-  }
-  for (const item of firstPage) {
-    if (topDense.has(matchKey(item)) || (item.methods?.length ?? 0) > 1)
-      kept.add(item);
-  }
-  for (const item of firstPage) {
-    if (kept.size >= 20) break;
-    kept.add(item);
-  }
-  const selected = firstPage.filter((item) => kept.has(item));
-  const deeper = candidates.slice(searchShortlistSize, budget);
-  return {
-    candidates: [
-      ...selected,
-      // Keep audience-backed candidates that can rescue overlooked titles.
-      ...deeper,
-      ...firstPage.filter((item) => !kept.has(item)),
-      ...candidates.slice(budget),
-    ],
-    limit: selected.length + deeper.length,
-  };
-}
-
-const relevanceStrength = (score: number) =>
-  Math.min(1, Math.max(0, (score - 0.3) / 0.7));
-
 export class SmartSearchService {
   constructor(
     private readonly enabled: () => boolean = () =>
@@ -305,9 +257,6 @@ export class SmartSearchService {
     { version: string; expiresAt: number; matches: SmartMatch[] }
   >();
   private rerankerIdle?: NodeJS.Timeout;
-  private readonly discovery = new DiscoverySearch(
-    () => getSettings().main.smartSearchDevice
-  );
   private closing = false;
   private store?: SmartStore;
   private opening?: Promise<SmartStore>;
@@ -406,7 +355,6 @@ export class SmartSearchService {
       deviceWarning: this.engine.deviceWarning,
       lexical: this.lexicalStatus(),
       retrievalWarning: this.retrievalWarning,
-      discovery: this.discovery.status(),
       reranker: {
         enabled: this.rerankerEnabled(),
         phase: this.reranker.phase,
@@ -508,7 +456,6 @@ export class SmartSearchService {
     candidates: SmartMatch[],
     maxCandidates = maxRerankLimit,
     timeout = 6000,
-    mode: 'search' | 'similar' = 'search',
     signal?: AbortSignal
   ): Promise<SmartMatch[]> {
     signal?.throwIfAborted();
@@ -520,14 +467,7 @@ export class SmartSearchService {
     }
     const limit = rerankLimit(maxCandidates);
     const prefix = candidates.slice(0, limit);
-    const docs = prefix.map(({ document }) =>
-      mode === 'similar'
-        ? documentText(document)
-        : `Title: ${document.title}. Description: ${document.overview}`.slice(
-            0,
-            700
-          )
-    );
+    const docs = prefix.map(({ document }) => documentText(document));
     const modelQuery = query.slice(0, 600);
     const keys = docs.map((doc) => JSON.stringify([modelQuery, doc]));
     const generation = this.rerankCacheGeneration;
@@ -613,11 +553,9 @@ export class SmartSearchService {
         .sort((a, b) => b.score - a.score);
       // The model can demote good cross-language matches. Combine rankings
       // without comparing uncalibrated scores, retaining a retrieval bias.
-      const lists =
-        mode === 'similar'
-          ? [baseline, ranked, ranked]
-          : [baseline, baseline, ranked];
-      return fuseSmartCandidates(lists, limit).concat(candidates.slice(limit));
+      return fuseSmartCandidates([baseline, ranked, ranked], limit).concat(
+        candidates.slice(limit)
+      );
     } catch (error) {
       signal?.throwIfAborted();
       this.clearRerankScores();
@@ -641,7 +579,6 @@ export class SmartSearchService {
   start(): void {
     if (this.closing) return;
     if (!this.enabled()) {
-      this.discovery.stop();
       this.clearRerankScores();
       this.clearDenseCache();
       this.relatedEmbeddings.clear();
@@ -665,10 +602,6 @@ export class SmartSearchService {
     }
     this.store?.resumeLexical();
     this.prepareSearchKeywords();
-    if (this.rerankerEnabled())
-      void this.prepareReranker()
-        .then(() => this.releaseReranker())
-        .catch(() => undefined);
     if (getSettings().main.smartSearchRefreshInterval === 'manual') {
       this.stopKeywordEnrichment();
       this.stopCatalogRefresh();
@@ -691,7 +624,6 @@ export class SmartSearchService {
   }
 
   reconfigure(): void {
-    this.discovery.stop();
     this.recommendationLists.clear();
     this.catalogCandidates.clear();
     this.similarLists.clear();
@@ -1488,7 +1420,8 @@ export class SmartSearchService {
         requestedVector,
         requestedFilters,
         limit,
-        signal
+        signal,
+        true
       );
       if (
         lookup.current &&
@@ -1562,296 +1495,147 @@ export class SmartSearchService {
   ) {
     signal?.throwIfAborted();
     if (!this.enabled()) return [];
-    // Loading an idle model takes time; start it alongside retrieval rather
-    // than waiting until the ranking stage to initiate the load.
-    this.warmReranker();
     this.prepareSearchKeywords();
-    const store = await this.open().catch((error) => {
-      this.retrievalWarning = String(error);
-      return undefined;
-    });
-    const descriptive = isDiscoveryQuery(query);
-    const discover =
-      store && getSettings().main.smartSearchDiscovery && descriptive;
-    let provideCandidates: (matches?: SmartMatch[]) => void = () => undefined;
-    const discovery = discover
-      ? this.discovery.search(
-          query,
-          {
-            original: new Promise<SmartMatch[] | undefined>((resolve) => {
-              provideCandidates = resolve;
-            }),
-            store,
-            filters,
-            embed: async (phrases, discoverySignal) => {
-              await this.startEngine();
-              return this.engine.embed(phrases, discoverySignal, 1500);
-            },
-            scan: (vectors, discoverySignal) =>
-              this.runDenseScan(
-                () => store.searchMany(vectors, filters, 12, discoverySignal),
-                discoverySignal
-              ),
-          },
-          signal
-        )
-      : undefined;
-    // Keep the exact same query and shortlist used by the final rerank. The
-    // leading dense hits are protected there, so they can be scored while
-    // independent text searches are still in flight.
-    const wordCount = [...wordSegmenter.segment(query)].filter(
-      (part) => part.isWordLike
-    ).length;
-    const rerankQuery =
-      wordCount > 0 &&
-      wordCount <= 4 &&
-      Array.from(query).length <= 60 &&
-      !/\b(?:movies?|films?|series|tv shows?)\b/iu.test(query)
-        ? `A film or series about ${query}`
-        : query;
-    const budget = rerankLimit(maxRerankLimit);
-    const preloadLimit = Math.min(budget, wordCount <= 4 ? 20 : 12);
-    let textPending = 2;
-    const densePromise = (async () => {
-      if (!store) return [];
-      await withDeadline(this.startEngine(), 2000);
-      signal?.throwIfAborted();
-      const [vector] = await this.engine.embed(
-        [query.replace(/\s+/gu, ' ').trim()],
-        signal ?? AbortSignal.timeout(3000),
-        3000
-      );
-      return this.searchDense(quantize(vector), filters, 500, signal);
-    })();
-    const lexicalPromise = (
-      store
-        ? store.searchLexical(query, filters, 500, signal)
-        : Promise.resolve([])
-    ).finally(() => textPending--);
-    const keywordsPromise = (
-      store
-        ? store.searchKeywords(query, filters, 80, signal)
-        : Promise.resolve([])
-    ).finally(() => textPending--);
-    const pendingDense = Promise.allSettled([densePromise]);
-    const speculativePreload = densePromise
-      .then((dense) =>
-        textPending && !discovery
-          ? this.preloadSearchRerank(
-              rerankQuery,
-              dense.map((item) => ({
-                ...item,
-                methods: ['semantic'] as SmartMatch['methods'],
-              })),
-              budget,
-              preloadLimit,
-              signal
-            )
-          : undefined
-      )
-      .catch(() => undefined);
+    const store = await this.open().catch(() => undefined);
+    const intent = catalogSearchQuery(query, filters);
+    const constraints = intent.filters;
     try {
-      const [lexicalResult, keywordsResult] = await Promise.allSettled([
-        lexicalPromise,
-        keywordsPromise,
-      ]);
+      if (store && !intent.genreOnly) {
+        const document = await store
+          .findExactTitle?.(query, filters, signal)
+          .catch(() => undefined);
+        signal?.throwIfAborted();
+        if (document) {
+          this.retrievalWarning = undefined;
+          return [
+            {
+              document,
+              score: 1,
+              methods: ['lexical'] as SmartMatch['methods'],
+            },
+          ];
+        }
+      }
+      if (store && intent.genreOnly) {
+        const matches = await this.searchRomanticComedies(
+          store,
+          constraints,
+          signal
+        );
+        if (matches.length) {
+          this.retrievalWarning = undefined;
+          return matches.slice(0, searchShortlistSize);
+        }
+      }
+
+      const semantic = (async () => {
+        if (!store) return { vector: undefined, dense: [] };
+        await withDeadline(this.startEngine(), 2000);
+        signal?.throwIfAborted();
+        const [embedding] = await this.engine.embed(
+          [intent.embeddingQuery.replace(/\s+/gu, ' ').trim()],
+          signal ?? AbortSignal.timeout(3000),
+          3000
+        );
+        const vector = quantize(embedding);
+        return {
+          vector,
+          dense: await this.searchDense(vector, constraints, 700, signal),
+        };
+      })();
+      const pendingSemantic = Promise.allSettled([semantic]);
+      const [lexical, tags, suggestedTags, shortTags] =
+        await Promise.allSettled([
+          store?.searchLexical(intent.terms, constraints, 100, signal) ?? [],
+          store?.searchKeywords(intent.terms, constraints, 100, signal) ?? [],
+          intent.tags.length
+            ? (store?.searchCatalogTags(intent.tags, constraints, signal) ?? [])
+            : [],
+          intent.wantsShorts
+            ? (store?.searchCatalogTags(
+                ['short film'],
+                constraints,
+                signal,
+                250
+              ) ?? [])
+            : [],
+        ]);
       signal?.throwIfAborted();
-      const lexical =
-        lexicalResult.status === 'fulfilled' ? lexicalResult.value : [];
-      const keywords =
-        keywordsResult.status === 'fulfilled' ? keywordsResult.value : [];
-      const evidence = localSearchEvidence(query, lexical, keywords);
+      const available = (result: PromiseSettledResult<SmartMatch[]>) =>
+        result.status === 'fulfilled' ? result.value : [];
+      const evidence = localSearchEvidence(
+        query,
+        available(lexical),
+        available(tags)
+      );
       const allowFallback =
         !!this.source.searchRelated &&
         getSettings().main.smartSearchLiveKeywords !== false &&
         this.source.canSearchRelated?.(query) !== false;
-      // Without text evidence, a vector hit cannot satisfy the confidence
-      // rule. Begin an already required lookup while the vector scan finishes.
+      const upstream = () =>
+        this.startSearchFallback(query, constraints, language, signal);
       const earlyFallback =
-        allowFallback && !evidence.size
-          ? this.startSearchFallback(query, filters, language, signal)
-          : undefined;
-      const [denseResult] = await pendingDense;
+        allowFallback && !evidence.size ? upstream() : undefined;
+      const [embedded] = await pendingSemantic;
       signal?.throwIfAborted();
-      const dense = denseResult.status === 'fulfilled' ? denseResult.value : [];
-      const denseMatches = dense.map((item) => ({
-        ...item,
-        methods: ['semantic'] as SmartMatch['methods'],
-      }));
-      let remote: SmartDocument[] = [];
-      let fallbackFailed = false;
-      if (allowFallback && !hasStrongLocalResults(dense, evidence)) {
-        const fallback =
-          earlyFallback ??
-          this.startSearchFallback(query, filters, language, signal);
-        const [result] = await Promise.all([
-          fallback.result,
-          (async () => {
-            await speculativePreload;
-            if (fallback.pending && !discovery)
-              await this.preloadSearchRerank(
-                rerankQuery,
-                denseMatches,
-                budget,
-                preloadLimit,
-                signal
-              );
-          })(),
-        ]);
-        signal?.throwIfAborted();
-        remote = result.documents;
-        fallbackFailed = result.failed;
-      }
+      const { vector, dense } =
+        embedded.status === 'fulfilled'
+          ? embedded.value
+          : { dense: [], vector: undefined };
+      const fallback =
+        earlyFallback ??
+        (allowFallback && !hasStrongLocalResults(dense, evidence)
+          ? upstream()
+          : undefined);
+      const { documents, failed } = (await fallback) ?? {
+        documents: [],
+        failed: false,
+      };
+      signal?.throwIfAborted();
       this.retrievalWarning =
-        fallbackFailed ||
-        [denseResult, lexicalResult, keywordsResult].some(
+        !store ||
+        failed ||
+        [embedded, lexical, tags, suggestedTags, shortTags].some(
           (result) => result.status === 'rejected'
         )
           ? 'Some search sources are unavailable; showing available results.'
           : undefined;
-      const remoteMatches = remote
-        .filter((doc) => matchesFilters(doc, filters))
-        .map((document) => ({
-          document,
-          score: 0,
-          methods: ['tmdb-keyword'] as SmartMatch['methods'],
-        }));
-      const keywordMatches = remoteMatches.length ? remoteMatches : keywords;
-      const fused = fuseSmartCandidates(
-        [denseMatches, lexical, keywordMatches],
-        1000
-      );
-      // Reserve room for both strong dense candidates and high-ranked
-      // on-demand metadata candidates; RRF alone over-rewards overlap and
-      // can hide an older film that is not yet in the vector index.
-      const protectedKeys = new Set(
-        [...denseMatches.slice(0, 20), ...keywordMatches.slice(0, 5)].map(
-          matchKey
-        )
-      );
-      const protectedItems = fused.filter((item) =>
-        protectedKeys.has(matchKey(item))
-      );
-      const extras = fused.filter((item) => !protectedKeys.has(matchKey(item)));
-      const firstPageKeys = new Set(
-        [
-          ...protectedItems,
-          ...extras.slice(0, searchShortlistSize - protectedItems.length),
-        ].map(matchKey)
-      );
-      const audienceKeys = new Set(
-        denseMatches
-          .filter((item) => !firstPageKeys.has(matchKey(item)))
-          .map((item) => ({
-            item,
-            rank:
-              item.score +
-              0.1 *
-                Math.min(
-                  1,
-                  Math.log1p(Math.max(0, item.document.voteCount)) /
-                    Math.log(10001)
-                ),
-          }))
-          .sort((a, b) => b.rank - a.rank)
-          .slice(0, 10)
-          .map(({ item }) => matchKey(item))
-      );
-      const candidates = [
-        ...fused.filter((item) => firstPageKeys.has(matchKey(item))),
-        ...fused.filter((item) => audienceKeys.has(matchKey(item))),
-        ...fused.filter(
-          (item) =>
-            !firstPageKeys.has(matchKey(item)) &&
-            !audienceKeys.has(matchKey(item))
-        ),
-      ].slice(0, 100);
-      // When both original retrieval channels already identify the premise,
-      // keep that evidence ahead of generated suggestions.
-      if (
-        evidence.size >= 2 &&
-        dense.slice(0, 12).some((item) => evidence.has(matchKey(item)))
-      )
-        provideCandidates();
-      else provideCandidates(candidates);
-      const discovered = await discovery;
-      signal?.throwIfAborted();
-      if (discovered?.length) return discovered;
-      const shortlist = searchRerankShortlist(
-        candidates,
-        denseMatches,
-        wordCount,
-        budget
-      );
-      await speculativePreload;
-      signal?.throwIfAborted();
-      const reranked = await this.rerank(
-        rerankQuery,
-        shortlist.candidates,
-        shortlist.limit,
-        6000,
-        'search',
+      const ordered = await rankCatalogMatches(
+        query,
+        intent,
+        {
+          vector,
+          dense,
+          lexical: available(lexical),
+          tags: available(tags),
+          suggestedTags: available(suggestedTags),
+          shortTags: available(shortTags),
+          remote: documents
+            .filter((document) => matchesFilters(document, constraints))
+            .map((document) => ({ document, score: 0 })),
+        },
+        store,
         signal
       );
-      if (!reranked.some((item) => item.reranked)) {
-        // The deeper audience-selected candidates are safe to promote only
-        // after the reranker has assessed them. Keep the original retrieval
-        // order when the model is disabled, busy, starting, or failed.
-        const firstPage = candidates
-          .filter((item) => firstPageKeys.has(matchKey(item)))
-          .slice(0, searchShortlistSize);
-        if (!descriptive) return firstPage;
-        const shorts = await shortFilmsForSearch(
-          query,
-          firstPage.map(({ document }) => document),
-          store,
-          signal
-        );
-        if (!shorts.size) return firstPage;
-        return firstPage
-          .map((item) =>
-            shorts.has(item.document)
-              ? { ...item, score: item.score * shortFilmWeight }
-              : item
-          )
-          .sort((a, b) => b.score - a.score);
-      }
-      // Audience evidence only nudges a relevance ranking; it is capped so
-      // unrated and less-known work remains eligible. These scores are ranks,
-      // not calibrated probabilities.
-      const shorts = descriptive
-        ? await shortFilmsForSearch(
-            query,
-            reranked.map(({ document }) => document),
-            store,
-            signal
-          )
-        : new Set<SmartDocument>();
-      const ranked = reranked
-        .map((item, order) => ({
-          item,
-          order,
-          rank:
-            (item.score +
-              0.03 *
-                relevanceStrength(item.relevanceScore ?? 0) *
-                Math.min(
-                  1,
-                  Math.log1p(Math.max(0, item.document.voteCount)) /
-                    Math.log(5001)
-                ) +
-              0.004 *
-                ratingEvidence(item.document) *
-                relevanceStrength(item.relevanceScore ?? 0)) *
-            (shorts.has(item.document) ? shortFilmWeight : 1),
-        }))
-        .sort((a, b) => b.rank - a.rank || a.order - b.order)
-        .map(({ item, rank }) => ({ ...item, score: rank }));
-      return ranked.slice(0, searchShortlistSize);
+      return ordered.slice(0, searchShortlistSize);
     } finally {
-      provideCandidates();
       this.unloadWhenIdle();
     }
+  }
+
+  private async searchRomanticComedies(
+    store: SmartStore,
+    filters: SmartFilters,
+    signal?: AbortSignal
+  ) {
+    const [tagged, popular] = await Promise.all([
+      store
+        .searchCatalogTags(romanticComedyTags, filters, signal)
+        .catch(() => []),
+      store.catalogDiscoveryCandidates(this.source.id, filters).catch(() => []),
+    ]);
+    signal?.throwIfAborted();
+    return rankRomanticComedies(tagged, popular);
   }
 
   private startSearchFallback(
@@ -1866,8 +1650,7 @@ export class SmartSearchService {
     const timeout = () => controller.abort(deadline.reason);
     signal?.addEventListener('abort', abort, { once: true });
     deadline.addEventListener('abort', timeout, { once: true });
-    let pending = true;
-    const result = (async () => {
+    return (async () => {
       try {
         const documents = await withDeadline(
           this.source.searchRelated?.(
@@ -1882,44 +1665,10 @@ export class SmartSearchService {
       } catch {
         return { documents: [], failed: !deadline.aborted };
       } finally {
-        pending = false;
         signal?.removeEventListener('abort', abort);
         deadline.removeEventListener('abort', timeout);
       }
     })();
-    return {
-      result,
-      get pending() {
-        return pending;
-      },
-    };
-  }
-
-  private async preloadSearchRerank(
-    query: string,
-    dense: SmartMatch[],
-    budget: number,
-    limit: number,
-    signal?: AbortSignal
-  ): Promise<void> {
-    if (
-      budget < defaultRerankLimit ||
-      dense.length < 8 ||
-      this.rerankerBusy ||
-      this.reranker.phase !== 'ready' ||
-      !this.reranker.activeDevice?.startsWith('MTL')
-    )
-      return;
-    // These leading vector hits are already protected in the final shortlist.
-    // Score them while TMDB runs so the final batch can reuse their scores.
-    await this.rerank(
-      query,
-      dense.slice(0, limit),
-      limit,
-      6000,
-      'search',
-      signal
-    );
   }
 
   async indexedTitleCards(
@@ -2073,6 +1822,7 @@ export class SmartSearchService {
       indexedOnly?: boolean;
     } = {}
   ): Promise<SmartMatch[]> {
+    if (!preview && !this.closing) this.warmReranker();
     const applied = { ...filters, mediaType: filters.mediaType ?? type };
     const key = JSON.stringify([
       type,
@@ -2296,9 +2046,9 @@ export class SmartSearchService {
         if (this.rerankerBusy || block[0].score - block.at(-1)!.score > 0.1)
           return block;
         const query = `Find a similar story with a comparable premise, central conflict and tone. ${documentText(seed.document)}`;
-        const inferred = (
-          await this.rerank(query, block, budget, 700, 'similar')
-        ).filter(({ reranked }) => reranked);
+        const inferred = (await this.rerank(query, block, budget, 700)).filter(
+          ({ reranked }) => reranked
+        );
         if (!inferred.length) return block;
         const order = new Map(
           inferred.map((item, index) => [matchKey(item), index])
@@ -2818,7 +2568,6 @@ export class SmartSearchService {
   }
 
   async close(): Promise<void> {
-    this.discovery.stop();
     this.clearRerankScores();
     this.clearDenseCache();
     this.relatedEmbeddings.clear();

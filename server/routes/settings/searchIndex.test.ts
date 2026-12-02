@@ -65,7 +65,6 @@ it('updates reranking without changing existing search settings and restarts the
       .send({
         localTitleSearchRefreshInterval: 'weekly',
         smartSearchRerank: true,
-        smartSearchDiscovery: true,
         smartSearchLiveKeywords: false,
         smartSearchRerankCandidates: 80,
         smartSearchRefreshInterval: 'weekly',
@@ -75,7 +74,6 @@ it('updates reranking without changing existing search settings and restarts the
     assert.equal(result.body.smartSearchLiveKeywords, false);
     assert.equal(titleRestart.mock.callCount(), 1);
     assert.equal(result.body.smartSearchRerank, true);
-    assert.equal(result.body.smartSearchDiscovery, true);
     assert.equal(result.body.smartSearchRerankCandidates, 80);
     assert.equal(result.body.smartSearchRefreshInterval, 'weekly');
     assert.equal(settings.main.smartSearch, before.smartSearch);
@@ -85,10 +83,6 @@ it('updates reranking without changing existing search settings and restarts the
     await request(app)
       .post('/api/v1/settings/main')
       .send({ smartSearchRerank: 'yes' })
-      .expect(400);
-    await request(app)
-      .post('/api/v1/settings/main')
-      .send({ smartSearchDiscovery: 'yes' })
       .expect(400);
     await request(app)
       .post('/api/v1/settings/main')

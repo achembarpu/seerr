@@ -97,11 +97,6 @@ settingsRoutes.post('/main', async (req, res) => {
   )
     return res.status(400).json({ message: 'Invalid reranker setting' });
   if (
-    req.body.smartSearchDiscovery !== undefined &&
-    typeof req.body.smartSearchDiscovery !== 'boolean'
-  )
-    return res.status(400).json({ message: 'Invalid discovery setting' });
-  if (
     req.body.smartSearchRerankCandidates !== undefined &&
     (!Number.isInteger(req.body.smartSearchRerankCandidates) ||
       req.body.smartSearchRerankCandidates < 10 ||
@@ -129,7 +124,6 @@ settingsRoutes.post('/main', async (req, res) => {
   const previousRefreshInterval = settings.main.smartSearchRefreshInterval;
   const previousDevice = settings.main.smartSearchDevice;
   const previousRerank = settings.main.smartSearchRerank;
-  const previousDiscovery = settings.main.smartSearchDiscovery;
   settings.main = merge(settings.main, req.body);
   await settings.save();
   if (
@@ -141,7 +135,6 @@ settingsRoutes.post('/main', async (req, res) => {
   if (
     previousDevice !== settings.main.smartSearchDevice ||
     previousRerank !== settings.main.smartSearchRerank ||
-    previousDiscovery !== settings.main.smartSearchDiscovery ||
     previousRefreshInterval !== settings.main.smartSearchRefreshInterval
   )
     smartSearch.reconfigure();
