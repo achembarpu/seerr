@@ -2,6 +2,7 @@ import type { CatalogRating } from './ratingSnapshot';
 
 export const smartMediaTypes = ['movie', 'tv'] as const;
 export type SmartMediaType = (typeof smartMediaTypes)[number];
+export type QueryFormat = 'any' | SmartMediaType | 'short';
 
 /** The fields discovery needs from a metadata source. */
 export interface SmartDocument {

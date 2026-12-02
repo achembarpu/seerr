@@ -14,7 +14,7 @@ import {
   SparklesIcon,
 } from '@heroicons/react/24/outline';
 import { MediaStatus } from '@server/constants/media';
-import type { QueryFormat } from '@server/lib/smartSearch/queryInterpreter';
+import type { QueryFormat } from '@server/lib/smartSearch/types';
 import axios from 'axios';
 import { useRouter } from 'next/router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';

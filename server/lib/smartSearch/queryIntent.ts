@@ -1,50 +1,80 @@
-/** Conservative interpretations of descriptive discovery queries.
- * Leave ambiguous titles, exclusions and mixed media requests untouched.
- */
-export const inferSearchIntent = (query: string) => {
-  const text = query.trim().toLowerCase().replace(/\s+/gu, ' ');
-  if (
-    /[“”"「」『』]|(?:除く|以外|なし|抜き)/u.test(text) ||
-    /\b(?:not|without|exclude|except|no)\b/u.test(text)
-  )
-    return {};
+import type { QueryFormat } from './types';
 
-  if (
-    /^(?:\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\s)*アニメ映画[。！？]?$/u.test(
+export interface SearchQuery {
+  topic: string;
+  format?: Exclude<QueryFormat, 'any'>;
+  genre?: number;
+}
+
+const storyBoundary =
+  /\s+(?:about|with|for|set in|where|in which|sobre|without|except|excluding)\b/iu;
+const filmOrSeries =
+  /^(.*?)\b((?:feature(?:-length)? )?(?:movies?|films?)|(?:tv|television) (?:shows?|series)|series)$/iu;
+const animated = /\b(?:animated|animation)\b/iu;
+const documentary = /\bdocumentar(?:y|ies)\b/iu;
+const exclusion = /\b(?:not|without|exclude|except|excluding|no)\b/iu;
+const shortFilm =
+  /\b(?:(?:animated )?short (?:animated )?films?|animated shorts?|cortometrajes?|kurzfilme?|courts?[- ]métrages?|curtas?[- ]metragens?)\b|短編|ショートフィルム/iu;
+
+function topicWithoutFormat(before: string, after: string, fallback: string) {
+  const descriptor = before.trim().replace(/^(?:a|an|some)(?:\s+|$)/iu, '');
+  const content = after.trim();
+  return (
+    [descriptor, descriptor ? content : content.replace(/^about\s+/iu, '')]
+      .filter(Boolean)
+      .join(' ') || fallback
+  );
+}
+
+/** Read requested format after the original text has been checked for an exact title. */
+export function parseSearchQuery(query: string): SearchQuery {
+  const text = query.trim().replace(/\s+/gu, ' ');
+  if (/[“”"「」『』]|(?:除く|以外|なし|抜き)/u.test(text))
+    return { topic: text };
+
+  const animeFilm =
+    /^([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\s]*アニメ)映画[。！？]?$/u.exec(
       text
-    )
-  ) {
-    return { mediaType: 'movie', genre: 16 } as const;
+    );
+  if (animeFilm) return { topic: animeFilm[1], format: 'movie', genre: 16 };
+
+  const boundary = storyBoundary.exec(text);
+  const position = boundary?.index ?? text.length;
+  const head = text.slice(0, position).replace(/[.!?]$/u, '');
+  const story = text.slice(position);
+  const short = shortFilm.exec(head) ?? /^shorts\b/iu.exec(head);
+  if (short && !exclusion.test(head) && !/\b(?:and|or)\b/iu.test(head)) {
+    const [, descriptor = ''] = /\b(animated)\b/iu.exec(short[0]) ?? [];
+    const before = [
+      head.slice(0, short.index).trim(),
+      descriptor,
+      head.slice(short.index + short[0].length).trim(),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return {
+      format: 'short',
+      genre: animated.test(head) ? 16 : undefined,
+      topic: topicWithoutFormat(before, story, text),
+    };
   }
 
-  // This fallback only recognizes requested format words. Leave bare singular
-  // phrases ambiguous when they could be a title.
-  const head = text
-    .split(/\s+(?:about|with|for|set in|where|in which)\b/u, 1)[0]
-    .replace(/[.!?]$/u, '');
-  const match =
-    /^(.*?)\b(movies?|films?|tv shows?|television shows?|series)$/u.exec(head);
-  const qualifiers = /\b(?:animated|animation|documentary|feature)\b/u;
+  if (exclusion.test(text)) return { topic: text };
+  const match = filmOrSeries.exec(head);
   if (match) {
     const [, prefix, format] = match;
-    const requestedFormat =
-      !prefix ||
-      /^(?:a |an |some )/u.test(prefix) ||
-      qualifiers.test(prefix) ||
-      (/s$/u.test(format) && format !== 'series') ||
-      /^(?:tv|television) /u.test(format);
-    if (!requestedFormat || /\b(?:and|or)\b/u.test(prefix)) return {};
+    if (/\b(?:and|or)\b/iu.test(prefix)) return { topic: text };
     return {
-      mediaType: /^(?:movie|film)/u.test(format) ? 'movie' : 'tv',
-      genre: /\bdocumentary\b/u.test(prefix)
+      format: /^(?:movie|film|feature)/iu.test(format) ? 'movie' : 'tv',
+      genre: documentary.test(prefix)
         ? 99
-        : /\b(?:animated|animation)\b/u.test(prefix)
+        : animated.test(prefix)
           ? 16
           : undefined,
-    } as const;
+      topic: topicWithoutFormat(prefix, story, text),
+    };
   }
-
-  if (/\bdocumentar(?:y|ies)$/u.test(head) && !/\b(?:and|or)\b/u.test(head))
-    return { genre: 99 } as const;
-  return {};
-};
+  if (/\bdocumentar(?:y|ies)$/iu.test(head) && !/\b(?:and|or)\b/iu.test(head))
+    return { topic: text, genre: 99 };
+  return { topic: text };
+}

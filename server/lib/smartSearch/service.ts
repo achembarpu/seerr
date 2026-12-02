@@ -6,6 +6,7 @@ import { LRUCache } from 'lru-cache';
 import { performance } from 'node:perf_hooks';
 import path from 'path';
 import { setTimeout as delay } from 'timers/promises';
+import { CatalogDecisions } from './catalogDecisions';
 import {
   readCatalogRecommendations,
   readCatalogRecommendationsForTitles,
@@ -13,13 +14,16 @@ import {
 } from './catalogRecommendations';
 import {
   catalogSearchQuery,
+  exactCatalogTitle,
   rankCatalogMatches,
   type SearchInferenceOptions,
 } from './catalogSearch';
-import { EmbeddingEngine, QueryEngine } from './engine';
+import { CatalogTagIndex } from './catalogTagIndex';
+import { DecisionEngine } from './decisionEngine';
+import { EmbeddingEngine } from './engine';
 import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
-import { QueryInterpreter, type QueryFormat } from './queryInterpreter';
+import { parseSearchQuery } from './queryIntent';
 import {
   catalogRelevance,
   createRecommendationRanker,
@@ -46,6 +50,7 @@ import { TmdbMetadataSource } from './tmdb';
 import {
   smartMediaTypes,
   type MetadataSource,
+  type QueryFormat,
   type RelatedDocument,
   type SmartDocument,
   type SmartFilters,
@@ -85,6 +90,7 @@ const searchShortlistSize = 30;
 const similarPreviewNeighbors = 80;
 const relatedFallbackTimeout = 850;
 const partialContentTtl = 30_000;
+const tagRefreshInterval = 15 * 60 * 1000;
 
 const shiftDay = (date: string, days: number) =>
   new Date(Date.parse(`${date}T00:00:00Z`) + days * interval)
@@ -192,7 +198,14 @@ export class SmartSearchService {
     private readonly source: MetadataSource = new TmdbMetadataSource(),
     private readonly createStore: () => SmartStore = () =>
       new SmartStore(path.join(appDataPath(), 'smart-search.sqlite3')),
-    private readonly interpreter?: Pick<QueryInterpreter, 'interpret' | 'stop'>
+    private readonly decisions?: Pick<
+      CatalogDecisions,
+      'available' | 'interpret' | 'rerank' | 'stop'
+    >,
+    private readonly tagIndex?: Pick<
+      CatalogTagIndex,
+      'ready' | 'labels' | 'search' | 'searchMany' | 'refresh'
+    >
   ) {}
   private retrievalWarning?: string;
   private denseBusy = false;
@@ -211,6 +224,9 @@ export class SmartSearchService {
   private keywordTimer?: NodeJS.Timeout;
   private keywordController?: AbortController;
   private keywordWork?: Promise<void>;
+  private tagRefreshTimer?: NodeJS.Timeout;
+  private tagRefreshController?: AbortController;
+  private tagRefreshWork?: Promise<void>;
   private catalogTimer?: NodeJS.Timeout;
   private catalogController?: AbortController;
   private catalogWork?: Promise<void>;
@@ -335,15 +351,19 @@ export class SmartSearchService {
       this.controller?.abort();
       this.stopKeywordEnrichment();
       this.stopCatalogRefresh();
+      this.stopTagRefresh();
       this.store?.pauseLexical();
       this.runtimeController.abort();
       if (this.idleTimer) clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
       this.engine.stop();
-      this.interpreter?.stop();
+      this.decisions?.stop();
       return;
     }
+    if (this.runtimeController.signal.aborted)
+      this.runtimeController = new AbortController();
     this.store?.resumeLexical();
+    this.scheduleTagRefresh(5_000);
     this.prepareSearchKeywords();
     if (getSettings().main.smartSearchRefreshInterval === 'manual') {
       this.stopKeywordEnrichment();
@@ -378,8 +398,9 @@ export class SmartSearchService {
     this.controller?.abort();
     this.runtimeController.abort();
     this.stopCatalogRefresh();
+    this.stopTagRefresh();
     this.engine.stop();
-    this.interpreter?.stop();
+    this.decisions?.stop();
     if (!this.controller) this.start();
   }
 
@@ -391,7 +412,69 @@ export class SmartSearchService {
     this.inFlight = this.refresh(rescan, true);
     this.enrichKeywords();
     this.refreshCatalog();
+    this.scheduleTagRefresh(0);
     return true;
+  }
+
+  private scheduleTagRefresh(wait: number): void {
+    if (
+      !this.tagIndex ||
+      !this.enabled() ||
+      this.closing ||
+      this.tagRefreshWork
+    )
+      return;
+    if (this.tagRefreshTimer) clearTimeout(this.tagRefreshTimer);
+    this.tagRefreshTimer = setTimeout(() => {
+      this.tagRefreshTimer = undefined;
+      this.refreshTagIndex();
+    }, wait);
+    this.tagRefreshTimer.unref();
+  }
+
+  private stopTagRefresh(): void {
+    if (this.tagRefreshTimer) clearTimeout(this.tagRefreshTimer);
+    this.tagRefreshTimer = undefined;
+    this.tagRefreshController?.abort();
+  }
+
+  private refreshTagIndex(): void {
+    const index = this.tagIndex;
+    if (!index || this.tagRefreshWork || !this.enabled() || this.closing)
+      return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.tagRefreshController = controller;
+    this.tagRefreshWork = (async () => {
+      const store = await this.open();
+      signal.throwIfAborted();
+      const changed = await index.refresh(
+        store,
+        async (labels, batchSignal) => {
+          await this.startEngine();
+          batchSignal.throwIfAborted();
+          return this.engine.embed(labels, batchSignal);
+        },
+        signal
+      );
+      if (changed) {
+        this.recommendationLists.clear();
+        this.similarLists.clear();
+      }
+    })()
+      .catch((error: unknown) => {
+        if (!signal.aborted)
+          logger.warn('Local catalog tag index refresh failed', {
+            label: 'Smart Search',
+            errorMessage: String(error),
+          });
+      })
+      .finally(() => {
+        this.tagRefreshWork = undefined;
+        this.tagRefreshController = undefined;
+        this.unloadWhenIdle();
+        this.scheduleTagRefresh(signal.aborted ? 5_000 : tagRefreshInterval);
+      });
   }
 
   private scheduleCatalogRefresh(wait: number) {
@@ -1258,39 +1341,68 @@ export class SmartSearchService {
           };
         }
       }
-      const warming =
-        store &&
-        withDeadline(this.startEngine(), 2000).then(
-          () => true,
-          () => false
-        );
-      const plan = store
-        ? await this.interpreter?.interpret(query, signal)
-        : undefined;
+      const request = parseSearchQuery(query);
+      const { topic } = request;
+      const embedding = (async () => {
+        if (!store) return [];
+        await withDeadline(this.startEngine(), 2000);
+        signal?.throwIfAborted();
+        const fragments =
+          this.decisions?.available && this.tagIndex?.ready
+            ? plotSearchWords(topic).slice(0, 4)
+            : [];
+        return (
+          await this.engine.embed(
+            [topic, ...fragments],
+            signal ?? AbortSignal.timeout(3000),
+            3000
+          )
+        ).map(quantize);
+      })();
+      // Keep local lexical results available if embedding inference is cold.
+      const embeddedQuery = Promise.allSettled([embedding]).then(
+        ([result]) => result
+      );
+      const decisions = this.decisions;
+      const plan =
+        store && decisions?.available
+          ? await (async () => {
+              const result = await embeddedQuery;
+              const [vector, ...fragments] =
+                result.status === 'fulfilled' ? result.value : [];
+              const labels = vector
+                ? (this.tagIndex?.labels(vector, fragments) ?? [])
+                : [];
+              return decisions.interpret(request, labels, signal);
+            })()
+          : undefined;
       signal?.throwIfAborted();
-      const intent = catalogSearchQuery(query, filters, plan, options);
+      const intent = catalogSearchQuery(request, filters, plan, options);
       const constraints = intent.filters;
       const semantic = (async () => {
-        if (!store) return { vector: undefined, dense: [] };
-        if (!(await warming))
-          throw new Error('Local embedding model is unavailable');
-        signal?.throwIfAborted();
-        const [embedding] = await this.engine.embed(
-          [query.replace(/\s+/gu, ' ').trim()],
-          signal ?? AbortSignal.timeout(3000),
-          3000
-        );
-        const vector = quantize(embedding);
-        return {
-          vector,
-          dense: await this.searchDense(vector, constraints, 700, signal),
-        };
+        const result = await embeddedQuery;
+        if (result.status === 'rejected') throw result.reason;
+        const [vector] = result.value;
+        if (!store || !vector) return { vector, dense: [], tagNeighbors: [] };
+        const [dense, tagNeighbors] = await Promise.all([
+          this.searchDense(vector, constraints, 700, signal),
+          this.tagIndex
+            ?.search(
+              store,
+              { vector, labels: plan?.tags },
+              constraints,
+              64,
+              signal
+            )
+            .catch(() => []) ?? [],
+        ]);
+        return { vector, dense, tagNeighbors };
       })();
       const pendingSemantic = Promise.allSettled([semantic]);
       const [lexical, tags, inferredTags, shortTags] = await Promise.allSettled(
         [
-          store?.searchLexical(query, constraints, 100, signal) ?? [],
-          store?.searchKeywords(query, constraints, 100, signal) ?? [],
+          store?.searchLexical(topic, constraints, 100, signal) ?? [],
+          store?.searchKeywords(topic, constraints, 100, signal) ?? [],
           plan?.tags.length
             ? (store?.searchCatalogTags(plan.tags, constraints, signal, 220) ??
               [])
@@ -1309,24 +1421,24 @@ export class SmartSearchService {
       const available = (result: PromiseSettledResult<SmartMatch[]>) =>
         result.status === 'fulfilled' ? result.value : [];
       const evidence = localSearchEvidence(
-        query,
+        topic,
         available(lexical),
         available(tags)
       );
       const allowFallback =
         !!this.source.searchRelated &&
         getSettings().main.smartSearchLiveKeywords !== false &&
-        this.source.canSearchRelated?.(query) !== false;
+        this.source.canSearchRelated?.(topic) !== false;
       const upstream = () =>
-        this.startSearchFallback(query, constraints, language, signal);
+        this.startSearchFallback(topic, constraints, language, signal);
       const earlyFallback =
         allowFallback && !evidence.size ? upstream() : undefined;
       const [embedded] = await pendingSemantic;
       signal?.throwIfAborted();
-      const { vector, dense } =
+      const { vector, dense, tagNeighbors } =
         embedded.status === 'fulfilled'
           ? embedded.value
-          : { dense: [], vector: undefined };
+          : { dense: [], tagNeighbors: [], vector: undefined };
       const fallback =
         earlyFallback ??
         (allowFallback && !hasStrongLocalResults(dense, evidence)
@@ -1355,6 +1467,7 @@ export class SmartSearchService {
           tags: available(tags),
           inferredTags: available(inferredTags),
           shortTags: available(shortTags),
+          tagNeighbors,
           remote: documents
             .filter((document) => matchesFilters(document, constraints))
             .map((document) => ({ document, score: 0 })),
@@ -1362,8 +1475,15 @@ export class SmartSearchService {
         store,
         signal
       );
+      const ranked =
+        this.decisions &&
+        ordered.length &&
+        !exactCatalogTitle(query, ordered[0].document)
+          ? await this.decisions.rerank(topic, ordered, signal)
+          : ordered;
+      signal?.throwIfAborted();
       return {
-        matches: ordered.slice(0, searchShortlistSize),
+        matches: ranked.slice(0, searchShortlistSize),
         inferredFormat: intent.inferredFormat,
         inferredGenre: intent.inferredGenre,
       };
@@ -1690,6 +1810,7 @@ export class SmartSearchService {
       (matches) => matches.filter(({ document }) => eligible(document)),
       () => []
     );
+    const tagNeighbors = this.tagNeighbors(store, seed.document, filters);
     const localText = this.findRelatedContent(store, seed.document, filters);
     const keep = ({ document }: SmartMatch) => eligible(document);
     const localNeighbors = neighborhood.then((matches) =>
@@ -1738,6 +1859,7 @@ export class SmartSearchService {
       catalog,
       lexical: content.lexical.filter(({ document }) => eligible(document)),
       keywords: content.keywords.filter(({ document }) => eligible(document)),
+      tagNeighbors: (await tagNeighbors).filter(keep),
     };
     const [vectors, related] = await Promise.all([
       this.candidateVectors(store, [pool]).catch(
@@ -1759,6 +1881,18 @@ export class SmartSearchService {
       complete: !!indexedNeighbors,
       contentComplete: content.complete && hydrated.complete,
     };
+  }
+
+  private async tagNeighbors(
+    store: SmartStore,
+    seed: SmartDocument,
+    filters: SmartFilters
+  ): Promise<SmartMatch[]> {
+    return (
+      this.tagIndex
+        ?.search(store, { seed }, filters, 64, this.runtimeController.signal)
+        .catch(() => []) ?? []
+    );
   }
 
   private async findRelatedContent(
@@ -1825,13 +1959,22 @@ export class SmartSearchService {
         ids[mediaType].add(sourceId);
       }
     };
-    for (const { local, remote, catalog, lexical, keywords, wider } of pools) {
+    for (const {
+      local,
+      remote,
+      catalog,
+      lexical,
+      keywords,
+      tagNeighbors,
+      wider,
+    } of pools) {
       for (const { document } of local) add(document);
       for (const { document } of wider ?? []) add(document);
       for (const document of remote) add(document);
       for (const { document } of catalog ?? []) add(document);
       for (const { document } of lexical ?? []) add(document);
       for (const { document } of keywords ?? []) add(document);
+      for (const { document } of tagNeighbors ?? []) add(document);
     }
     await Promise.all(
       (['movie', 'tv'] as const).map(async (type) => {
@@ -1879,6 +2022,10 @@ export class SmartSearchService {
         document: copy(match.document),
       })),
       keywords: pool.keywords?.map((match) => ({
+        ...match,
+        document: copy(match.document),
+      })),
+      tagNeighbors: pool.tagNeighbors?.map((match) => ({
         ...match,
         document: copy(match.document),
       })),
@@ -2053,15 +2200,37 @@ export class SmartSearchService {
         );
     };
     const catalog = { movie: catalogByType('movie'), tv: catalogByType('tv') };
+    const tagSeeds = sources.flatMap(({ indexed }) =>
+      indexed ? [{ seed: indexed.document }] : []
+    );
+    const tagLists = tagSeeds.length
+      ? this.tagIndex
+          ?.searchMany(
+            store,
+            tagSeeds,
+            filters,
+            64,
+            this.runtimeController.signal
+          )
+          .then(
+            (lists) => new Map(lists.map((list, i) => [tagSeeds[i].seed, list]))
+          )
+          .catch(() => undefined)
+      : undefined;
     const supplements = Promise.all(
       sources.map(async ({ type, id, indexed }) => {
-        const [links, content] = await Promise.all([
+        const [links, content, newTags] = await Promise.all([
           catalog[type],
           indexed
             ? this.findRelatedContent(store, indexed.document, filters)
             : { lexical: [], keywords: [], complete: true },
+          tagLists,
         ]);
-        return { catalog: links.get(id) ?? [], ...content };
+        return {
+          catalog: links.get(id) ?? [],
+          ...content,
+          tagNeighbors: (indexed && newTags?.get(indexed.document)) || [],
+        };
       })
     );
     const remote = Promise.all(
@@ -2114,7 +2283,8 @@ export class SmartSearchService {
         .slice(standardRecommendationNeighbors)
         .filter(keep);
       const remote = remotePools[index].filter(eligible);
-      const { catalog, lexical, keywords } = localSupplements[index];
+      const { catalog, lexical, keywords, tagNeighbors } =
+        localSupplements[index];
       return {
         seed,
         basis,
@@ -2126,6 +2296,7 @@ export class SmartSearchService {
         catalog: catalog.filter(({ document }) => eligible(document)),
         lexical: lexical.filter(({ document }) => eligible(document)),
         keywords: keywords.filter(({ document }) => eligible(document)),
+        tagNeighbors: tagNeighbors.filter(keep),
       };
     });
 
@@ -2269,14 +2440,16 @@ export class SmartSearchService {
     if (this.timer) clearTimeout(this.timer);
     this.stopKeywordEnrichment();
     this.stopCatalogRefresh();
+    this.stopTagRefresh();
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.controller?.abort();
     this.runtimeController.abort();
     this.engine.stop();
-    this.interpreter?.stop();
+    this.decisions?.stop();
     await this.inFlight;
     await this.keywordWork;
     await this.catalogWork;
+    await this.tagRefreshWork;
     await this.opening?.catch(() => undefined);
     await this.store?.close();
     this.store = undefined;
@@ -2287,7 +2460,8 @@ export default new SmartSearchService(
   undefined,
   undefined,
   undefined,
-  new QueryInterpreter(
-    new QueryEngine(() => getSettings().main.smartSearchDevice || 'auto')
-  )
+  new CatalogDecisions(
+    new DecisionEngine(() => getSettings().main.smartSearchDevice || 'auto')
+  ),
+  new CatalogTagIndex()
 );

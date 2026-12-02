@@ -108,6 +108,82 @@ it('compares good neighbors across seeds with different cosine baselines', () =>
   );
 });
 
+it('uses related catalog tags for a compatible story even without a literal tag match', () => {
+  const vector = quantize([1, 0, 0]);
+  const seed = document('seed', {
+    genreIds: [16, 10751],
+    keywords: ['whimsical'],
+  });
+  const plot = document('plot', { genreIds: [16, 10751] });
+  const gentle = document('gentle', {
+    genreIds: [16, 10751],
+    keywords: ['gentle'],
+  });
+  const filming = document('filming', {
+    genreIds: [99],
+    keywords: ['whimsical'],
+  });
+  const ranked = rankRecommendationPools(
+    [
+      {
+        seed: { document: seed, vector },
+        recency: 1,
+        local: [{ document: plot, score: 0.62 }],
+        remote: [],
+        tagNeighbors: [
+          { document: gentle, score: 0.91, relevanceScore: 0.85 },
+          { document: filming, score: 1, relevanceScore: 0.95 },
+        ],
+      },
+    ],
+    new Map([
+      ['movie:gentle', quantize([0.55, 0.835, 0])],
+      ['movie:filming', quantize([0.55, 0.835, 0])],
+    ]),
+    10,
+    [],
+    'similar'
+  );
+  assert.deepEqual(
+    ranked.map(({ document }) => document.sourceId),
+    ['gentle', 'plot']
+  );
+  assert.ok(ranked[0].methods?.includes('tmdb-keyword'));
+  assert.equal(ranked[0].topics, undefined);
+});
+
+it('does not count the same exact and semantic tag evidence twice', () => {
+  const vector = quantize([1, 0, 0]);
+  const seed = document('seed', { keywords: ['small town conspiracy'] });
+  const candidate = document('candidate', {
+    keywords: ['small town conspiracy'],
+  });
+  const pool = {
+    seed: { document: seed, vector },
+    recency: 1,
+    local: [{ document: candidate, score: 0.62 }],
+    remote: [],
+    keywords: [
+      { document: candidate, score: 0.8, topics: ['small town conspiracy'] },
+    ],
+  };
+  const baseline = rankRecommendationPools(
+    [pool],
+    new Map(),
+    10,
+    [],
+    'similar'
+  );
+  const augmented = rankRecommendationPools(
+    [{ ...pool, tagNeighbors: [{ document: candidate, score: 0.85 }] }],
+    new Map(),
+    10,
+    [],
+    'similar'
+  );
+  assert.deepEqual(augmented, baseline);
+});
+
 it('calibrates 19 and 20 similar neighbors consistently', () => {
   const vector = quantize([1, 0]);
   const pool = (

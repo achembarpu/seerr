@@ -120,6 +120,8 @@ export interface RecommendationPool {
   remote: RelatedDocument[];
   catalog?: CatalogRecommendation[];
   keywords?: SmartMatch[];
+  /** Neighbors retrieved by actual catalog tags with cosine in relevanceScore. */
+  tagNeighbors?: SmartMatch[];
   lexical?: SmartMatch[];
   discoveryOnly?: boolean;
   wider?: SmartMatch[];
@@ -375,6 +377,7 @@ function scoreRecommendationPools(
         catalog = [],
         lexical = [],
         keywords = [],
+        tagNeighbors = [],
         discoveryOnly = false,
         wider = [],
       },
@@ -394,6 +397,9 @@ function scoreRecommendationPools(
       );
       const themes = new Map(
         keywords.map((match) => [documentKey(match.document), match])
+      );
+      const tagField = new Map(
+        tagNeighbors.map((match) => [documentKey(match.document), match])
       );
       const extended = new Map(
         wider.map((match) => [documentKey(match.document), match])
@@ -458,6 +464,7 @@ function scoreRecommendationPools(
         ...topics.keys(),
         ...themes.keys(),
         ...extended.keys(),
+        ...tagField.keys(),
       ])) {
         const match = nearest.get(id);
         const extra = extended.get(id);
@@ -465,6 +472,7 @@ function scoreRecommendationPools(
         const link = links.get(id);
         const topic = topics.get(id);
         const theme = themes.get(id);
+        const tagMatch = tagField.get(id);
 
         const document =
           match?.document ??
@@ -472,7 +480,8 @@ function scoreRecommendationPools(
           upstream?.doc ??
           topic?.document ??
           theme?.document ??
-          extra!.document;
+          extra?.document ??
+          tagMatch!.document;
         const title = normalizeTitle(document.title);
         const vector = vectors.get(id);
         // Votes and provider rank are bounded priors. Indexed provider results
@@ -494,6 +503,16 @@ function scoreRecommendationPools(
           theme && semantic !== undefined && semantic >= threshold
             ? theme.score * (fit < -0.045 ? 0.4 : 1)
             : 0;
+        const tagSimilarity = tagMatch?.relevanceScore ?? tagMatch?.score ?? 0;
+        // The text of two tags can be related without an exact label match.
+        // Let that help a compatible story, but discount weak tag cosines.
+        const tagBonus =
+          fit >= -0.045 &&
+          (semantic === undefined
+            ? tagSimilarity >= 0.72
+            : semantic >= threshold)
+            ? 0.25 * unit((tagSimilarity - 0.35) / 0.65)
+            : 0;
         // Indirect links need content verification. A direct public link is
         // useful for sparse metadata, but has less influence when plots clash.
         const agrees =
@@ -510,6 +529,7 @@ function scoreRecommendationPools(
           !upstream &&
           !plot &&
           !tagSupport &&
+          !tagBonus &&
           !extra
         )
           continue;
@@ -590,9 +610,13 @@ function scoreRecommendationPools(
             (adaptationOnly ? 0.06 : 0.18) * tagSupport +
               0.2 * Math.sqrt(tagSupport) * specificity
           );
+        // Exact tags and tag-vector neighbors often encode the same evidence.
         const detail =
           Math.max(plotBonus, topicBonus) +
-          0.25 * Math.min(plotBonus, topicBonus);
+          0.25 * Math.min(plotBonus, topicBonus) +
+          Math.max(0, tagBonus - topicBonus);
+        const matchedTopics =
+          tagSupport && theme?.topics?.length ? theme.topics : tagMatch?.topics;
         // In a story-similarity list, broad synopsis overlap and a public
         // recommendation should not add up to a verified premise by themselves.
         const contextualOverlap =
@@ -666,7 +690,7 @@ function scoreRecommendationPools(
         if (mode !== 'catalog' && (match || extra || (agrees && vector)))
           methods.push('semantic');
         if (plot) methods.push('lexical');
-        if (tagSupport) methods.push('tmdb-keyword');
+        if (tagSupport || tagBonus) methods.push('tmdb-keyword');
         if (
           trustedLink ||
           upstream?.doc.providerRanks?.recommendation !== undefined
@@ -690,7 +714,8 @@ function scoreRecommendationPools(
               !trustedLink &&
               !upstream &&
               !plot &&
-              !tagSupport),
+              !tagSupport &&
+              !tagBonus),
           match: {
             document:
               titleRelated && upstream
@@ -700,7 +725,10 @@ function scoreRecommendationPools(
             score,
             seedTitle: seed?.document.title,
             seedBasis: basis,
-            topics: tagSupport && fit >= -0.045 ? theme?.topics : undefined,
+            topics:
+              (tagSupport || tagBonus) && fit >= -0.045
+                ? matchedTopics
+                : undefined,
             sharedGenreIds: seed
               ? document.genreIds.filter((id) =>
                   seed.document.genreIds.includes(id)

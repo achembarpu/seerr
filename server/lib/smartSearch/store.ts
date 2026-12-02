@@ -144,6 +144,7 @@ const maxNeighborDelta = 4096;
 const minKeywordEnrichmentVotes = 100;
 const minRelatedKeywordVotes = 5;
 const minRelatedPlotVotes = 10;
+const maxCatalogTagDocuments = 120_000;
 const maxKeywords = 64;
 const maxKeywordLength = 120;
 const readMmapBytes = 0x7fff0000;
@@ -302,6 +303,7 @@ export class SmartStore {
   >();
   private readonly documentVersionId = randomUUID();
   private documentRevision = 0;
+  private keywordRevision = 0;
   private documentWriteEpoch = 0;
   private activeDocumentWrites = 0;
   private canLoadVectorExtension = true;
@@ -367,7 +369,8 @@ export class SmartStore {
   private async read<T>(
     query: (connection: sqlite3.Database, transient: boolean) => Promise<T>,
     dense = false,
-    snapshot = dense
+    snapshot = dense,
+    pooled = true
   ): Promise<T> {
     if (this.closing) throw new Error('Search index is closing');
     // In-memory and temporary databases cannot be reopened by filename.
@@ -382,10 +385,10 @@ export class SmartStore {
     let completed = false;
     try {
       if (transient) connection = this.db;
-      else if (dense) {
+      else if (pooled && dense) {
         connection = this.idleDenseReader;
         this.idleDenseReader = undefined;
-      } else {
+      } else if (pooled) {
         connection = this.idleSearchReaders.pop();
       }
       if (!connection) {
@@ -398,11 +401,12 @@ export class SmartStore {
         });
         // Use SQLite's standard mmap ceiling for demand-paged reads of
         // shortlisted documents. Other VFSes can fall back to cached I/O.
-        await this.run(
-          `PRAGMA mmap_size=${readMmapBytes}`,
-          [],
-          connection
-        ).catch(() => undefined);
+        if (pooled)
+          await this.run(
+            `PRAGMA mmap_size=${readMmapBytes}`,
+            [],
+            connection
+          ).catch(() => undefined);
       }
       if (snapshot && !transient) {
         await this.run('BEGIN', [], connection);
@@ -420,7 +424,7 @@ export class SmartStore {
               () => true,
               () => false
             ));
-          if (completed && reset && !this.closing) {
+          if (pooled && completed && reset && !this.closing) {
             if (dense && !this.idleDenseReader) {
               this.idleDenseReader = connection;
               connection = undefined;
@@ -447,7 +451,8 @@ export class SmartStore {
   private readSearch<T>(
     query: (connection: sqlite3.Database) => Promise<T>,
     signal?: AbortSignal,
-    snapshot = false
+    snapshot = false,
+    pooled = true
   ): Promise<T> {
     return this.read(
       async (connection, transient) => {
@@ -467,7 +472,8 @@ export class SmartStore {
         }
       },
       false,
-      snapshot
+      snapshot,
+      pooled
     );
   }
 
@@ -562,6 +568,11 @@ export class SmartStore {
     await this.run(
       'CREATE VIRTUAL TABLE IF NOT EXISTS smart_keyword_terms USING fts5vocab(smart_keywords, row)'
     );
+    // Cache embeddings of labels from the current Bekko model. The title
+    // vectors and the keyword index remain the source of truth.
+    await this.run(`CREATE TABLE IF NOT EXISTS smart_tag_embeddings_v1 (
+      label TEXT PRIMARY KEY, vector BLOB NOT NULL
+    )`);
     await this.run(`CREATE INDEX IF NOT EXISTS smart_keyword_enrichment
       ON smart_documents(source, voteCount DESC, id)
       WHERE voteCount >= ${minKeywordEnrichmentVotes}`);
@@ -1807,13 +1818,136 @@ export class SmartStore {
       .slice(0, maxKeywords)
       .map((keyword) => Array.from(keyword).slice(0, maxKeywordLength).join(''))
       .join('\n');
-    await this.run(
+    const changed = await this.run(
       `INSERT OR REPLACE INTO smart_keywords(rowid, keywords)
       SELECT d.id, ? FROM smart_documents d
       WHERE d.source = ? AND d.mediaType = ? AND d.sourceId = ?
         AND (SELECT keywords FROM smart_keywords WHERE rowid = d.id) IS NOT ?`,
       [text, source, mediaType, sourceId, text]
     );
+    if (changed) this.keywordRevision++;
+  }
+
+  get catalogTagRevision() {
+    return `${this.documentRevision}:${this.keywordRevision}`;
+  }
+
+  async catalogTagRows(signal: AbortSignal) {
+    type CatalogTagRow = Pick<
+      SmartDocument,
+      | 'source'
+      | 'sourceId'
+      | 'mediaType'
+      | 'originalLanguage'
+      | 'year'
+      | 'voteCount'
+      | 'voteAverage'
+    > & {
+      id: number;
+      keywords: string;
+      synopsis: Buffer | null;
+      genres: string;
+    };
+    // The global tag refresh scatters reads over synopsis vectors. Use an
+    // unmapped one-shot reader so these pages do not stay mapped on request readers.
+    return this.readSearch(
+      (connection) =>
+        this.all<CatalogTagRow>(
+          `SELECT d.id, d.source, d.sourceId, d.mediaType, d.language AS originalLanguage,
+        d.year, d.voteCount, d.voteAverage, d.genres, k.keywords, v.vector AS synopsis
+      FROM smart_keywords k CROSS JOIN smart_documents d ON d.id = k.rowid
+      LEFT JOIN smart_vectors v ON v.id = d.id
+      WHERE k.keywords != '' ORDER BY d.voteCount DESC, d.id LIMIT ?`,
+          [maxCatalogTagDocuments],
+          connection
+        ),
+      signal,
+      false,
+      false
+    );
+  }
+
+  async catalogTagEmbeddings(signal: AbortSignal) {
+    const rows = await this.readSearchRows<{ label: string; vector: Buffer }>(
+      'SELECT label, vector FROM smart_tag_embeddings_v1',
+      [],
+      signal
+    );
+    return new Map(rows.map(({ label, vector }) => [label, vector]));
+  }
+
+  async saveCatalogTagEmbeddings(
+    entries: readonly (readonly [string, Buffer])[],
+    signal: AbortSignal
+  ) {
+    signal.throwIfAborted();
+    if (!entries.length) return;
+    await this.run(
+      `INSERT OR IGNORE INTO smart_tag_embeddings_v1 (label, vector)
+      VALUES ${entries.map(() => '(?, ?)').join(', ')}`,
+      entries.flatMap(([label, vector]) => [label, vector])
+    );
+  }
+
+  async pruneCatalogTagEmbeddings(
+    labels: readonly string[],
+    signal: AbortSignal
+  ) {
+    signal.throwIfAborted();
+    await this.run(
+      'DELETE FROM smart_tag_embeddings_v1 WHERE label NOT IN (SELECT value FROM json_each(?))',
+      [JSON.stringify(labels)]
+    );
+  }
+
+  async loadCatalogTagMatches(
+    hits: (Pick<SmartDocument, 'source' | 'sourceId' | 'mediaType'> & {
+      id: number;
+      score: number;
+      relevanceScore: number;
+    })[],
+    filters: SmartFilters,
+    signal?: AbortSignal
+  ): Promise<SmartMatch[]> {
+    signal?.throwIfAborted();
+    if (!hits.length) return [];
+    const { clauses, values } = metadataConditions(filters);
+    const rows = await this.readSearchRows<
+      Pick<Row, 'id' | 'document'> & { keywords: string }
+    >(
+      `SELECT d.id, d.document, k.keywords
+      FROM smart_documents d CROSS JOIN smart_keywords k ON k.rowid = d.id
+      WHERE ${[`d.id IN (${hits.map(() => '?').join(', ')})`, "k.keywords != ''", ...clauses].join(' AND ')}`,
+      [...hits.map(({ id }) => id), ...values],
+      signal
+    );
+    const documents = new Map(
+      rows.map(({ id, document, keywords }) => [
+        id,
+        {
+          ...(JSON.parse(document) as SmartDocument),
+          keywords: keywords.split('\n'),
+        },
+      ])
+    );
+    return hits.flatMap((hit) => {
+      const document = documents.get(hit.id);
+      if (
+        !document ||
+        document.source !== hit.source ||
+        document.sourceId !== hit.sourceId ||
+        document.mediaType !== hit.mediaType
+      )
+        return [];
+      return [
+        {
+          document,
+          score: hit.score,
+          relevanceScore: hit.relevanceScore,
+          methods: ['tmdb-keyword'],
+        },
+      ];
+    });
   }
 
   /** Apply authoritative keyword sidecars to a bounded set of candidates. */

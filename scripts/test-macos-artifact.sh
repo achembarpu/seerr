@@ -33,6 +33,17 @@ for binary in "$app/Contents/MacOS/Seerr" "$runtime/node" "$runtime/llama-server
   test "$(lipo -archs "$binary")" = arm64
 done
 
+# The main app still supports macOS 13.5. MLX is available from macOS 14.
+if [[ $(sw_vers -productVersion | cut -d. -f1) -ge 14 ]]; then
+  decision_probe=$("$runtime/decision/python/bin/python3.12" -IB \
+    "$runtime/decision/worker.py" --check)
+  # Hosted runners can lack a usable GPU. Imports are checked either way.
+  case "$decision_probe" in
+    '{"gpu": true}'|'{"gpu": false}') ;;
+    *) echo "Invalid MLX runtime smoke result" >&2; exit 1 ;;
+  esac
+fi
+
 port=$("$runtime/node" -e '
   const server = require("node:net").createServer();
   server.listen(0, "127.0.0.1", () => {

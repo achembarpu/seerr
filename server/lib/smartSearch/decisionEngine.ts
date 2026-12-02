@@ -1,0 +1,427 @@
+import { appDataPath } from '@server/utils/appDataVolume';
+import axios from 'axios';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
+import { mkdir, rename, stat, unlink } from 'node:fs/promises';
+import { release } from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { pipeline } from 'node:stream/promises';
+
+export type DecisionState =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly DecisionState[]
+  | { readonly [key: string]: DecisionState };
+
+export interface DecisionQuestion {
+  type: 'choice';
+  instructions: string;
+  criteria: Readonly<Record<string, string>>;
+}
+
+export interface DecisionAnswer {
+  choice: string;
+  confidence: number;
+  probabilities: Record<string, number>;
+}
+
+export interface DecisionRuntime {
+  python: string;
+  worker: string;
+  modelDirectory?: string;
+}
+
+const modelRevision = 'afeb4a3141bf4040cbc312d0ccc14eac719024c5';
+const modelUrl = `https://huggingface.co/LiquidAI/d1-2B-MLX-4bit/resolve/${modelRevision}/`;
+const modelFiles: readonly [name: string, bytes: number, sha256: string][] = [
+  [
+    'LICENSE',
+    10574,
+    '4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c',
+  ],
+  [
+    'calibration.json',
+    4924,
+    'e534464458f485d800fe6cc896ac241590bbc8cd54f5af08f7b3064b0d884d69',
+  ],
+  [
+    'chat_template.jinja',
+    12762,
+    '17f33d44f7bd01aa94623dd8bf8e4e0ef80580a725ef8b71dc6b78f6bcc11700',
+  ],
+  [
+    'config.json',
+    3651,
+    '43539f950179c6b6fd40e3c06c44772073b80dca0a36e49645c7151442211774',
+  ],
+  [
+    'model.safetensors.index.json',
+    61255,
+    '0e3b025269674d88b6fb1400c95ff25ef2b30d558b59c00199fa51fad0d190c5',
+  ],
+  [
+    'processor_config.json',
+    1254,
+    '37396ef3370083a04381ef25f9e1b50dec184b8cdcf08cf718feb8944ad8f3bc',
+  ],
+  [
+    'tokenizer.json',
+    17908258,
+    'a39eed58008cbcbc09e5b629b81338a654269c64cd13348aaa6090f4db75c7e7',
+  ],
+  [
+    'tokenizer_config.json',
+    623,
+    '594a96e4caedd07536a595b48f5dc84655bd672b715b6ac891ca3d503d439f76',
+  ],
+  [
+    'model.safetensors',
+    1351860276,
+    '0b638f4d347f14411e4b2e66b10d0c8ec952156840844d0260bbd2f33bcc2a26',
+  ],
+];
+const maxFrame = 128 * 1024;
+
+function bundledRuntime(): DecisionRuntime {
+  const directory = path.join(path.dirname(process.execPath), 'decision');
+  return {
+    python: path.join(directory, 'python', 'bin', 'python3.12'),
+    worker: path.join(directory, 'worker.py'),
+  };
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function probability(value: unknown): value is number {
+  return typeof value === 'number' && value >= 0 && value <= 1;
+}
+
+export function readDecisionAnswers(
+  result: unknown,
+  questions: Readonly<Record<string, DecisionQuestion>>
+): Record<string, DecisionAnswer> {
+  if (!object(result) || !object(result.answers))
+    throw new Error(
+      object(result) && typeof result.error === 'string'
+        ? result.error
+        : 'Invalid MLX response'
+    );
+  const answers = result.answers;
+  return Object.fromEntries(
+    Object.entries(questions).map(([name, { criteria }]) => {
+      const answer = answers[name];
+      if (
+        !object(answer) ||
+        typeof answer.choice !== 'string' ||
+        !Object.hasOwn(criteria, answer.choice) ||
+        !probability(answer.confidence) ||
+        !object(answer.probabilities)
+      )
+        throw new Error('Invalid MLX decision');
+      const values = answer.probabilities;
+      const probabilities = Object.fromEntries(
+        Object.keys(criteria).map((option) => {
+          const value = values[option];
+          if (!probability(value)) throw new Error('Invalid MLX probability');
+          return [option, value];
+        })
+      );
+      return [
+        name,
+        { choice: answer.choice, confidence: answer.confidence, probabilities },
+      ];
+    })
+  );
+}
+
+function interruptible<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    work
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+class DecisionWorker {
+  private settle?: (error?: Error, answer?: unknown) => void;
+
+  constructor(
+    private readonly child: ChildProcessWithoutNullStreams,
+    private readonly onExit: () => void
+  ) {
+    const release = () => child.kill();
+    process.once('exit', release);
+    const lines = createInterface({ input: child.stdout });
+    lines.on('line', (line) => {
+      try {
+        this.settle?.(undefined, JSON.parse(line) as unknown);
+      } catch {
+        this.settle?.(new Error('Invalid response from the MLX worker'));
+      }
+    });
+    const close = (error: Error) => {
+      lines.close();
+      process.removeListener('exit', release);
+      this.settle?.(error);
+      this.onExit();
+    };
+    child.stderr.resume();
+    child.stdin.on('error', (error) => {
+      this.settle?.(error);
+      child.kill();
+    });
+    child.once('error', close);
+    child.once('exit', (code) =>
+      close(new Error(`The MLX worker exited (${code})`))
+    );
+  }
+
+  exchange(timeout: number, message?: string): Promise<unknown> {
+    if (this.settle) return Promise.reject(new Error('The MLX worker is busy'));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.settle?.(new Error('The MLX worker timed out'));
+        this.stop();
+      }, timeout);
+      this.settle = (error, answer) => {
+        this.settle = undefined;
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(answer);
+      };
+      if (message) this.child.stdin.write(message);
+    });
+  }
+
+  stop(): void {
+    this.settle?.(new Error('The MLX worker stopped'));
+    this.child.kill();
+  }
+}
+
+async function fileIdentity(filename: string, bytes: number) {
+  const file = await stat(filename, { bigint: true }).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  );
+  return file && file.isFile() && file.size === BigInt(bytes)
+    ? `${file.dev}:${file.ino}:${file.mtimeNs}:${file.ctimeNs}`
+    : undefined;
+}
+
+async function fileHash(filename: string, signal: AbortSignal) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(filename, {
+    highWaterMark: 1024 * 1024,
+    signal,
+  }))
+    hash.update(chunk);
+  return hash.digest('hex');
+}
+
+/** One optional, private text-only MLX decision process. */
+export class DecisionEngine {
+  private worker?: DecisionWorker;
+  private running?: { signal: AbortController; ready: Promise<void> };
+  private readonly verified = new Map<string, string>();
+  private idleTimer?: NodeJS.Timeout;
+  private retryAfter = 0;
+  readonly downloadTotal = modelFiles.reduce(
+    (sum, [, bytes]) => sum + bytes,
+    0
+  );
+  downloadBytes = 0;
+  phase: 'idle' | 'downloading' | 'starting' | 'ready' = 'idle';
+
+  constructor(
+    private readonly configuredDevice: () => string = () => 'auto',
+    private readonly runtime = bundledRuntime()
+  ) {}
+
+  get available(): boolean {
+    const device = this.configuredDevice();
+    return (
+      process.platform === 'darwin' &&
+      process.arch === 'arm64' &&
+      Number(release().split('.')[0]) >= 23 &&
+      (device === 'auto' ||
+        device === 'external' ||
+        /^(MTL|Metal)/i.test(device)) &&
+      existsSync(this.runtime.python) &&
+      existsSync(this.runtime.worker)
+    );
+  }
+
+  get activeDevice(): 'MLX' | undefined {
+    return this.phase === 'ready' ? 'MLX' : undefined;
+  }
+
+  async start(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (!this.available || performance.now() < this.retryAfter)
+      return Promise.reject(new Error('MLX is unavailable'));
+    if (this.phase === 'ready') return Promise.resolve();
+    if (!this.running) {
+      const controller = new AbortController();
+      this.phase = 'starting';
+      const ready = this.launch(controller.signal)
+        .catch((error: unknown) => {
+          if (this.running?.signal === controller) {
+            this.retryAfter = performance.now() + 30_000;
+            this.stop();
+          }
+          throw error;
+        })
+        .finally(() => {
+          if (this.running?.signal === controller) this.running = undefined;
+        });
+      this.running = { signal: controller, ready };
+    }
+    return interruptible(this.running.ready, signal);
+  }
+
+  private async prepareModel(signal: AbortSignal) {
+    const directory =
+      this.runtime.modelDirectory ??
+      path.join(
+        appDataPath(),
+        'models',
+        `d1-2B-MLX-4bit-${modelRevision.slice(0, 12)}`
+      );
+    await mkdir(directory, { recursive: true });
+    signal.throwIfAborted();
+    this.downloadBytes = 0;
+    for (const [name, bytes, expected] of modelFiles) {
+      signal.throwIfAborted();
+      const filename = path.join(directory, name);
+      const identity = await fileIdentity(filename, bytes);
+      if (
+        identity &&
+        (this.verified.get(filename) === identity ||
+          ((await fileHash(filename, signal)) === expected &&
+            (await fileIdentity(filename, bytes)) === identity))
+      ) {
+        signal.throwIfAborted();
+        this.verified.set(filename, identity);
+        this.downloadBytes += bytes;
+        continue;
+      }
+
+      signal.throwIfAborted();
+      this.phase = 'downloading';
+      const temporary = `${filename}.${randomUUID()}.partial`;
+      try {
+        const response = await axios.get<NodeJS.ReadableStream>(
+          modelUrl + name,
+          {
+            responseType: 'stream',
+            signal,
+            timeout: 60_000,
+            maxRedirects: 5,
+          }
+        );
+        let received = 0;
+        const hash = createHash('sha256');
+        await pipeline(
+          response.data,
+          async function* (stream) {
+            for await (const data of stream) {
+              const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+              received += chunk.length;
+              if (received > bytes)
+                throw new Error('Unexpected MLX model file size');
+              hash.update(chunk);
+              yield chunk;
+            }
+          },
+          createWriteStream(temporary, { flags: 'wx' }),
+          { signal }
+        );
+        if (received !== bytes || hash.digest('hex') !== expected)
+          throw new Error(`MLX model verification failed for ${name}`);
+        signal.throwIfAborted();
+        await rename(temporary, filename);
+        signal.throwIfAborted();
+        this.downloadBytes += bytes;
+      } finally {
+        await unlink(temporary).catch(() => undefined);
+      }
+    }
+    return directory;
+  }
+
+  private async launch(signal: AbortSignal) {
+    const directory = await this.prepareModel(signal);
+    signal.throwIfAborted();
+    this.phase = 'starting';
+    const child = spawn(this.runtime.python, [
+      '-IB',
+      this.runtime.worker,
+      directory,
+    ]);
+    const worker = new DecisionWorker(child, () => {
+      if (this.worker === worker) this.stop();
+    });
+    this.worker = worker;
+    const message = await worker.exchange(30_000);
+    signal.throwIfAborted();
+    if (!object(message) || message.ready !== true)
+      throw new Error('The MLX worker did not load the model');
+    this.phase = 'ready';
+    this.unloadWhenIdle();
+  }
+
+  private unloadWhenIdle(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => this.stop(), 5 * 60 * 1000);
+    this.idleTimer.unref();
+  }
+
+  async decide(
+    state: DecisionState,
+    questions: Readonly<Record<string, DecisionQuestion>>,
+    signal?: AbortSignal
+  ): Promise<Record<string, DecisionAnswer>> {
+    signal?.throwIfAborted();
+    const message = JSON.stringify({ state, questions }) + '\n';
+    if (Buffer.byteLength(message) > maxFrame)
+      throw new Error('Decision request is too large');
+    const startup = this.start();
+    if (this.phase === 'downloading') {
+      void startup.catch(() => undefined);
+      throw new Error('The MLX model is downloading');
+    }
+    const deadline = AbortSignal.timeout(2000);
+    await interruptible(interruptible(startup, deadline), signal);
+    signal?.throwIfAborted();
+    if (!this.worker) throw new Error('The MLX worker is unavailable');
+    this.unloadWhenIdle();
+    const result = await interruptible(
+      this.worker.exchange(8000, message),
+      signal
+    );
+    return readDecisionAnswers(result, questions);
+  }
+
+  stop(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+    const worker = this.worker;
+    this.worker = undefined;
+    this.running?.signal.abort();
+    this.running = undefined;
+    this.phase = 'idle';
+    worker?.stop();
+  }
+}

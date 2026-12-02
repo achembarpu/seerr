@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+import { CatalogTagIndex } from './catalogTagIndex';
+import { SmartStore } from './store';
+import type { SmartDocument } from './types';
+import { quantize } from './vectors';
+
+const film = (
+  sourceId: string,
+  overrides: Partial<SmartDocument> = {}
+): SmartDocument => ({
+  source: 'tmdb',
+  sourceId,
+  mediaType: 'movie',
+  title: `Film ${sourceId}`,
+  overview: 'A young person goes on an adventure.',
+  originalLanguage: 'en',
+  year: 2020,
+  genreIds: [16],
+  voteCount: 150,
+  voteAverage: 7.5,
+  popularity: 2,
+  card: { id: Number(sourceId) },
+  ...overrides,
+});
+
+it('uses actual sidecar tags for both a query and a seed, independently of plot', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const seed = film('1', { keywords: ['whimsical'] });
+  const target = film('2', { keywords: ['outdated'] });
+  const distant = film('3', { keywords: ['gory'] });
+  const series = film('4', { mediaType: 'tv', keywords: ['gentle'] });
+  const synopsis = quantize([0, 0, 1]);
+  await store.upsertBatch(
+    [seed, target, distant, series].map((document) => ({
+      document,
+      vector: synopsis,
+    }))
+  );
+  const before = store.catalogTagRevision;
+  await store.setKeywords('tmdb', 'movie', '2', ['gentle']);
+  const updated = store.catalogTagRevision;
+  assert.notEqual(updated, before);
+  await store.setKeywords('tmdb', 'movie', '2', ['gentle']);
+  assert.equal(store.catalogTagRevision, updated);
+  const embeddings = new Map([
+    ['whimsical', [1, 0.1, 0]],
+    ['gentle', [1, 0, 0]],
+    ['gory', [0, 1, 0]],
+  ]);
+  const index = new CatalogTagIndex();
+  const signal = new AbortController().signal;
+  let requests = 0;
+  const embed = async (labels: string[]) => {
+    requests++;
+    return labels.map((label) => {
+      const vector = embeddings.get(label);
+      assert.ok(vector, `Unexpected label ${label}`);
+      return vector;
+    });
+  };
+  assert.equal(index.ready, false);
+  const initial = index.refresh(store, embed, signal);
+  assert.equal(index.refresh(store, embed, signal), initial);
+  assert.equal(await initial, true);
+  assert.equal(index.ready, true);
+  assert.equal(requests, 1);
+  assert.equal(await index.refresh(store, embed, signal), false);
+
+  const query = quantize([1, 0, 0]);
+  assert.deepEqual(index.labels(query, [], 2), ['gentle', 'whimsical']);
+  const matches = await index.search(
+    store,
+    { vector: query },
+    {
+      mediaType: 'movie',
+      language: 'en',
+      genre: 16,
+      yearFrom: 2019,
+      minRating: 7,
+      minVotes: 100,
+    }
+  );
+  assert.equal(matches[0].document.sourceId, '2');
+  assert.equal(matches[0].relevanceScore, 1);
+  assert.deepEqual(matches[0].document.keywords, ['gentle']);
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['2', '1']
+  );
+  const related = await index.search(store, { seed }, { mediaType: 'movie' });
+  assert.equal(related[0].document.sourceId, '2');
+  assert.ok(related.every(({ document }) => document.sourceId !== '1'));
+
+  const warm = new CatalogTagIndex();
+  assert.equal(await warm.refresh(store, embed, signal), true);
+  assert.equal(requests, 1);
+
+  await store.upsert({ ...target, voteAverage: 5 }, synopsis);
+  const filtered = await index.search(
+    store,
+    { vector: query },
+    { minRating: 7 }
+  );
+  assert.ok(filtered.every(({ document }) => document.sourceId !== '2'));
+});
+
+it('keeps new labels from a canceled build invisible until refresh resumes', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await store.upsert(film('1', { keywords: ['curling'] }), quantize([1, 0]));
+  const index = new CatalogTagIndex();
+  const canceled = new AbortController();
+  const pending = index.refresh(
+    store,
+    async () => {
+      canceled.abort();
+      return [[1, 0]];
+    },
+    canceled.signal
+  );
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(index.ready, false);
+  const signal = new AbortController().signal;
+  assert.deepEqual(await store.catalogTagEmbeddings(signal), new Map());
+  assert.equal(await index.refresh(store, async () => [[1, 0]], signal), true);
+  assert.equal(index.ready, true);
+});

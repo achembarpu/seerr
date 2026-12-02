@@ -74,6 +74,7 @@ CLANG_MODULE_CACHE_PATH="$work/swift-cache" swiftc -target arm64-apple-macos13.5
   native/macos/Seerr.swift -o "$app/Contents/MacOS/Seerr"
 cp "$work/node-v$node_version-darwin-arm64/bin/node" "$resources/runtime/node"
 cp "$llama" "$resources/runtime/llama-server"
+bash scripts/bundle-macos-decision.sh "$resources/runtime/decision"
 
 # Use the pinned sqlite3 package's headers. The macOS SDK's headers disable
 # dynamic extension declarations for its separate system SQLite build.

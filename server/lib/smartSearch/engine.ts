@@ -37,13 +37,6 @@ const embeddingModel = {
   repository: 'hotchpotch/bekko-embedding-v1-a8m-GGUF',
   revision: '4acacdea60b9393ae247a6ebf5b5707938c9755b',
 };
-const queryModel = {
-  name: 'Qwen3.5-4B-UD-IQ3_XXS.gguf',
-  hash: '00aab66a2359a9afc52f0ab757e61f9be1656e6fcaba8468bd95579a8b2cbc40',
-  bytes: 1949047968,
-  repository: 'unsloth/Qwen3.5-4B-GGUF',
-  revision: 'e87f176479d0855a907a41277aca2f8ee7a09523',
-};
 async function checksum(
   filename: string,
   signal: AbortSignal
@@ -81,11 +74,11 @@ async function freePort(): Promise<number> {
 }
 
 /** Manages the bundled inference process; model weights are downloaded on opt-in. */
-abstract class InferenceRuntime {
+export class EmbeddingEngine {
   private process?: ChildProcess;
   private starting?: Promise<void>;
-  protected baseUrl = '';
-  protected externalKey?: string;
+  private baseUrl = '';
+  private externalKey?: string;
   private verifiedWeights?: string;
   get externalAvailable(): boolean {
     return (
@@ -93,21 +86,15 @@ abstract class InferenceRuntime {
     );
   }
   // Do not pass local inference traffic through the configured outbound proxy.
-  protected readonly local = axios.create({ proxy: false });
-  protected readonly key = randomBytes(24).toString('hex');
+  private readonly local = axios.create({ proxy: false });
+  private readonly key = randomBytes(24).toString('hex');
   devices: InferenceDevice[] = [];
   activeDevice?: string;
   deviceWarning?: string;
-  constructor(
-    private readonly configuredDevice: () => string,
-    private readonly embedding: boolean
-  ) {}
-  private get weights() {
-    return this.embedding ? embeddingModel : queryModel;
-  }
+  constructor(private readonly configuredDevice: () => string = () => 'auto') {}
   downloadBytes = 0;
   get downloadTotal(): number {
-    return this.weights.bytes;
+    return embeddingModel.bytes;
   }
   phase: 'idle' | 'downloading' | 'starting' | 'ready' = 'idle';
 
@@ -131,7 +118,7 @@ abstract class InferenceRuntime {
   private async model(signal: AbortSignal): Promise<string> {
     const directory = path.join(appDataPath(), 'models');
     await mkdir(directory, { recursive: true });
-    const { name, hash, repository, revision } = this.weights;
+    const { name, hash, repository, revision } = embeddingModel;
     const filename = path.join(directory, name);
     const verified = await this.verifyWeights(filename, hash, signal);
     if (verified) {
@@ -181,10 +168,7 @@ abstract class InferenceRuntime {
   }
 
   private async launch(signal: AbortSignal): Promise<void> {
-    const configured = this.configuredDevice();
-    const selection =
-      (!this.embedding && configured === 'external' ? 'auto' : configured) ||
-      'auto';
+    const selection = this.configuredDevice() || 'auto';
     if (selection === 'external') {
       this.phase = 'starting';
       await this.connectExternal(signal);
@@ -269,7 +253,7 @@ abstract class InferenceRuntime {
     this.externalKey = key;
     this.phase = 'ready';
     try {
-      await this.verifyRuntime?.();
+      await this.embed(['test']);
       signal.throwIfAborted();
       this.activeDevice = 'external';
     } catch (error) {
@@ -292,22 +276,16 @@ abstract class InferenceRuntime {
       [
         '--model',
         modelPath,
-        ...(this.embedding
-          ? [
-              '--embedding',
-              '--pooling',
-              'mean',
-              '--ctx-size',
-              metal ? '2048' : '512',
-              '--threads',
-              '2',
-              '--parallel',
-              metal ? '4' : '1',
-              ...(metal
-                ? ['--batch-size', '1024', '--ubatch-size', '1024']
-                : []),
-            ]
-          : ['--ctx-size', '2048', '--threads', '4', '--parallel', '1']),
+        '--embedding',
+        '--pooling',
+        'mean',
+        '--ctx-size',
+        metal ? '2048' : '512',
+        '--threads',
+        '2',
+        '--parallel',
+        metal ? '4' : '1',
+        ...(metal ? ['--batch-size', '1024', '--ubatch-size', '1024'] : []),
         '--host',
         '127.0.0.1',
         '--port',
@@ -362,7 +340,7 @@ abstract class InferenceRuntime {
           continue;
         }
         this.phase = 'ready';
-        await this.verifyRuntime?.();
+        await this.embed(['test']);
         signal.throwIfAborted();
         this.activeDevice = device ?? 'cpu';
         return;
@@ -376,8 +354,6 @@ abstract class InferenceRuntime {
     }
   }
 
-  protected verifyRuntime?(): Promise<void>;
-
   stop(): void {
     this.process?.kill();
     this.process = undefined;
@@ -385,17 +361,6 @@ abstract class InferenceRuntime {
     this.activeDevice = undefined;
     this.phase = 'idle';
   }
-}
-
-export class EmbeddingEngine extends InferenceRuntime {
-  constructor(configuredDevice: () => string = () => 'auto') {
-    super(configuredDevice, true);
-  }
-
-  protected async verifyRuntime(): Promise<void> {
-    await this.embed(['test']);
-  }
-
   async embed(
     texts: string[],
     signal?: AbortSignal,
@@ -473,29 +438,5 @@ export class EmbeddingEngine extends InferenceRuntime {
     )
       throw new Error('Invalid embedding response');
     return data;
-  }
-}
-
-export class QueryEngine extends InferenceRuntime {
-  constructor(configuredDevice: () => string) {
-    super(configuredDevice, false);
-  }
-
-  async complete(
-    body: object,
-    signal: AbortSignal
-  ): Promise<string | undefined> {
-    if (this.phase !== 'ready') return undefined;
-    const { data } = await this.local.post<{
-      choices?: { finish_reason?: string; message?: { content?: string } }[];
-    }>(`${this.baseUrl}/v1/chat/completions`, body, {
-      signal,
-      timeout: 2000,
-      headers: { Authorization: `Bearer ${this.key}` },
-    });
-    const output = data.choices?.[0];
-    return output?.finish_reason === 'stop'
-      ? output.message?.content
-      : undefined;
   }
 }
