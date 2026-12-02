@@ -38,17 +38,11 @@ const embeddingModel = {
   revision: '4acacdea60b9393ae247a6ebf5b5707938c9755b',
 };
 const queryModel = {
-  name: 'Qwen3.5-4B-Q3_K_M.gguf',
-  hash: 'd6981ab4d77ba712b48ef69d69042d75b5e39b9dce5fb5a5b054fd08e06afb95',
-  bytes: 2293388448,
-  repository: 'unsloth/Qwen3.5-4B-GGUF',
-  revision: 'e87f176479d0855a907a41277aca2f8ee7a09523',
-};
-const lowMemoryQueryModel = {
-  ...queryModel,
   name: 'Qwen3.5-4B-UD-IQ3_XXS.gguf',
   hash: '00aab66a2359a9afc52f0ab757e61f9be1656e6fcaba8468bd95579a8b2cbc40',
   bytes: 1949047968,
+  repository: 'unsloth/Qwen3.5-4B-GGUF',
+  revision: 'e87f176479d0855a907a41277aca2f8ee7a09523',
 };
 async function checksum(
   filename: string,
@@ -108,13 +102,8 @@ abstract class InferenceRuntime {
     private readonly configuredDevice: () => string,
     private readonly embedding: boolean
   ) {}
-  private readonly queryWeights =
-    process.env.SEERR_QUERY_MODEL === 'low-memory'
-      ? lowMemoryQueryModel
-      : queryModel;
-
   private get weights() {
-    return this.embedding ? embeddingModel : this.queryWeights;
+    return this.embedding ? embeddingModel : queryModel;
   }
   downloadBytes = 0;
   get downloadTotal(): number {

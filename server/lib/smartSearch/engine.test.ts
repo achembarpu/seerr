@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it, mock } from 'node:test';
 import os from 'os';
 import path from 'path';
-import { EmbeddingEngine, QueryEngine, parseDevices } from './engine';
+import { EmbeddingEngine, parseDevices } from './engine';
 
 it('checks model weights again when the file changes before a restart', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'smart-weights-'));
@@ -30,22 +30,6 @@ it('checks model weights again when the file changes before a restart', async ()
     assert.equal(await engine.verifyWeights(filename, expected, signal), false);
   } finally {
     await rm(directory, { recursive: true, force: true });
-  }
-});
-
-it('selects one local query model profile independently of the embedding weights', () => {
-  const prior = process.env.SEERR_QUERY_MODEL;
-  try {
-    delete process.env.SEERR_QUERY_MODEL;
-    const normal = new QueryEngine(() => 'auto');
-    process.env.SEERR_QUERY_MODEL = 'low-memory';
-    const compact = new QueryEngine(() => 'auto');
-    assert.equal(normal.downloadTotal, 2293388448);
-    assert.equal(compact.downloadTotal, 1949047968);
-    assert.equal(new EmbeddingEngine().downloadTotal, 118639520);
-  } finally {
-    if (prior === undefined) delete process.env.SEERR_QUERY_MODEL;
-    else process.env.SEERR_QUERY_MODEL = prior;
   }
 });
 
