@@ -10,39 +10,41 @@ export const inferSearchIntent = (query: string) => {
     return {};
 
   if (
-    /^(?:心温まる|ほのぼの(?:した|とした)?|癒される|家族で(?:見|観)る)\s*アニメ映画[。！？]?$/u.test(
+    /^(?:\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\s)*アニメ映画[。！？]?$/u.test(
       text
     )
-  )
+  ) {
     return { mediaType: 'movie', genre: 16 } as const;
-
-  const descriptors =
-    '(?:cozy|cosy|comforting|heartwarming|wholesome|gentle|relaxing|animated|animation|family|fantasy|funny|romantic|comedy|documentary|adventure)';
-  const prefix = `(?:${descriptors}\\s+)*`;
-  const pattern = new RegExp(
-    `^(?:a |an |some )?(${prefix})(movies?|films?|tv shows?|television shows?|series)(?:\\s+(?:about|with|for|set in)\\b.*)?[.!?]?$`,
-    'u'
-  );
-  const match = pattern.exec(text);
-  if (!match) {
-    // Documentary is a genre for both movies and TV. A topic or an explicit
-    // request distinguishes it from a bare title or lookup term.
-    if (
-      !/\b(?:and|or)\b/u.test(text) &&
-      /^(?:(?:a |some )?documentar(?:y|ies) (?:about|on) .+|[\p{L}\p{M}][\p{L}\p{M}\s-]+ documentar(?:y|ies))[.!?]?$/u.test(
-        text
-      )
-    )
-      return { genre: 99 } as const;
-    return {};
   }
-  const mediaType = /^(?:movie|film)/u.test(match[2]) ? 'movie' : 'tv';
-  return {
-    mediaType,
-    genre: /\bdocumentary\b/u.test(match[1])
-      ? 99
-      : /\b(?:animated|animation)\b/u.test(match[1])
-        ? 16
-        : undefined,
-  } as const;
+
+  // This fallback only recognizes requested format words. Leave bare singular
+  // phrases ambiguous when they could be a title.
+  const head = text
+    .split(/\s+(?:about|with|for|set in|where|in which)\b/u, 1)[0]
+    .replace(/[.!?]$/u, '');
+  const match =
+    /^(.*?)\b(movies?|films?|tv shows?|television shows?|series)$/u.exec(head);
+  const qualifiers = /\b(?:animated|animation|documentary|feature)\b/u;
+  if (match) {
+    const [, prefix, format] = match;
+    const requestedFormat =
+      !prefix ||
+      /^(?:a |an |some )/u.test(prefix) ||
+      qualifiers.test(prefix) ||
+      (/s$/u.test(format) && format !== 'series') ||
+      /^(?:tv|television) /u.test(format);
+    if (!requestedFormat || /\b(?:and|or)\b/u.test(prefix)) return {};
+    return {
+      mediaType: /^(?:movie|film)/u.test(format) ? 'movie' : 'tv',
+      genre: /\bdocumentary\b/u.test(prefix)
+        ? 99
+        : /\b(?:animated|animation)\b/u.test(prefix)
+          ? 16
+          : undefined,
+    } as const;
+  }
+
+  if (/\bdocumentar(?:y|ies)$/u.test(head) && !/\b(?:and|or)\b/u.test(head))
+    return { genre: 99 } as const;
+  return {};
 };

@@ -1,6 +1,4 @@
-import { normalizeTitle as normalizeCatalogTitle } from '@server/lib/searchIndex/ranking';
 import type { CatalogRecommendation } from './catalogRecommendations';
-import { timeLoopTag } from './plotConcepts';
 import type { SmartMatch } from './store';
 import type { RelatedDocument, SmartDocument, SmartMediaType } from './types';
 import { prepareCosine } from './vectors';
@@ -509,15 +507,8 @@ function scoreRecommendationPools(
             : 0;
         const fit = seed ? storyPrior(seed.document, document) : 0;
         const threshold = Math.max(0.24, (neighborhood ?? 0.45) - 0.21);
-        // A shared time loop is stronger plot evidence than an overlapping
-        // setting. Require some synopsis similarity even for an exact tag.
-        const sharedPremise = theme?.topics?.some(
-          (topic) => normalizeCatalogTitle(topic) === timeLoopTag
-        );
         const tagSupport =
-          theme &&
-          semantic !== undefined &&
-          semantic >= (sharedPremise ? Math.min(0.25, threshold) : threshold)
+          theme && semantic !== undefined && semantic >= threshold
             ? theme.score * (fit < -0.045 ? 0.4 : 1)
             : 0;
         // Indirect links need content verification. A direct public link is
@@ -616,12 +607,9 @@ function scoreRecommendationPools(
             (adaptationOnly ? 0.06 : 0.18) * tagSupport +
               0.2 * Math.sqrt(tagSupport) * specificity
           );
-        const premiseBonus =
-          sharedPremise && tagSupport && fit >= -0.045 ? 0.14 : 0;
         const detail =
           Math.max(plotBonus, topicBonus) +
-          0.25 * Math.min(plotBonus, topicBonus) +
-          premiseBonus;
+          0.25 * Math.min(plotBonus, topicBonus);
         // In a story-similarity list, broad synopsis overlap and a public
         // recommendation should not add up to a verified premise by themselves.
         const contextualOverlap =

@@ -23,10 +23,13 @@ it('extracts format and animation from descriptive discovery requests', () => {
     mediaType: 'movie',
     genre: undefined,
   });
-  assert.deepEqual(inferSearchIntent('romantic comedy movie'), {
-    mediaType: 'movie',
-    genre: undefined,
-  });
+  assert.deepEqual(
+    inferSearchIntent('a low budget movie where two friends get lost'),
+    {
+      mediaType: 'movie',
+      genre: undefined,
+    }
+  );
   assert.deepEqual(inferSearchIntent('space exploration documentary'), {
     genre: 99,
   });

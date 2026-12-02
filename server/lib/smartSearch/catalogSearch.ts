@@ -1,9 +1,7 @@
 import { normalizeTitle } from '@server/lib/searchIndex/ranking';
-import { asksForTimeLoop, timeLoopTag } from './plotConcepts';
 import { asksForShortFilms } from './shortFilmQuery';
 import {
   catalogTagKey,
-  plotSearchWords,
   searchAudienceBonus,
   type SmartMatch,
   type SmartStore,
@@ -11,95 +9,13 @@ import {
 import type { SmartDocument, SmartFilters } from './types';
 import { prepareCosine } from './vectors';
 
-const catalogFormats =
-  /^(?:movies?|films?|shows?|series|animated|animation|shorts?|documentar(?:y|ies)|cortometrajes?|animados?)$/iu;
-const cozyMood =
-  /\b(?:cozy|cosy|comforting|heartwarming|wholesome|gentle)\b|心温まる|ほのぼの/iu;
-const cozyTags = [
-  'whimsical',
-  'gentle',
-  'comforting',
-  'heartwarming',
-  'wholesome',
-  'feel good',
-  'lighthearted',
-  'good feeling',
-  'nostalgic',
-  'cozy',
-  'calm',
-  'warm',
-  'slice of life',
-];
-const cozyTagKeys = new Set(cozyTags.map(catalogTagKey));
-const everydayTags = [
-  'everydaylife',
-  'sliceoflife',
-  'ruralarea',
-  'seasidetown',
-  'smalltown',
-  'rurallife',
-  'countryside',
-];
-const intenseTags = [
-  'intense',
-  'suspenseful',
-  'frightening',
-  'violent',
-  'gruesome',
-  'battle',
-  'combat',
-  'revenge',
-];
-const intenseGenres = [28, 53, 27, 80]; // Action, Thriller, Horror, Crime
-const cozyDescriptors =
-  /^(?:cozy|cosy|comforting|heartwarming|wholesome|gentle|family|fantasy|funny|comedy|anime)$/iu;
-const japaneseCozyMovie =
-  /^(?:心温まる|ほのぼの(?:した|とした)?)\s*アニメ映画[。！？]?$/u;
-const timeLoopKey = catalogTagKey(timeLoopTag);
-const romanticComedyTags = ['romantic comedy', 'romcom', 'rom com'];
-const romanticComedyOnly =
-  /^(?:(?:a|some) )?(?:romantic comed(?:y|ies)|rom[- ]?coms?)(?: (?:films?|movies?))?[.!?]*$/iu;
-
 export function catalogSearchQuery(query: string, filters: SmartFilters) {
   const wantsShorts = asksForShortFilms(query);
-  const wantsRomanticComedy = romanticComedyOnly.test(query);
-  const wantsCozy =
-    cozyMood.test(query) &&
-    !/\b(?:not|without|exclude|except|no)\b|(?:除く|以外|なし|抜き)/iu.test(
-      query
-    );
-  const eligible = { ...filters };
-  if (wantsShorts) {
-    eligible.mediaType ??= 'movie';
-    if (/animated|animados|アニメ/iu.test(query)) eligible.genre ??= 16;
-  }
-  if (wantsRomanticComedy) {
-    eligible.mediaType ??= 'movie';
-    eligible.genre ??= 10749;
-  }
-  const terms = plotSearchWords(query).filter(
-    (term) => !catalogFormats.test(term)
-  );
-  const wantsLoop = asksForTimeLoop(query);
   return {
-    filters: eligible,
+    filters: wantsShorts
+      ? { ...filters, mediaType: filters.mediaType ?? ('movie' as const) }
+      : filters,
     wantsShorts,
-    genreOnly:
-      wantsRomanticComedy &&
-      eligible.mediaType === 'movie' &&
-      eligible.genre === 10749,
-    terms: terms.join(' '),
-    tags: [...(wantsCozy ? cozyTags : []), ...(wantsLoop ? [timeLoopTag] : [])],
-    cozyMovie:
-      wantsCozy &&
-      !wantsShorts &&
-      eligible.mediaType === 'movie' &&
-      (terms.every((term) => cozyDescriptors.test(term)) ||
-        japaneseCozyMovie.test(query)),
-    embeddingQuery:
-      wantsShorts && wantsCozy && eligible.genre === 16
-        ? `${query}. A warm, gentle story of kindness and friendship.`
-        : query,
   };
 }
 
@@ -141,33 +57,6 @@ export function exactCatalogTitle(
 const key = (d: SmartDocument) =>
   JSON.stringify([d.source, d.mediaType, d.sourceId]);
 
-export function rankRomanticComedies(
-  tagged: SmartMatch[],
-  popular: SmartDocument[]
-): SmartMatch[] {
-  const taggedById = new Map(tagged.map((item) => [key(item.document), item]));
-  const documents = new Map(
-    [...popular, ...tagged.map(({ document }) => document)].map((d) => [
-      key(d),
-      d,
-    ])
-  );
-  return [...documents.values()]
-    .filter((d) => d.genreIds.includes(35))
-    .map((document) => {
-      const match = taggedById.get(key(document));
-      const { voteAverage, voteCount } = document;
-      return {
-        document,
-        methods: match?.methods,
-        score:
-          ((voteAverage - 5) * voteCount) / (voteCount + 90) +
-          (match ? 1.4 : 0),
-      };
-    })
-    .sort((a, b) => b.score - a.score);
-}
-
 type Candidate = {
   document: SmartDocument;
   methods: NonNullable<SmartMatch['methods']>;
@@ -184,7 +73,6 @@ export async function rankCatalogMatches(
     dense,
     lexical,
     tags,
-    suggestedTags,
     shortTags,
     remote,
   }: {
@@ -192,7 +80,6 @@ export async function rankCatalogMatches(
     dense: SmartMatch[];
     lexical: SmartMatch[];
     tags: SmartMatch[];
-    suggestedTags: SmartMatch[];
     shortTags: SmartMatch[];
     remote: SmartMatch[];
   },
@@ -223,7 +110,6 @@ export async function rankCatalogMatches(
   add(dense, 'similarity', 'semantic');
   add(lexical, 'text', 'lexical');
   add(tags, 'tags', 'tmdb-keyword');
-  add(suggestedTags, 'tags', 'tmdb-keyword');
   add(shortTags, undefined, 'tmdb-keyword');
   add(remote, 'tags', 'tmdb-keyword');
   const items = [...candidates.values()];
@@ -264,65 +150,22 @@ export async function rankCatalogMatches(
     .catch(() => undefined);
   signal?.throwIfAborted();
 
-  const requestedTags = new Set(intent.tags.map(catalogTagKey));
-  const candidatesWithFormat = items.flatMap(
-    ({ document, methods, similarity, text, tags }) => {
+  return items
+    .flatMap(({ document, methods, similarity, text, tags }) => {
       const exact = exactCatalogTitle(query, document);
-      const catalogTags = new Map(
-        document.keywords?.map((tag) => [catalogTagKey(tag), tag])
+      const short = isShort(
+        document,
+        new Map(document.keywords?.map((tag) => [catalogTagKey(tag), tag]))
       );
-      const short = isShort(document, catalogTags);
       if (intent.wantsShorts && !short && !exact) return [];
-      if (intent.genreOnly && !document.genreIds.includes(35)) return [];
-      const supported = [...requestedTags].filter((tag) =>
-        catalogTags.has(tag)
-      );
-      const moodCount = supported.filter((tag) => cozyTagKeys.has(tag)).length;
-      const cozyMovie = intent.cozyMovie;
-      // A bare mood request has little plot text to compare. Require some
-      // mood evidence before treating an ordinary setting as corroboration.
-      const everyday =
-        cozyMovie &&
-        moodCount > 0 &&
-        everydayTags.some((tag) => catalogTags.has(tag));
-      const intense =
-        cozyMovie &&
-        (intenseGenres.some((genre) => document.genreIds.includes(genre)) ||
-          intenseTags.some((tag) => catalogTags.has(tag)));
-      const moodScore = cozyMovie
-        ? (moodCount > 0 ? 0.13 : 0) +
-          (moodCount > 1 ? 0.085 : 0) +
-          (moodCount > 2 ? 0.048 : 0)
-        : 0.07 * Math.min(3, moodCount);
       const score =
-        (similarity ?? 0) * (cozyMovie ? 0.62 : 1) +
+        (similarity ?? 0) +
         0.055 * (text ?? 0) +
         0.05 * (tags ?? 0) +
-        searchAudienceBonus(document.voteCount) +
-        moodScore +
-        (supported.includes(timeLoopKey) ? 0.21 : 0) +
-        (everyday ? 0.078 : 0) -
-        (intense ? 0.075 : 0) -
+        searchAudienceBonus(document.voteCount) -
         (short && !intent.wantsShorts && !exact ? 0.1 : 0);
-      if (supported.length && !methods.includes('tmdb-keyword'))
-        methods.push('tmdb-keyword');
-      return {
-        document,
-        methods,
-        score,
-        exact,
-        topics: supported.slice(0, 3).map((tag) => catalogTags.get(tag)!),
-      };
-    }
-  );
-  return candidatesWithFormat
+      return [{ document, methods, score, exact }];
+    })
     .sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score)
-    .map(({ document, methods, score, topics }) => ({
-      document,
-      methods,
-      score,
-      topics,
-    }));
+    .map(({ document, methods, score }) => ({ document, methods, score }));
 }
-
-export { romanticComedyTags };

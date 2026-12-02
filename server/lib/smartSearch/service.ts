@@ -11,12 +11,7 @@ import {
   readCatalogRecommendationsForTitles,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
-import {
-  catalogSearchQuery,
-  rankCatalogMatches,
-  rankRomanticComedies,
-  romanticComedyTags,
-} from './catalogSearch';
+import { catalogSearchQuery, rankCatalogMatches } from './catalogSearch';
 import { EmbeddingEngine } from './engine';
 import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
@@ -1232,7 +1227,7 @@ export class SmartSearchService {
     const intent = catalogSearchQuery(query, filters);
     const constraints = intent.filters;
     try {
-      if (store && !intent.genreOnly) {
+      if (store) {
         const document = await store
           .findExactTitle?.(query, filters, signal)
           .catch(() => undefined);
@@ -1248,24 +1243,12 @@ export class SmartSearchService {
           ];
         }
       }
-      if (store && intent.genreOnly) {
-        const matches = await this.searchRomanticComedies(
-          store,
-          constraints,
-          signal
-        );
-        if (matches.length) {
-          this.retrievalWarning = undefined;
-          return matches.slice(0, searchShortlistSize);
-        }
-      }
-
       const semantic = (async () => {
         if (!store) return { vector: undefined, dense: [] };
         await withDeadline(this.startEngine(), 2000);
         signal?.throwIfAborted();
         const [embedding] = await this.engine.embed(
-          [intent.embeddingQuery.replace(/\s+/gu, ' ').trim()],
+          [query.replace(/\s+/gu, ' ').trim()],
           signal ?? AbortSignal.timeout(3000),
           3000
         );
@@ -1276,22 +1259,18 @@ export class SmartSearchService {
         };
       })();
       const pendingSemantic = Promise.allSettled([semantic]);
-      const [lexical, tags, suggestedTags, shortTags] =
-        await Promise.allSettled([
-          store?.searchLexical(intent.terms, constraints, 100, signal) ?? [],
-          store?.searchKeywords(intent.terms, constraints, 100, signal) ?? [],
-          intent.tags.length
-            ? (store?.searchCatalogTags(intent.tags, constraints, signal) ?? [])
-            : [],
-          intent.wantsShorts
-            ? (store?.searchCatalogTags(
-                ['short film'],
-                constraints,
-                signal,
-                250
-              ) ?? [])
-            : [],
-        ]);
+      const [lexical, tags, shortTags] = await Promise.allSettled([
+        store?.searchLexical(query, constraints, 100, signal) ?? [],
+        store?.searchKeywords(query, constraints, 100, signal) ?? [],
+        intent.wantsShorts
+          ? (store?.searchCatalogTags(
+              ['short film'],
+              constraints,
+              signal,
+              250
+            ) ?? [])
+          : [],
+      ]);
       signal?.throwIfAborted();
       const available = (result: PromiseSettledResult<SmartMatch[]>) =>
         result.status === 'fulfilled' ? result.value : [];
@@ -1327,7 +1306,7 @@ export class SmartSearchService {
       this.retrievalWarning =
         !store ||
         failed ||
-        [embedded, lexical, tags, suggestedTags, shortTags].some(
+        [embedded, lexical, tags, shortTags].some(
           (result) => result.status === 'rejected'
         )
           ? 'Some search sources are unavailable; showing available results.'
@@ -1340,7 +1319,6 @@ export class SmartSearchService {
           dense,
           lexical: available(lexical),
           tags: available(tags),
-          suggestedTags: available(suggestedTags),
           shortTags: available(shortTags),
           remote: documents
             .filter((document) => matchesFilters(document, constraints))
@@ -1353,21 +1331,6 @@ export class SmartSearchService {
     } finally {
       this.unloadWhenIdle();
     }
-  }
-
-  private async searchRomanticComedies(
-    store: SmartStore,
-    filters: SmartFilters,
-    signal?: AbortSignal
-  ) {
-    const [tagged, popular] = await Promise.all([
-      store
-        .searchCatalogTags(romanticComedyTags, filters, signal)
-        .catch(() => []),
-      store.catalogDiscoveryCandidates(this.source.id, filters).catch(() => []),
-    ]);
-    signal?.throwIfAborted();
-    return rankRomanticComedies(tagged, popular);
   }
 
   private startSearchFallback(

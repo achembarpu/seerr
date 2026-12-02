@@ -4,7 +4,6 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
-import { asksForTimeLoop } from './plotConcepts';
 import { SmartSearchService } from './service';
 import { asksForShortFilms } from './shortFilmQuery';
 import { SmartStore } from './store';
@@ -30,19 +29,6 @@ const movie = (
   ...fields,
 });
 
-it('recognizes recurring days in both languages and respects explicit exclusions', () => {
-  assert.equal(
-    asksForTimeLoop('un film où une femme revit la même journée après sa mort'),
-    true
-  );
-  assert.equal(
-    asksForTimeLoop('a movie where the same day repeats after waking up'),
-    true
-  );
-  assert.equal(asksForTimeLoop('un film sans boucle temporelle'), false);
-  assert.equal(asksForTimeLoop('les deux reviennent le même jour'), false);
-});
-
 it('distinguishes short-film format from a feature about short films', () => {
   assert.equal(
     asksForShortFilms('feature films about making short films'),
@@ -55,69 +41,22 @@ it('distinguishes short-film format from a feature about short films', () => {
   assert.equal(asksForShortFilms('cortometrajes animados sobre amistad'), true);
 });
 
-it('uses authoritative mood tags even when the synopsis and vectors are identical', async () => {
+it('uses real keyword sidecars and respects an explicit genre filter', async () => {
   await withCatalog(async (service, store) => {
-    await store.upsert(movie(1), quantize([1, 0]));
-    await store.upsert(movie(2), quantize([1, 0]));
-    await store.setKeywords('tmdb', 'movie', '2', ['light-hearted', 'gentle']);
-    const results = await service.search('cozy animated movie', {
-      mediaType: 'movie',
-      genre: 16,
-    });
+    await store.upsertBatch([
+      { document: movie(1), vector: quantize([1, 0]) },
+      { document: movie(2), vector: quantize([1, 0]) },
+      { document: movie(3, { genreIds: [28] }), vector: quantize([1, 0]) },
+    ]);
+    await store.setKeywords('tmdb', 'movie', '2', ['night market']);
+    await store.setKeywords('tmdb', 'movie', '3', ['night market']);
+    const results = await service.search('night market', { genre: 16 });
     assert.equal(results[0].document.sourceId, '2');
     assert.ok(results[0].methods?.includes('tmdb-keyword'));
-  });
-});
-
-it('uses corroborating mood and setting tags for broad comfort films', async () => {
-  await withCatalog(async (service, store) => {
-    await store.upsertBatch([
-      {
-        document: movie(1, {
-          genreIds: [16, 28],
-          keywords: ['whimsical', 'calm', 'intense'],
-        }),
-        vector: quantize([1, 0]),
-      },
-      {
-        document: movie(2, {
-          keywords: ['whimsical', 'nostalgic', 'rural area'],
-        }),
-        vector: quantize([0.98, 0.2]),
-      },
-    ]);
-    const results = await service.search('cozy animated movie', {
-      mediaType: 'movie',
-      genre: 16,
-    });
-    assert.equal(results[0].document.sourceId, '2');
-    assert.ok(results[0].topics?.includes('whimsical'));
-  });
-});
-
-it('matches a French repeated-day request to the actual time loop tag', async () => {
-  await withCatalog(async (service, store) => {
-    await store.upsertBatch([
-      {
-        document: movie(1, { keywords: ['time travel', 'loop'] }),
-        vector: quantize([1, 0]),
-      },
-      { document: movie(2), vector: quantize([0.94, 0.34]) },
-      {
-        document: movie(3, { keywords: ['time loop'], year: 2005 }),
-        vector: quantize([1, 0]),
-      },
-    ]);
-    await store.setKeywords('tmdb', 'movie', '2', ['time loop']);
-    const results = await service.search(
-      'un film où le même jour recommence sans cesse',
-      { mediaType: 'movie', yearFrom: 2010 }
+    assert.equal(
+      results.some(({ document }) => document.sourceId === '3'),
+      false
     );
-    assert.deepEqual(
-      results.map(({ document }) => document.sourceId),
-      ['2', '1']
-    );
-    assert.deepEqual(results[0].topics, ['time loop']);
   });
 });
 
@@ -140,36 +79,6 @@ it('returns only supported shorts for a short-film request', async () => {
       .map(({ document }) => document.sourceId)
       .sort();
     assert.deepEqual(ids, ['2', '4']);
-  });
-});
-
-it('uses romance and comedy metadata together and keeps explicit filters', async () => {
-  await withCatalog(async (service, store) => {
-    await store.upsertBatch([
-      {
-        document: movie(1, { genreIds: [12, 35, 10751], voteCount: 9999 }),
-        vector: quantize([1, 0]),
-      },
-      {
-        document: movie(2, {
-          genreIds: [35, 10749],
-          keywords: ['romantic comedy'],
-        }),
-        vector: quantize([0, 1]),
-      },
-      {
-        document: movie(3, { genreIds: [35, 10749], year: 2011 }),
-        vector: quantize([1, 0]),
-      },
-      { document: movie(4, { genreIds: [10749] }), vector: quantize([1, 0]) },
-    ]);
-    const results = await service.search('romantic comedy movie', {
-      yearFrom: 2015,
-    });
-    assert.deepEqual(
-      results.map(({ document }) => document.sourceId),
-      ['2']
-    );
   });
 });
 
