@@ -214,7 +214,7 @@ export type TmdbMovieSearchDetails = Pick<
 >;
 
 export type TmdbSmartMovieDetails = TmdbMovieSearchDetails &
-  Partial<Pick<TmdbMovieDetails, 'keywords'>>;
+  Partial<Pick<TmdbMovieDetails, 'keywords' | 'runtime'>>;
 
 export type TmdbMovieRequestDetails = Pick<
   TmdbMovieDetails,

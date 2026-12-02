@@ -43,6 +43,8 @@ const ignoredKeywordTerms = new Set([
   'looking',
 ]);
 
+type MovieMetadata = { keywords?: string[]; runtime?: number };
+
 export class TmdbMetadataSource implements MetadataSource {
   readonly id = 'tmdb';
   constructor(
@@ -53,7 +55,7 @@ export class TmdbMetadataSource implements MetadataSource {
   private document(
     item: TmdbMovieResult | TmdbTvResult,
     mediaType: SmartMediaType,
-    keywords?: string[],
+    { keywords, runtime }: MovieMetadata = {},
     allowMissingOverview = false
   ): SmartDocument | undefined {
     if (
@@ -77,6 +79,7 @@ export class TmdbMetadataSource implements MetadataSource {
         ) || null,
       genreIds: item.genre_ids ?? [],
       ...(keywords !== undefined && { keywords }),
+      ...(runtime !== undefined && runtime > 0 && { runtime }),
       voteAverage: item.vote_average ?? 0,
       voteCount: item.vote_count ?? 0,
       popularity: item.popularity ?? 0,
@@ -94,7 +97,7 @@ export class TmdbMetadataSource implements MetadataSource {
     id: number,
     language: string,
     signal?: AbortSignal
-  ): Promise<{ item: TmdbMovieResult | TmdbTvResult; keywords?: string[] }> {
+  ): Promise<{ item: TmdbMovieResult | TmdbTvResult } & MovieMetadata> {
     if (mediaType === 'movie') {
       const details = await this.tmdb.getSmartMovieDetails(
         id,
@@ -104,6 +107,7 @@ export class TmdbMetadataSource implements MetadataSource {
       return {
         item: mapMovieDetailsToResult(details),
         keywords: keywordNames(details.keywords?.keywords),
+        runtime: details.runtime,
       };
     }
     const details = await this.tmdb.getSmartTvDetails(id, language, signal);
@@ -149,7 +153,7 @@ export class TmdbMetadataSource implements MetadataSource {
     signal?: AbortSignal
   ): Promise<SmartDocument | undefined> {
     const number = Number(id);
-    const { item, keywords } = await this.load(
+    const { item, keywords, runtime } = await this.load(
       mediaType,
       number,
       'en-US',
@@ -171,16 +175,15 @@ export class TmdbMetadataSource implements MetadataSource {
         mediaType,
         signal
       );
-      return this.document(
-        translated,
-        mediaType,
-        keywords ?? localized.keywords
-      );
+      return this.document(translated, mediaType, {
+        keywords: keywords ?? localized.keywords,
+        runtime: runtime || localized.runtime,
+      });
     }
     return this.document(
       await this.translatedOverview(item, mediaType, signal),
       mediaType,
-      keywords
+      { keywords, runtime }
     );
   }
 
@@ -258,7 +261,7 @@ export class TmdbMetadataSource implements MetadataSource {
           existing.providerRanks[method] ??= rank;
           continue;
         }
-        const document = this.document(item, mediaType, undefined, true);
+        const document = this.document(item, mediaType, {}, true);
         if (document)
           documents.set(id, { ...document, providerRanks: { [method]: rank } });
       }
@@ -520,6 +523,7 @@ export class TmdbMetadataSource implements MetadataSource {
           return {
             item: await this.translatedOverview(candidate, mediaType, signal),
             keywords: localized?.keywords,
+            runtime: localized?.runtime,
           };
         })
       );
@@ -532,7 +536,7 @@ export class TmdbMetadataSource implements MetadataSource {
         documents[part[index][0]] = this.document(
           result.value.item,
           mediaType,
-          result.value.keywords
+          result.value
         );
       }
       const remaining = 250 - (performance.now() - started);

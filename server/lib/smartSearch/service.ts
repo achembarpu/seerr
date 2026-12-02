@@ -30,6 +30,7 @@ import {
   type RecommendationPool,
   type RecommendationSeed,
 } from './recommendations';
+import { shortFilmWeight, shortFilmsForSearch } from './shortFilms';
 import {
   SmartStore,
   documentHash,
@@ -1569,10 +1570,9 @@ export class SmartSearchService {
       this.retrievalWarning = String(error);
       return undefined;
     });
+    const descriptive = isDiscoveryQuery(query);
     const discover =
-      store &&
-      getSettings().main.smartSearchDiscovery &&
-      isDiscoveryQuery(query);
+      store && getSettings().main.smartSearchDiscovery && descriptive;
     let provideCandidates: (matches?: SmartMatch[]) => void = () => undefined;
     const discovery = discover
       ? this.discovery.search(
@@ -1583,7 +1583,6 @@ export class SmartSearchService {
             }),
             store,
             filters,
-            source: this.source.id,
             embed: async (phrases, discoverySignal) => {
               await this.startEngine();
               return this.engine.embed(phrases, discoverySignal, 1500);
@@ -1798,29 +1797,53 @@ export class SmartSearchService {
         // The deeper audience-selected candidates are safe to promote only
         // after the reranker has assessed them. Keep the original retrieval
         // order when the model is disabled, busy, starting, or failed.
-        return candidates
+        const firstPage = candidates
           .filter((item) => firstPageKeys.has(matchKey(item)))
           .slice(0, searchShortlistSize);
+        if (!descriptive) return firstPage;
+        const shorts = await shortFilmsForSearch(
+          query,
+          firstPage.map(({ document }) => document),
+          store,
+          signal
+        );
+        if (!shorts.size) return firstPage;
+        return firstPage
+          .map((item) =>
+            shorts.has(item.document)
+              ? { ...item, score: item.score * shortFilmWeight }
+              : item
+          )
+          .sort((a, b) => b.score - a.score);
       }
       // Audience evidence only nudges a relevance ranking; it is capped so
       // unrated and less-known work remains eligible. These scores are ranks,
       // not calibrated probabilities.
+      const shorts = descriptive
+        ? await shortFilmsForSearch(
+            query,
+            reranked.map(({ document }) => document),
+            store,
+            signal
+          )
+        : new Set<SmartDocument>();
       const ranked = reranked
         .map((item, order) => ({
           item,
           order,
           rank:
-            item.score +
-            0.03 *
-              relevanceStrength(item.relevanceScore ?? 0) *
-              Math.min(
-                1,
-                Math.log1p(Math.max(0, item.document.voteCount)) /
-                  Math.log(5001)
-              ) +
-            0.004 *
-              ratingEvidence(item.document) *
-              relevanceStrength(item.relevanceScore ?? 0),
+            (item.score +
+              0.03 *
+                relevanceStrength(item.relevanceScore ?? 0) *
+                Math.min(
+                  1,
+                  Math.log1p(Math.max(0, item.document.voteCount)) /
+                    Math.log(5001)
+                ) +
+              0.004 *
+                ratingEvidence(item.document) *
+                relevanceStrength(item.relevanceScore ?? 0)) *
+            (shorts.has(item.document) ? shortFilmWeight : 1),
         }))
         .sort((a, b) => b.rank - a.rank || a.order - b.order)
         .map(({ item, rank }) => ({ ...item, score: rank }));
