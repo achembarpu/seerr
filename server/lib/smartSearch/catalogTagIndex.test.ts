@@ -70,6 +70,9 @@ it('uses actual sidecar tags for both a query and a seed, independently of plot'
   assert.equal(await index.refresh(store, embed, signal), false);
 
   const query = quantize([1, 0, 0]);
+  const labels = index.labels(query, [], 2);
+  assert.deepEqual(labels, ['gentle', 'whimsical']);
+  labels.pop();
   assert.deepEqual(index.labels(query, [], 2), ['gentle', 'whimsical']);
   const matches = await index.search(
     store,

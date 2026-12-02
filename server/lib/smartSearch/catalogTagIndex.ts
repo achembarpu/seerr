@@ -1,3 +1,4 @@
+import { LRUCache } from 'lru-cache';
 import { performance } from 'node:perf_hooks';
 import { setImmediate } from 'node:timers/promises';
 import {
@@ -7,7 +8,7 @@ import {
   type SmartStore,
 } from './store';
 import type { SmartDocument, SmartFilters } from './types';
-import { prepareCosine, quantize } from './vectors';
+import { quantize } from './vectors';
 
 type CatalogTagTarget =
   | { vector: Buffer; labels?: readonly string[] }
@@ -41,10 +42,15 @@ type CatalogTagHit = Pick<
   'id' | 'source' | 'sourceId' | 'mediaType'
 > & { score: number; relevanceScore: number };
 
+type LabelVector = {
+  values: Int8Array;
+  squaredNorm: number;
+};
+
 type CatalogLabel = {
   name: string;
-  vector: Buffer;
-  context?: Buffer;
+  vector: LabelVector;
+  context?: LabelVector;
   frequency: number;
 };
 
@@ -66,10 +72,20 @@ const titleKey = (
 const signed = (vector: Buffer) =>
   new Int8Array(vector.buffer, vector.byteOffset, vector.byteLength);
 
-function inverseNorm(vector: Int8Array): number {
+function squaredNorm(vector: Int8Array): number {
   let norm = 0;
   for (const component of vector) norm += component * component;
+  return norm;
+}
+
+function inverseNorm(vector: Int8Array): number {
+  const norm = squaredNorm(vector);
   return norm ? 1 / Math.sqrt(norm) : 0;
+}
+
+function labelVector(vector: Buffer): LabelVector {
+  const values = signed(vector);
+  return { values, squaredNorm: squaredNorm(values) };
 }
 
 function queryWeights(vector: Buffer, selected?: Buffer): Float64Array {
@@ -110,8 +126,8 @@ const matchesFilters = (document: CatalogTagDocument, filters: SmartFilters) =>
   (filters.minVotes === undefined || document.voteCount >= filters.minVotes) &&
   (filters.genre === undefined || document.genreIds.includes(filters.genre));
 
-function sumVector(sum: number[], vector: Buffer, weight = 1): void {
-  for (let i = 0; i < vector.length; i++) sum[i] += vector.readInt8(i) * weight;
+function sumVector(sum: number[], vector: Int8Array, weight = 1): void {
+  for (let i = 0; i < vector.length; i++) sum[i] += vector[i] * weight;
 }
 
 function meanTags(
@@ -123,9 +139,9 @@ function meanTags(
   for (const key of keys) {
     const label = labels.get(key);
     if (!label) continue;
-    sum ??= new Array<number>(label.vector.length).fill(0);
+    sum ??= new Array<number>(label.vector.values.length).fill(0);
     const weight = 1 + 0.15 * Math.log10(1 + 3000 / label.frequency);
-    sumVector(sum, label.vector, weight);
+    sumVector(sum, label.vector.values, weight);
   }
   return sum?.some((value) => value !== 0) ? quantize(sum) : undefined;
 }
@@ -136,12 +152,22 @@ function bestLabels(
   limit: number,
   field: 'vector' | 'context'
 ): string[] {
-  const compare = prepareCosine(vector);
+  const query = labelVector(vector);
   const ranked: { name: string; score: number }[] = [];
   for (const label of labels) {
     const candidate = label[field];
     if (!candidate) continue;
-    ranked.push({ name: label.name, score: compare(candidate) });
+    const values = candidate.values;
+    let dot = 0;
+    const scale = query.squaredNorm * candidate.squaredNorm;
+    if (scale && query.values.length === values.length) {
+      for (let i = 0; i < values.length; i++)
+        dot += query.values[i] * values[i];
+    }
+    ranked.push({
+      name: label.name,
+      score: scale ? dot / Math.sqrt(scale) : 0,
+    });
   }
   return ranked
     .sort((a, b) => b.score - a.score)
@@ -156,6 +182,7 @@ export class CatalogTagIndex {
   private revision?: string;
   private nextRefreshAt = 0;
   private pending?: Promise<boolean>;
+  private readonly labelSearches = new LRUCache<string, string[]>({ max: 64 });
 
   get ready(): boolean {
     return !!this.snapshot?.labels.size;
@@ -171,6 +198,7 @@ export class CatalogTagIndex {
     if (this.store !== store) {
       this.store = store;
       this.snapshot = undefined;
+      this.labelSearches.clear();
       this.revision = undefined;
       this.nextRefreshAt = 0;
       this.pending = undefined;
@@ -184,6 +212,7 @@ export class CatalogTagIndex {
         signal.throwIfAborted();
         if (this.pending !== pending) return false;
         this.snapshot = snapshot;
+        this.labelSearches.clear();
         this.revision = revision;
         return true;
       })
@@ -254,7 +283,7 @@ export class CatalogTagIndex {
     const labels = new Map<string, CatalogLabel>();
     for (const [key, term] of vocabulary) {
       const vector = vectors.get(key);
-      if (vector) labels.set(key, { ...term, vector });
+      if (vector) labels.set(key, { ...term, vector: labelVector(vector) });
     }
     const documents: CatalogTagDocument[] = [];
     const vectorsByTitle = new Map<string, Buffer>();
@@ -280,12 +309,13 @@ export class CatalogTagIndex {
       documents.push(document);
       vectorsByTitle.set(titleKey(document), vector);
       if (!synopsis) continue;
+      const synopsisValues = signed(synopsis);
       for (const key of new Set(tags.map(catalogTagKey))) {
         const label = labels.get(key);
         if (
           !label ||
           label.frequency < 2 ||
-          label.vector.length !== synopsis.length
+          label.vector.values.length !== synopsis.length
         )
           continue;
         const context = contexts.get(key) ?? {
@@ -293,7 +323,7 @@ export class CatalogTagIndex {
           count: 0,
         };
         if (context.count >= contextSampleSize) continue;
-        sumVector(context.vector, synopsis);
+        sumVector(context.vector, synopsisValues);
         context.count++;
         contexts.set(key, context);
       }
@@ -301,7 +331,7 @@ export class CatalogTagIndex {
     for (const [key, context] of contexts) {
       const label = labels.get(key);
       if (label && context.vector.some((component) => component !== 0))
-        label.context = quantize(context.vector);
+        label.context = labelVector(quantize(context.vector));
     }
     return { labels, documents, vectorsByTitle };
   }
@@ -313,29 +343,37 @@ export class CatalogTagIndex {
   ): string[] {
     if (!this.snapshot) return [];
     const { labels } = this.snapshot;
+    const parts = fragments.slice(0, 4);
+    const key = JSON.stringify([
+      limit,
+      query.toString('base64'),
+      ...parts.map((part) => part.toString('base64')),
+    ]);
+    const cached = this.labelSearches.get(key);
+    if (cached) return [...cached];
     const nearest = bestLabels(
       labels.values(),
       query,
       Math.max(24, limit),
       'vector'
     );
-    return [
+    const result = [
       ...new Set([
         ...nearest.slice(0, 24),
         ...bestLabels(labels.values(), query, 48, 'context'),
-        ...fragments
-          .slice(0, 4)
-          .flatMap((fragment, index) =>
-            bestLabels(
-              labels.values(),
-              fragment,
-              index === 0 ? 144 : 24,
-              'vector'
-            )
-          ),
+        ...parts.flatMap((fragment, index) =>
+          bestLabels(
+            labels.values(),
+            fragment,
+            index === 0 ? 144 : 24,
+            'vector'
+          )
+        ),
         ...nearest,
       ]),
     ].slice(0, limit);
+    this.labelSearches.set(key, result);
+    return [...result];
   }
 
   async search(
