@@ -5752,7 +5752,7 @@ paths:
           schema: { type: string, enum: ['false'] }
         - in: query
           name: inferGenre
-          description: Set to false to suppress the genre inferred from the query.
+          description: Set to false to skip ranking adjustments for the genre inferred from the query.
           schema: { type: string, enum: ['false'] }
         - in: query
           name: originalLanguage
@@ -5782,7 +5782,6 @@ paths:
                 additionalProperties: true
                 properties:
                   inferredFormat: { type: string, enum: [movie, tv, short] }
-                  inferredGenre: { type: integer }
   /search/smart/recommendations:
     get:
       summary: Recommend media for the current user

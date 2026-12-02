@@ -1,37 +1,15 @@
 import { LRUCache } from 'lru-cache';
-import type { DecisionEngine, DecisionQuestion } from './decisionEngine';
-import type { SearchQuery } from './queryIntent';
+import type { DecisionEngine } from './decisionEngine';
+import {
+  searchTopic,
+  understandSearchQuery,
+  type SearchQuery,
+} from './queryIntent';
 import { documentText, type SmartMatch } from './store';
-import type { QueryFormat, SmartDocument } from './types';
-
-export interface CatalogQueryPlan {
-  format: QueryFormat;
-  tags: string[];
-}
-
-const formatQuestion: DecisionQuestion = {
-  type: 'choice',
-  instructions:
-    'Which type is explicitly required? A story about producing a format is not a request for that format. Choose any for ambiguous or mixed alternatives.',
-  criteria: {
-    any: 'Unspecified or mixed formats',
-    movie: 'Feature film or movie',
-    tv: 'TV show or episodic series',
-    short: 'Short film or animated short',
-  },
-};
+import type { SmartDocument } from './types';
 
 const tagQuestion =
   'Choose a catalog tag that conveys the requested atmosphere, tone, theme or premise. Ignore a tag that only repeats the requested format or medium. A tag must help find good matches for this request. Choose none if no listed tag helps.';
-
-function formatFor(choice?: string, confidence = 0): QueryFormat {
-  if (
-    confidence >= 0.8 &&
-    (choice === 'tv' || choice === 'movie' || choice === 'short')
-  )
-    return choice;
-  return 'any';
-}
 
 function titleEvidence(
   document: SmartDocument,
@@ -54,7 +32,12 @@ function titleEvidence(
 
 /** Both decisions use one local worker and title evidence already in the catalog. */
 export class CatalogDecisions {
-  private readonly interpretations = new LRUCache<string, CatalogQueryPlan>({
+  private readonly requests = new LRUCache<string, SearchQuery>({
+    max: 128,
+    ttl: 30 * 60 * 1000,
+  });
+
+  private readonly tags = new LRUCache<string, string[]>({
     max: 128,
     ttl: 30 * 60 * 1000,
   });
@@ -62,7 +45,7 @@ export class CatalogDecisions {
   constructor(
     private readonly engine: Pick<
       DecisionEngine,
-      'available' | 'decide' | 'stop'
+      'available' | 'decide' | 'decideWithText' | 'stop'
     >
   ) {}
 
@@ -70,54 +53,59 @@ export class CatalogDecisions {
     return this.engine.available;
   }
 
-  async interpret(
-    query: SearchQuery,
+  async describe(
+    query: string,
+    signal?: AbortSignal
+  ): Promise<SearchQuery | undefined> {
+    if (!this.available || signal?.aborted) return undefined;
+    const topic = searchTopic(query);
+    const cached = this.requests.get(topic);
+    if (cached) return cached;
+    try {
+      const result = await understandSearchQuery(topic, this.engine, signal);
+      signal?.throwIfAborted();
+      this.requests.set(topic, result);
+      return result;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async selectTags(
+    request: string,
     labels: readonly string[],
     signal?: AbortSignal
-  ): Promise<CatalogQueryPlan | undefined> {
-    if (!this.available || signal?.aborted) return undefined;
-    const request = query.topic;
-    const offered = labels.slice(0, 160);
-    if (query.format && !offered.length) return undefined;
-    const key = JSON.stringify([request, !query.format, offered]);
-    const cached = this.interpretations.get(key);
+  ): Promise<string[]> {
+    if (!this.available || signal?.aborted || !labels.length) return [];
+    const key = JSON.stringify([request, labels]);
+    const cached = this.tags.get(key);
     if (cached) return cached;
     const criteria = Object.fromEntries(
-      offered.map((label, index) => [`t${index}`, label])
+      labels.slice(0, 160).map((label, index) => [`t${index}`, label])
     );
     try {
-      const { format, tags } = await this.engine.decide(
+      const { tags } = await this.engine.decide(
         { request },
         {
-          ...(query.format ? {} : { format: formatQuestion }),
-          ...(offered.length
-            ? {
-                tags: {
-                  type: 'choice',
-                  instructions: tagQuestion,
-                  criteria: { none: 'No label helps', ...criteria },
-                } as const,
-              }
-            : {}),
+          tags: {
+            type: 'choice',
+            instructions: tagQuestion,
+            criteria: { none: 'No label helps', ...criteria },
+          },
         },
         signal
       );
       signal?.throwIfAborted();
-      const probabilities = tags?.probabilities ?? {};
-      const cutoff = Math.max(0.004, (probabilities.none ?? 0) * 0.25);
-      const verified = Object.entries(probabilities)
+      const cutoff = Math.max(0.004, tags.probabilities.none * 0.25);
+      const verified = Object.entries(tags.probabilities)
         .filter(([id, score]) => Object.hasOwn(criteria, id) && score >= cutoff)
         .sort((a, b) => b[1] - a[1])
         .slice(0, 10)
         .map(([id]) => criteria[id]);
-      const plan = {
-        format: formatFor(format?.choice, format?.confidence),
-        tags: verified,
-      };
-      this.interpretations.set(key, plan);
-      return plan;
+      this.tags.set(key, verified);
+      return verified;
     } catch {
-      return undefined;
+      return [];
     }
   }
 
@@ -182,7 +170,8 @@ export class CatalogDecisions {
   }
 
   stop(): void {
-    this.interpretations.clear();
+    this.requests.clear();
+    this.tags.clear();
     this.engine.stop();
   }
 }

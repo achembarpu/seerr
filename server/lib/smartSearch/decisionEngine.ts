@@ -29,6 +29,27 @@ export interface DecisionAnswer {
   probabilities: Record<string, number>;
 }
 
+export interface DecisionTextQuestion {
+  type: 'text';
+  instructions: string;
+}
+
+export interface DecisionTextAnswer {
+  text: string | null;
+  found: number;
+  /** Half-open Unicode code point offsets in the text as rendered by MLX. */
+  span: readonly [number, number] | null;
+}
+
+type WorkerQuestion = DecisionQuestion | DecisionTextQuestion;
+type WorkerAnswer<Q extends WorkerQuestion> = Q extends DecisionTextQuestion
+  ? DecisionTextAnswer
+  : DecisionAnswer;
+type WorkerAnswers<Questions extends Readonly<Record<string, WorkerQuestion>>> =
+  {
+    [Name in keyof Questions]: WorkerAnswer<Questions[Name]>;
+  };
+
 export interface DecisionRuntime {
   python: string;
   worker: string;
@@ -102,10 +123,74 @@ function probability(value: unknown): value is number {
   return typeof value === 'number' && value >= 0 && value <= 1;
 }
 
-export function readDecisionAnswers(
+function readTextDecision(
+  answer: unknown,
+  state: DecisionState | undefined
+): DecisionTextAnswer {
+  if (!object(answer) || answer.type !== 'text' || !probability(answer.found))
+    throw new Error('Invalid MLX text decision');
+  const { text, found, span } = answer;
+  if (text === null && span === null) return { text, found, span };
+  if (
+    typeof text !== 'string' ||
+    !text ||
+    found < 0.5 ||
+    !Array.isArray(span) ||
+    span.length !== 2
+  )
+    throw new Error('Invalid MLX text span');
+  const [start, end]: readonly unknown[] = span;
+  if (
+    typeof start !== 'number' ||
+    typeof end !== 'number' ||
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    start >= end
+  )
+    throw new Error('Invalid MLX text span');
+  if (typeof state === 'string') {
+    const points = Array.from(state);
+    if (end > points.length || points.slice(start, end).join('') !== text)
+      throw new Error('MLX text span does not match the request');
+  }
+  return { text, found, span: [start, end] };
+}
+
+function readChoiceDecision(
+  answer: unknown,
+  criteria: DecisionQuestion['criteria']
+): DecisionAnswer {
+  if (
+    !object(answer) ||
+    typeof answer.choice !== 'string' ||
+    !Object.hasOwn(criteria, answer.choice) ||
+    !probability(answer.confidence) ||
+    !object(answer.probabilities)
+  )
+    throw new Error('Invalid MLX decision');
+  const values = answer.probabilities;
+  const probabilities = Object.fromEntries(
+    Object.keys(criteria).map((option) => {
+      const value = values[option];
+      if (!probability(value)) throw new Error('Invalid MLX probability');
+      return [option, value];
+    })
+  );
+  return {
+    choice: answer.choice,
+    confidence: answer.confidence,
+    probabilities,
+  };
+}
+
+export function readDecisionAnswers<
+  Questions extends Readonly<Record<string, WorkerQuestion>>,
+>(
   result: unknown,
-  questions: Readonly<Record<string, DecisionQuestion>>
-): Record<string, DecisionAnswer> {
+  questions: Questions,
+  state?: DecisionState
+): WorkerAnswers<Questions> {
   if (!object(result) || !object(result.answers))
     throw new Error(
       object(result) && typeof result.error === 'string'
@@ -113,31 +198,15 @@ export function readDecisionAnswers(
         : 'Invalid MLX response'
     );
   const answers = result.answers;
+  // Each response is validated against the question under the same key.
   return Object.fromEntries(
-    Object.entries(questions).map(([name, { criteria }]) => {
-      const answer = answers[name];
-      if (
-        !object(answer) ||
-        typeof answer.choice !== 'string' ||
-        !Object.hasOwn(criteria, answer.choice) ||
-        !probability(answer.confidence) ||
-        !object(answer.probabilities)
-      )
-        throw new Error('Invalid MLX decision');
-      const values = answer.probabilities;
-      const probabilities = Object.fromEntries(
-        Object.keys(criteria).map((option) => {
-          const value = values[option];
-          if (!probability(value)) throw new Error('Invalid MLX probability');
-          return [option, value];
-        })
-      );
-      return [
-        name,
-        { choice: answer.choice, confidence: answer.confidence, probabilities },
-      ];
-    })
-  );
+    Object.entries(questions).map(([name, question]) => [
+      name,
+      question.type === 'text'
+        ? readTextDecision(answers[name], state)
+        : readChoiceDecision(answers[name], question.criteria),
+    ])
+  ) as WorkerAnswers<Questions>;
 }
 
 function interruptible<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -393,6 +462,16 @@ export class DecisionEngine {
     questions: Readonly<Record<string, DecisionQuestion>>,
     signal?: AbortSignal
   ): Promise<Record<string, DecisionAnswer>> {
+    return this.decideWithText(state, questions, signal);
+  }
+
+  async decideWithText<
+    Questions extends Readonly<Record<string, WorkerQuestion>>,
+  >(
+    state: DecisionState,
+    questions: Questions,
+    signal?: AbortSignal
+  ): Promise<WorkerAnswers<Questions>> {
     signal?.throwIfAborted();
     const message = JSON.stringify({ state, questions }) + '\n';
     if (Buffer.byteLength(message) > maxFrame)
@@ -402,7 +481,8 @@ export class DecisionEngine {
       void startup.catch(() => undefined);
       throw new Error('The MLX model is downloading');
     }
-    const deadline = AbortSignal.timeout(2000);
+    // A cold load verifies the local weights before the worker can interpret the query.
+    const deadline = AbortSignal.timeout(5000);
     await interruptible(interruptible(startup, deadline), signal);
     signal?.throwIfAborted();
     if (!this.worker) throw new Error('The MLX worker is unavailable');
@@ -411,7 +491,7 @@ export class DecisionEngine {
       this.worker.exchange(8000, message),
       signal
     );
-    return readDecisionAnswers(result, questions);
+    return readDecisionAnswers(result, questions, state);
   }
 
   stop(): void {

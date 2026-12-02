@@ -64,3 +64,80 @@ it('preserves deterministic fallback when MLX is unavailable or cancelled', asyn
   );
   assert.equal(engine.phase, 'idle');
 });
+
+it('reads an exact Unicode span alongside a choice answer', () => {
+  const request = '🎬 une série le soir';
+  const mixed = {
+    ...questions,
+    evidence: { type: 'text', instructions: 'Quote the screen format' },
+  } as const;
+  const result = readDecisionAnswers(
+    {
+      answers: {
+        format: {
+          choice: 'movie',
+          confidence: 0.9,
+          probabilities: { any: 0.1, movie: 0.9 },
+        },
+        evidence: {
+          type: 'text',
+          text: 'une série',
+          found: 0.97,
+          span: [2, 11],
+        },
+      },
+    },
+    mixed,
+    request
+  );
+  assert.equal(result.format.choice, 'movie');
+  assert.equal(result.evidence.text, 'une série');
+  assert.equal(result.evidence.found, 0.97);
+  assert.deepEqual(result.evidence.span, [2, 11]);
+});
+
+it('preserves abstention and rejects malformed or ungrounded text spans', () => {
+  const extract = {
+    evidence: { type: 'text', instructions: 'Quote the screen format' },
+  } as const;
+  const read = (evidence: object) =>
+    readDecisionAnswers({ answers: { evidence } }, extract, 'a brief series')
+      .evidence;
+  assert.deepEqual(
+    read({ type: 'text', text: null, found: 0.25, span: null }),
+    {
+      text: null,
+      found: 0.25,
+      span: null,
+    }
+  );
+  const extracted = {
+    type: 'text',
+    text: 'series',
+    found: 0.97,
+    span: [8, 14],
+  };
+  assert.deepEqual(read(extracted), {
+    text: 'series',
+    found: 0.97,
+    span: [8, 14],
+  });
+  assert.throws(
+    () => read({ ...extracted, found: Infinity }),
+    /Invalid MLX text/
+  );
+  assert.throws(
+    () => read({ ...extracted, span: [8, 8] }),
+    /Invalid MLX text span/
+  );
+  assert.throws(
+    () => read({ ...extracted, span: [8, 14.5] }),
+    /Invalid MLX text span/
+  );
+  assert.throws(
+    () => read({ ...extracted, text: null }),
+    /Invalid MLX text span/
+  );
+  assert.throws(() => read({ ...extracted, span: [8, 20] }), /does not match/);
+  assert.throws(() => read({ ...extracted, text: 'film' }), /does not match/);
+});

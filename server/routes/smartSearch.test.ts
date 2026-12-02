@@ -63,7 +63,6 @@ const search = mock.method(smartSearch, 'search', async () => ({
     },
   ],
   inferredFormat: 'movie' as const,
-  inferredGenre: 16,
 }));
 const similar = mock.method(smartSearch, 'similar', async () => []);
 const related = mock.method(Media, 'getRelatedMedia', async () => []);
@@ -107,7 +106,6 @@ it('passes explicit filters and controls for inferred filters to local search', 
     .query({ query: 'cozy animated movie' })
     .expect(200);
   assert.equal(response.body.inferredFormat, 'movie');
-  assert.equal(response.body.inferredGenre, 16);
   await request(app)
     .get('/api/v1/search/smart')
     .query({

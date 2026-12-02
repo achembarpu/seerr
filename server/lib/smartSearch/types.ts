@@ -4,6 +4,12 @@ export const smartMediaTypes = ['movie', 'tv'] as const;
 export type SmartMediaType = (typeof smartMediaTypes)[number];
 export type QueryFormat = 'any' | SmartMediaType | 'short';
 
+export const formatGenres = new Map([
+  [10759, [28, 12]], // Action & Adventure
+  [10765, [878, 14]], // Sci-Fi & Fantasy
+  [10768, [10752]], // War & Politics
+]);
+
 /** The fields discovery needs from a metadata source. */
 export interface SmartDocument {
   source: string;

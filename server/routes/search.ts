@@ -154,7 +154,7 @@ searchRoutes.get('/smart', async (req, res, next) => {
         enabled: status.enabled,
         ready: status.count > 0,
       });
-    const { matches, inferredFormat, inferredGenre } = await smartSearch.search(
+    const { matches, inferredFormat } = await smartSearch.search(
       query.slice(0, 500),
       smartFilters(req.query),
       (req.query.language as string) ?? req.locale,
@@ -174,7 +174,6 @@ searchRoutes.get('/smart', async (req, res, next) => {
     return res.status(200).json({
       results,
       inferredFormat,
-      inferredGenre,
       enabled: true,
       ready: smartSearch.status().count > 0,
     });

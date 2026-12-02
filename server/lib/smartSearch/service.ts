@@ -23,7 +23,7 @@ import { DecisionEngine } from './decisionEngine';
 import { EmbeddingEngine } from './engine';
 import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
-import { parseSearchQuery } from './queryIntent';
+import { searchTopic } from './queryIntent';
 import {
   catalogRelevance,
   createRecommendationRanker,
@@ -176,7 +176,6 @@ const matchesFilters = (doc: SmartDocument, f: SmartFilters): boolean =>
 interface CatalogSearchResults {
   matches: SmartMatch[];
   inferredFormat?: QueryFormat;
-  inferredGenre?: number;
 }
 
 export class SmartSearchService {
@@ -200,7 +199,7 @@ export class SmartSearchService {
       new SmartStore(path.join(appDataPath(), 'smart-search.sqlite3')),
     private readonly decisions?: Pick<
       CatalogDecisions,
-      'available' | 'interpret' | 'rerank' | 'stop'
+      'available' | 'describe' | 'selectTags' | 'rerank' | 'stop'
     >,
     private readonly tagIndex?: Pick<
       CatalogTagIndex,
@@ -1341,14 +1340,27 @@ export class SmartSearchService {
           };
         }
       }
-      const request = parseSearchQuery(query);
-      const { topic } = request;
+      const decisions = this.decisions;
+      const warming =
+        store &&
+        withDeadline(this.startEngine(), 2000).then(
+          () => true,
+          () => false
+        );
+      const analysis = store
+        ? await decisions?.describe(query, signal)
+        : undefined;
+      const originalTopic = searchTopic(query);
+      const request = analysis ?? { topic: originalTopic };
+      const intent = catalogSearchQuery(request, filters, options);
+      const topic = intent.useFormat ? request.topic : originalTopic;
       const embedding = (async () => {
         if (!store) return [];
-        await withDeadline(this.startEngine(), 2000);
+        if (!(await warming))
+          throw new Error('Local embedding model is unavailable');
         signal?.throwIfAborted();
         const fragments =
-          this.decisions?.available && this.tagIndex?.ready
+          analysis && this.tagIndex?.ready
             ? plotSearchWords(topic).slice(0, 4)
             : [];
         return (
@@ -1363,9 +1375,8 @@ export class SmartSearchService {
       const embeddedQuery = Promise.allSettled([embedding]).then(
         ([result]) => result
       );
-      const decisions = this.decisions;
-      const plan =
-        store && decisions?.available
+      const tagsFromModel =
+        analysis && decisions
           ? await (async () => {
               const result = await embeddedQuery;
               const [vector, ...fragments] =
@@ -1373,11 +1384,10 @@ export class SmartSearchService {
               const labels = vector
                 ? (this.tagIndex?.labels(vector, fragments) ?? [])
                 : [];
-              return decisions.interpret(request, labels, signal);
+              return decisions.selectTags(topic, labels, signal);
             })()
-          : undefined;
+          : [];
       signal?.throwIfAborted();
-      const intent = catalogSearchQuery(request, filters, plan, options);
       const constraints = intent.filters;
       const semantic = (async () => {
         const result = await embeddedQuery;
@@ -1389,7 +1399,7 @@ export class SmartSearchService {
           this.tagIndex
             ?.search(
               store,
-              { vector, labels: plan?.tags },
+              { vector, labels: tagsFromModel },
               constraints,
               64,
               signal
@@ -1403,9 +1413,13 @@ export class SmartSearchService {
         [
           store?.searchLexical(topic, constraints, 100, signal) ?? [],
           store?.searchKeywords(topic, constraints, 100, signal) ?? [],
-          plan?.tags.length
-            ? (store?.searchCatalogTags(plan.tags, constraints, signal, 220) ??
-              [])
+          tagsFromModel.length
+            ? (store?.searchCatalogTags(
+                tagsFromModel,
+                constraints,
+                signal,
+                220
+              ) ?? [])
             : [],
           intent.wantsShorts
             ? (store?.searchCatalogTags(
@@ -1466,6 +1480,7 @@ export class SmartSearchService {
           lexical: available(lexical),
           tags: available(tags),
           inferredTags: available(inferredTags),
+          verifiedTags: tagsFromModel,
           shortTags: available(shortTags),
           tagNeighbors,
           remote: documents
@@ -1485,7 +1500,6 @@ export class SmartSearchService {
       return {
         matches: ranked.slice(0, searchShortlistSize),
         inferredFormat: intent.inferredFormat,
-        inferredGenre: intent.inferredGenre,
       };
     } finally {
       this.unloadWhenIdle();

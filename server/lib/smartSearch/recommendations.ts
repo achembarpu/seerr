@@ -1,7 +1,12 @@
 import type { CatalogRecommendation } from './catalogRecommendations';
 import { externalRatingEvidence } from './ratingSnapshot';
 import { catalogTagKey, ratingEvidence, type SmartMatch } from './store';
-import type { RelatedDocument, SmartDocument, SmartMediaType } from './types';
+import {
+  formatGenres,
+  type RelatedDocument,
+  type SmartDocument,
+  type SmartMediaType,
+} from './types';
 import { prepareCosine } from './vectors';
 
 export const recommendationSeedLookback = 24;
@@ -126,12 +131,6 @@ export interface RecommendationPool {
   discoveryOnly?: boolean;
   wider?: SmartMatch[];
 }
-
-const formatGenres = new Map([
-  [10759, [28, 12]], // Action & Adventure
-  [10765, [878, 14]], // Sci-Fi & Fantasy
-  [10768, [10752]], // War & Politics
-]);
 
 const genreProfile = (doc: SmartDocument) =>
   new Set(doc.genreIds.flatMap((id) => formatGenres.get(id) ?? id));

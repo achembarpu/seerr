@@ -1,5 +1,4 @@
 import { normalizeTitle } from '@server/lib/searchIndex/ranking';
-import type { CatalogQueryPlan } from './catalogDecisions';
 import type { SearchQuery } from './queryIntent';
 import { externalRatingEvidence } from './ratingSnapshot';
 import {
@@ -9,7 +8,7 @@ import {
   type SmartMatch,
   type SmartStore,
 } from './store';
-import type { QueryFormat, SmartDocument, SmartFilters } from './types';
+import { formatGenres, type SmartDocument, type SmartFilters } from './types';
 import { prepareCosine } from './vectors';
 
 export interface SearchInferenceOptions {
@@ -20,33 +19,31 @@ export interface SearchInferenceOptions {
 export function catalogSearchQuery(
   request: SearchQuery,
   filters: SmartFilters,
-  plan?: CatalogQueryPlan,
   options: SearchInferenceOptions = {}
 ) {
-  const format: QueryFormat = request.format ?? plan?.format ?? 'any';
-  const inferredFormat =
-    format !== 'any' &&
+  const format = request.format;
+  const useFormat =
+    !!format &&
     options.inferMediaType !== false &&
     (!filters.mediaType ||
-      (filters.mediaType === 'movie' && format === 'short'))
-      ? format
-      : undefined;
-  const inferredGenre =
-    options.inferGenre !== false && filters.genre === undefined
-      ? request.genre
-      : undefined;
+      filters.mediaType === format ||
+      (filters.mediaType === 'movie' && format === 'short'));
+  const inferredFormat =
+    useFormat && format !== filters.mediaType ? format : undefined;
   return {
     filters: {
       ...filters,
       mediaType:
         filters.mediaType ??
         (inferredFormat === 'short' ? 'movie' : inferredFormat),
-      genre: filters.genre ?? inferredGenre,
     },
+    useFormat,
     inferredFormat,
-    inferredGenre,
     wantsShorts: inferredFormat === 'short',
-    tagHints: new Set(plan?.tags.map(catalogTagKey)),
+    genreHint:
+      filters.genre === undefined && options.inferGenre !== false
+        ? request.genreHint
+        : undefined,
   };
 }
 
@@ -107,6 +104,7 @@ export async function rankCatalogMatches(
     lexical,
     tags,
     inferredTags = [],
+    verifiedTags = [],
     shortTags,
     tagNeighbors = [],
     remote,
@@ -116,6 +114,7 @@ export async function rankCatalogMatches(
     lexical: SmartMatch[];
     tags: SmartMatch[];
     inferredTags?: SmartMatch[];
+    verifiedTags?: readonly string[];
     tagNeighbors?: SmartMatch[];
     shortTags: SmartMatch[];
     remote: SmartMatch[];
@@ -198,6 +197,7 @@ export async function rankCatalogMatches(
   ]);
   signal?.throwIfAborted();
 
+  const tagHints = new Set(verifiedTags.map(catalogTagKey));
   return items
     .flatMap(
       ({
@@ -215,11 +215,18 @@ export async function rankCatalogMatches(
           new Map(document.keywords?.map((tag) => [catalogTagKey(tag), tag]))
         );
         if (intent.wantsShorts && !short && !exact) return [];
+        const genre = intent.genreHint;
+        const genreFit =
+          genre !== undefined &&
+          document.genreIds.some(
+            (id) => id === genre || formatGenres.get(id)?.includes(genre)
+          );
         const score =
           (similarity ?? 0) +
           0.055 * (text ?? 0) +
           0.05 * (tags ?? 0) +
           0.18 * (inferredTags ?? 0) +
+          (genreFit ? 0.1 : 0) +
           0.1 * Math.min(1, Math.max(0, ((tagSimilarity ?? 0) - 0.25) / 0.55)) +
           0.065 *
             (ratingEvidence(document) +
@@ -227,7 +234,7 @@ export async function rankCatalogMatches(
           searchAudienceBonus(document.voteCount) -
           (short && !intent.wantsShorts && !exact ? 0.1 : 0);
         const topics = document.keywords
-          ?.filter((tag) => intent.tagHints.has(catalogTagKey(tag)))
+          ?.filter((tag) => tagHints.has(catalogTagKey(tag)))
           .slice(0, 3);
         return [{ document, methods, score, exact, topics }];
       }

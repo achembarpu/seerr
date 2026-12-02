@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
-import type { CatalogQueryPlan } from './catalogDecisions';
+import type { CatalogDecisions } from './catalogDecisions';
 import { SmartSearchService } from './service';
 import { SmartStore } from './store';
 import type { SmartDocument } from './types';
@@ -52,10 +52,7 @@ it('uses real keyword sidecars and respects an explicit genre filter', async () 
 
 it('uses interpreted tags only from the actual catalog and honors user format choices', async () => {
   let calls = 0;
-  const plan: CatalogQueryPlan = {
-    format: 'tv',
-    tags: ['bookshop', 'dreamlike'],
-  };
+  const topics: string[] = [];
   await withCatalog(
     async (service, store) => {
       await store.upsertBatch([
@@ -77,8 +74,10 @@ it('uses interpreted tags only from the actual catalog and honors user format ch
       ]);
       await store.setKeywords('tmdb', 'tv', '1', ['book-shop']);
       const query = 'Une série un peu onirique dans une librairie';
+      const topic = 'un peu onirique dans une librairie';
       const result = await service.search(query, {});
       assert.equal(result.inferredFormat, 'tv');
+      assert.equal(topics.at(-1), topic);
       assert.equal(result.matches[0].document.sourceId, '1');
       assert.deepEqual(result.matches[0].topics, ['book-shop']);
       assert.ok(
@@ -87,14 +86,20 @@ it('uses interpreted tags only from the actual catalog and honors user format ch
 
       const explicit = await service.search(query, { mediaType: 'movie' });
       assert.equal(explicit.inferredFormat, undefined);
+      assert.equal(topics.at(-1), query);
       assert.ok(
         explicit.matches.every(({ document }) => document.mediaType === 'movie')
       );
+
+      const matching = await service.search(query, { mediaType: 'tv' });
+      assert.equal(matching.inferredFormat, undefined);
+      assert.equal(topics.at(-1), topic);
 
       const allFormats = await service.search(query, {}, undefined, undefined, {
         inferMediaType: false,
       });
       assert.equal(allFormats.inferredFormat, undefined);
+      assert.equal(topics.at(-1), query);
       assert.ok(
         allFormats.matches.some(
           ({ document }) => document.mediaType === 'movie'
@@ -112,33 +117,76 @@ it('uses interpreted tags only from the actual catalog and honors user format ch
       );
       assert.equal(calls, 0);
     },
-    async () => {
-      calls++;
-      return plan;
+    {
+      async describe() {
+        calls++;
+        return { topic: 'un peu onirique dans une librairie', format: 'tv' };
+      },
+      async selectTags(topic) {
+        topics.push(topic);
+        return ['bookshop', 'dreamlike'];
+      },
+    }
+  );
+});
+
+it('uses a genre inferred from the query as evidence and honors an explicit genre', async () => {
+  await withCatalog(
+    async (service, store) => {
+      await store.upsertBatch([
+        { document: movie(1, { genreIds: [28] }), vector: quantize([1, 0]) },
+        { document: movie(2), vector: quantize([1, 0]) },
+      ]);
+      const query = 'an animated story about a village';
+      const ranked = await service.search(query, {});
+      assert.deepEqual(
+        ranked.matches.map(({ document }) => document.sourceId),
+        ['2', '1']
+      );
+
+      const filtered = await service.search(query, { genre: 28 });
+      assert.deepEqual(
+        filtered.matches.map(({ document }) => document.sourceId),
+        ['1']
+      );
+    },
+    {
+      async describe(topic) {
+        return { topic, genreHint: 16 };
+      },
     }
   );
 });
 
 it('returns only supported shorts for a short-film request', async () => {
-  await withCatalog(async (service, store) => {
-    await store.upsertBatch([
-      { document: movie(1, { runtime: 95 }), vector: quantize([1, 0]) },
-      { document: movie(2, { runtime: 33 }), vector: quantize([0.9, 0.1]) },
-      {
-        document: movie(3, { mediaType: 'tv', keywords: ['short film'] }),
-        vector: quantize([1, 0]),
+  await withCatalog(
+    async (service, store) => {
+      await store.upsertBatch([
+        { document: movie(1, { runtime: 95 }), vector: quantize([1, 0]) },
+        { document: movie(2, { runtime: 33 }), vector: quantize([0.9, 0.1]) },
+        {
+          document: movie(3, { mediaType: 'tv', keywords: ['short film'] }),
+          vector: quantize([1, 0]),
+        },
+        { document: movie(4), vector: quantize([0.9, 0.1]) },
+        { document: movie(5), vector: quantize([1, 0]) },
+      ]);
+      await store.setKeywords('tmdb', 'movie', '4', ['short film']);
+      // A real runtime takes precedence over a contradictory catalog label.
+      await store.setKeywords('tmdb', 'movie', '1', ['short film']);
+      const ids = (
+        await service.search('cozy animated short films', {})
+      ).matches
+        .map(({ document }) => document.sourceId)
+        .sort();
+      assert.deepEqual(ids, ['2', '4']);
+    },
+    {
+      async describe() {
+        return { topic: 'cozy animated', format: 'short' };
       },
-      { document: movie(4), vector: quantize([0.9, 0.1]) },
-      { document: movie(5), vector: quantize([1, 0]) },
-    ]);
-    await store.setKeywords('tmdb', 'movie', '4', ['short film']);
-    // A real runtime takes precedence over a contradictory catalog label.
-    await store.setKeywords('tmdb', 'movie', '1', ['short film']);
-    const ids = (await service.search('cozy animated short films', {})).matches
-      .map(({ document }) => document.sourceId)
-      .sort();
-    assert.deepEqual(ids, ['2', '4']);
-  });
+    }
+  );
 });
 
 it('uses ratings for comparably relevant results without burying a stronger plot', async () => {
@@ -231,14 +279,19 @@ it('passes equivalent requested formats to search and reranking as filters', asy
       assert.deepEqual(traces.embedding, ['cozy animated', 'cozy animated']);
       assert.deepEqual(traces.rerank, ['cozy animated', 'cozy animated']);
     },
-    async () => ({ format: 'tv', tags: [] }),
+    {
+      async describe() {
+        return { topic: 'cozy animated', format: 'movie', genreHint: 16 };
+      },
+    },
     traces
   );
 });
 
 async function withCatalog(
   run: (service: SmartSearchService, store: SmartStore) => Promise<void>,
-  interpret?: () => Promise<CatalogQueryPlan>,
+  model?: Pick<CatalogDecisions, 'describe'> &
+    Partial<Pick<CatalogDecisions, 'selectTags'>>,
   trace?: { embedding: string[]; rerank: string[] }
 ) {
   const directory = await mkdtemp(path.join(tmpdir(), 'seerr-catalog-search-'));
@@ -270,10 +323,11 @@ async function withCatalog(
       serviceOpenedStore = true;
       return store;
     },
-    interpret
+    model
       ? {
           available: true,
-          interpret,
+          describe: model.describe,
+          selectTags: model.selectTags ?? (async () => []),
           async rerank(topic, matches) {
             trace?.rerank.push(topic);
             return matches;

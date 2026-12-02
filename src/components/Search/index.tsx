@@ -47,8 +47,6 @@ const messages = defineMessages('components.Search', {
   inferredMovie: 'Movies',
   inferredSeries: 'Series',
   inferredShorts: 'Short films',
-  inferredAnimation: 'Animation',
-  inferredDocumentary: 'Documentary',
   inferredFilters: 'Interpreted as:',
   removeInferredFilter: 'Remove inferred filter: {filter}',
   imdbAttribution:
@@ -112,7 +110,6 @@ interface SearchResponse {
   enabled?: boolean;
   ready?: boolean;
   inferredFormat?: QueryFormat;
-  inferredGenre?: number;
   results: SearchItem[];
 }
 
@@ -152,12 +149,8 @@ const SearchResults = ({
   const intl = useIntl();
   const { hasPermission } = useUser();
   const [matchLimit, setMatchLimit] = useState(resultsPerPage);
-  const [disabledIntent, setDisabledIntent] = useState<{
-    query: string;
-    mediaType?: boolean;
-    genre?: boolean;
-  }>({ query: '' });
-  const disabled = disabledIntent.query === query ? disabledIntent : { query };
+  const [dismissedFormat, setDismissedFormat] = useState<string>();
+  const formatDismissed = dismissedFormat === query;
   const params = new URLSearchParams({ query });
   for (const [key, value] of Object.entries({
     mediaType: filters.type,
@@ -169,8 +162,7 @@ const SearchResults = ({
     genre: filters.genre,
   }))
     if (value) params.set(key, value);
-  if (disabled.mediaType) params.set('inferMediaType', 'false');
-  if (disabled.genre) params.set('inferGenre', 'false');
+  if (formatDismissed) params.set('inferMediaType', 'false');
   const descriptionKey = smartEnabled
     ? `/api/v1/search/smart?${serializeSmartSearchParams(params)}`
     : null;
@@ -179,25 +171,29 @@ const SearchResults = ({
   const smartError = latest?.error;
   const smartLoading = smartEnabled && !latest;
 
-  const inferredFormat = !disabled.mediaType
-    ? smart?.inferredFormat
-    : undefined;
+  const inferredFormat = !formatDismissed ? smart?.inferredFormat : undefined;
   const inferredType =
     inferredFormat === 'short'
       ? 'movie'
       : inferredFormat === 'movie' || inferredFormat === 'tv'
         ? inferredFormat
         : undefined;
-  const inferredGenre =
-    !filters.genre && !disabled.genre ? smart?.inferredGenre : undefined;
   const effectiveFilters = useMemo(
     () => ({
       ...filters,
       type: filters.type || inferredType || '',
-      genre: filters.genre || (inferredGenre ? String(inferredGenre) : ''),
     }),
-    [filters, inferredType, inferredGenre]
+    [filters, inferredType]
   );
+  const inferredLabel = inferredType
+    ? intl.formatMessage(
+        inferredFormat === 'short'
+          ? messages.inferredShorts
+          : inferredType === 'movie'
+            ? messages.inferredMovie
+            : messages.inferredSeries
+      )
+    : undefined;
   const directLookup = isDirectLookup(query);
 
   const {
@@ -298,47 +294,21 @@ const SearchResults = ({
           </p>
         )}
       </div>
-      {(inferredType || inferredGenre) && (
+      {inferredLabel && (
         <div className="mb-3 flex flex-wrap gap-2">
           <span className="self-center text-sm text-gray-400">
             {intl.formatMessage(messages.inferredFilters)}
           </span>
-          {[
-            inferredType && {
-              key: 'mediaType' as const,
-              label: intl.formatMessage(
-                inferredFormat === 'short'
-                  ? messages.inferredShorts
-                  : inferredType === 'movie'
-                    ? messages.inferredMovie
-                    : messages.inferredSeries
-              ),
-            },
-            inferredGenre
-              ? {
-                  key: 'genre' as const,
-                  label: intl.formatMessage(
-                    inferredGenre === 99
-                      ? messages.inferredDocumentary
-                      : messages.inferredAnimation
-                  ),
-                }
-              : undefined,
-          ]
-            .filter((item): item is NonNullable<typeof item> => !!item)
-            .map(({ key, label }) => (
-              <button
-                key={key}
-                type="button"
-                className="rounded-full bg-gray-700 px-3 py-1 text-sm text-gray-100 hover:bg-gray-600"
-                aria-label={intl.formatMessage(messages.removeInferredFilter, {
-                  filter: label,
-                })}
-                onClick={() => setDisabledIntent({ ...disabled, [key]: true })}
-              >
-                {label} ×
-              </button>
-            ))}
+          <button
+            type="button"
+            className="rounded-full bg-gray-700 px-3 py-1 text-sm text-gray-100 hover:bg-gray-600"
+            aria-label={intl.formatMessage(messages.removeInferredFilter, {
+              filter: inferredLabel,
+            })}
+            onClick={() => setDismissedFormat(query)}
+          >
+            {inferredLabel} ×
+          </button>
         </div>
       )}
       {(error || fuzzyError) && (

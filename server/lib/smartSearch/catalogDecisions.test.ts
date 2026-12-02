@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { CatalogDecisions } from './catalogDecisions';
-import { parseSearchQuery } from './queryIntent';
 import type { SmartMatch } from './store';
 
-it('grounds expansion in offered tags and uses clear requested format', async () => {
+it('grounds expansion in offered tags and caches the result for equivalent topics', async () => {
   let calls = 0;
   const decisions = new CatalogDecisions({
     available: true,
     stop() {},
-    async decide(_state, questions) {
+    async decideWithText() {
+      throw new Error('Unexpected interpretation');
+    },
+    async decide(state, questions) {
       calls++;
       assert.equal(questions.tags.criteria.t0, 'city at night');
-      assert.deepEqual(_state, { request: 'cities after dark' });
-      assert.ok(!Object.hasOwn(questions, 'format'));
+      assert.deepEqual(state, { request: 'cities after dark' });
       return {
         tags: {
           choice: 't0',
@@ -23,43 +24,16 @@ it('grounds expansion in offered tags and uses clear requested format', async ()
       };
     },
   });
-  const result = await decisions.interpret(
-    parseSearchQuery('a TV series about cities after dark'),
-    ['city at night', 'night vision']
-  );
-  assert.deepEqual(result, {
-    format: 'any',
-    tags: ['city at night'],
-  });
-  assert.deepEqual(
-    await decisions.interpret(
-      parseSearchQuery('a TV series about cities  after dark'),
-      ['city at night', 'night vision']
-    ),
-    result
-  );
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(
+      await decisions.selectTags('cities after dark', [
+        'city at night',
+        'night vision',
+      ]),
+      ['city at night']
+    );
+  }
   assert.equal(calls, 1);
-});
-
-it('keeps ambiguous format decisions open', async () => {
-  const decisions = new CatalogDecisions({
-    available: true,
-    stop() {},
-    async decide() {
-      return {
-        format: { choice: 'movie', confidence: 0.75, probabilities: {} },
-      };
-    },
-  });
-  assert.equal(
-    (
-      await decisions.interpret(
-        parseSearchQuery('a suspenseful archaeology adventure'),
-        []
-      )
-    )?.format,
-    'any'
-  );
 });
 
 it('holds eligibility and scores constant when the decision model reorders a list', async () => {
@@ -86,6 +60,9 @@ it('holds eligibility and scores constant when the decision model reorders a lis
   const decisions = new CatalogDecisions({
     available: true,
     stop() {},
+    async decideWithText() {
+      throw new Error('Unexpected interpretation');
+    },
     async decide(_state, questions) {
       calls++;
       assert.match(questions.fit.criteria.r0, /Fishing boats/);
