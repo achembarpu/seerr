@@ -1,4 +1,5 @@
 import type { CatalogRecommendation } from './catalogRecommendations';
+import { embeddingModel } from './embeddingModel';
 import { externalRatingEvidence } from './ratingSnapshot';
 import { catalogTagKey, ratingEvidence, type SmartMatch } from './store';
 import {
@@ -200,7 +201,10 @@ export function catalogRelevance(
   );
 }
 
-function interestGroups(pools: RecommendationPool[]): number[] {
+function interestGroups(
+  pools: RecommendationPool[],
+  normalize: (value: number) => number
+): number[] {
   const leaders: number[] = [];
   return pools.map(({ seed }, index) => {
     const compare = seed && prepareCosine(seed.vector);
@@ -208,7 +212,7 @@ function interestGroups(pools: RecommendationPool[]): number[] {
       compare &&
       leaders.find((other) => {
         const leader = pools[other].seed;
-        return leader && compare(leader.vector) >= 0.74;
+        return leader && normalize(compare(leader.vector)) >= 0.74;
       });
     if (group !== undefined) return group;
     leaders.push(index);
@@ -344,6 +348,59 @@ type Candidate = {
   corroboration: number;
 };
 
+type CosineQuantiles = readonly [median: number, p90: number];
+
+// 20,000 sampled pairs of catalog synopses and labels, matched across the
+// two model spaces. Keep the existing ranking thresholds on their old scale.
+const synopsisCosines = {
+  observed: [0.599756, 0.666439],
+  reference: [0.181009, 0.301534],
+} satisfies { observed: CosineQuantiles; reference: CosineQuantiles };
+const tagCosines = {
+  observed: [0.706398, 0.75299],
+  reference: [0.133345, 0.247169],
+} satisfies { observed: CosineQuantiles; reference: CosineQuantiles };
+
+function alignCosine(
+  {
+    observed,
+    reference,
+  }: {
+    observed: CosineQuantiles;
+    reference: CosineQuantiles;
+  },
+  useTail: boolean
+) {
+  if (!useTail)
+    return (value: number) =>
+      1 - ((1 - value) * (1 - reference[0])) / (1 - observed[0]);
+  return (value: number) =>
+    value <= observed[1]
+      ? reference[0] +
+        ((value - observed[0]) * (reference[1] - reference[0])) /
+          (observed[1] - observed[0])
+      : 1 - ((1 - value) * (1 - reference[1])) / (1 - observed[1]);
+}
+
+function recommendationCalibration(
+  pools: RecommendationPool[],
+  mode: RecommendationMode
+) {
+  const modelVectors = pools.some(
+    ({ seed }) => seed?.vector.length === embeddingModel.retained
+  );
+  const titleRelated = mode === 'similar' || mode === 'related';
+  const identity = (value: number) => value;
+  return {
+    normalize: modelVectors
+      ? alignCosine(synopsisCosines, titleRelated)
+      : identity,
+    tag:
+      modelVectors && titleRelated ? alignCosine(tagCosines, true) : identity,
+    qualityWeight: modelVectors && mode === 'discover' ? 1.8 : 1,
+  };
+}
+
 function facetsFor(document: SmartDocument): string[] {
   const { mediaType, originalLanguage } = document;
   return [
@@ -360,11 +417,13 @@ function scoreRecommendationPools(
   pools: RecommendationPool[],
   vectors: ReadonlyMap<string, Buffer>,
   dismissed: readonly Buffer[],
-  mode: RecommendationMode
+  mode: RecommendationMode,
+  calibration: ReturnType<typeof recommendationCalibration>
 ) {
   const titleRelated = mode === 'similar' || mode === 'related';
   const candidates = new Map<string, Candidate>();
   const dissimilarity = dismissed.map(prepareCosine);
+  const { normalize } = calibration;
   pools.forEach(
     (
       {
@@ -435,7 +494,7 @@ function scoreRecommendationPools(
       // the absolute confidence while comparing each match to its neighborhood.
       const nearbyScores = local
         .slice(0, 24)
-        .map(({ score }) => score)
+        .map(({ score }) => normalize(score))
         .sort((a, b) => b - a);
       // Estimate the same lower-neighborhood quantile with smaller samples.
       // Interpolation converges to the existing 20th of 24 neighbors, while
@@ -485,10 +544,11 @@ function scoreRecommendationPools(
         const vector = vectors.get(id);
         // Votes and provider rank are bounded priors. Indexed provider results
         // are checked against the same plot vectors as local retrieval.
-        const semantic =
+        const raw =
           match?.score ??
           extra?.score ??
           (similarity && vector ? similarity(vector) : undefined);
+        const semantic = raw === undefined ? undefined : normalize(raw);
         const plot =
           seed &&
           topic &&
@@ -502,7 +562,9 @@ function scoreRecommendationPools(
           theme && semantic !== undefined && semantic >= threshold
             ? theme.score * (fit < -0.045 ? 0.4 : 1)
             : 0;
-        const tagSimilarity = tagMatch?.relevanceScore ?? tagMatch?.score ?? 0;
+        const tagCosine = tagMatch?.relevanceScore ?? tagMatch?.score;
+        const tagSimilarity =
+          tagCosine === undefined ? 0 : calibration.tag(tagCosine);
         // The text of two tags can be related without an exact label match.
         // Let that help a compatible story, but discount weak tag cosines.
         const tagBonus =
@@ -673,7 +735,8 @@ function scoreRecommendationPools(
           : Number(derivative) * derivativePenalty;
         // A high rating is weak evidence when the story conflicts with the
         // seed. Missing vectors leave room for a strong provider consensus.
-        const quality = qualityPrior(document, mode);
+        const quality =
+          qualityPrior(document, mode) * calibration.qualityWeight;
         const score =
           mode === 'catalog'
             ? (match?.score ?? 0)
@@ -753,7 +816,9 @@ function scoreRecommendationPools(
               ? 0.44 *
                 Math.max(
                   0,
-                  ...dissimilarity.map((compare) => compare(vector) - 0.68)
+                  ...dissimilarity.map(
+                    (compare) => normalize(compare(vector)) - 0.68
+                  )
                 )
               : 0,
           });
@@ -771,8 +836,15 @@ export function createRecommendationRanker(
   dismissed: readonly Buffer[] = [],
   mode: RecommendationMode = 'discover'
 ) {
-  const candidates = scoreRecommendationPools(pools, vectors, dismissed, mode);
-  const groups = interestGroups(pools);
+  const calibration = recommendationCalibration(pools, mode);
+  const candidates = scoreRecommendationPools(
+    pools,
+    vectors,
+    dismissed,
+    mode,
+    calibration
+  );
+  const groups = interestGroups(pools, calibration.normalize);
   for (const candidate of candidates.values())
     candidate.corroboration = independentSupport(candidate.evidence, groups);
   const groupWeights = new Map<number, number>();
@@ -896,8 +968,12 @@ export function createRecommendationRanker(
           covered.add(groups[other.pool]);
       for (const group of covered)
         groupCoverage.set(group, (groupCoverage.get(group) ?? 0) + 1);
-      if (candidate.vector)
-        selectedVectors.push(prepareCosine(candidate.vector));
+      if (candidate.vector) {
+        const compare = prepareCosine(candidate.vector);
+        selectedVectors.push((vector) =>
+          calibration.normalize(compare(vector))
+        );
+      }
     }
     return selected.slice(0, limit);
   };

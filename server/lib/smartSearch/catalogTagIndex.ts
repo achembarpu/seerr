@@ -1,4 +1,3 @@
-import { LRUCache } from 'lru-cache';
 import { performance } from 'node:perf_hooks';
 import { setImmediate } from 'node:timers/promises';
 import {
@@ -10,9 +9,7 @@ import {
 import type { SmartDocument, SmartFilters } from './types';
 import { quantize } from './vectors';
 
-type CatalogTagTarget =
-  | { vector: Buffer; labels?: readonly string[] }
-  | { seed: SmartDocument };
+type CatalogTagTarget = { vector: Buffer } | { seed: SmartDocument };
 
 type EmbedLabels = (
   labels: string[],
@@ -33,8 +30,9 @@ type CatalogTagDocument = Pick<
   id: number;
   audience: number;
   quality: number;
-  vector: Int8Array;
-  inverseNorm: number;
+  tagIds: Uint16Array;
+  synopsis?: Int8Array;
+  synopsisInverseNorm: number;
 };
 
 type CatalogTagHit = Pick<
@@ -48,9 +46,8 @@ type LabelVector = {
 };
 
 type CatalogLabel = {
-  name: string;
+  id: number;
   vector: LabelVector;
-  context?: LabelVector;
   frequency: number;
 };
 
@@ -60,8 +57,10 @@ type Snapshot = {
   vectorsByTitle: Map<string, Buffer>;
 };
 
+export const directTagBoost = (similarity: number): number =>
+  0.315 * Math.max(0, similarity - 0.38);
+
 const vocabularySize = 20_000;
-const contextSampleSize = 12;
 const embedBatchSize = 16;
 const refreshInterval = 2 * 60 * 1000;
 
@@ -88,30 +87,42 @@ function labelVector(vector: Buffer): LabelVector {
   return { values, squaredNorm: squaredNorm(values) };
 }
 
-function queryWeights(vector: Buffer, selected?: Buffer): Float64Array {
+function queryWeights(vector: Buffer): Float64Array {
   const primary = signed(vector);
-  if (selected?.length !== primary.length) {
-    const scale = inverseNorm(primary);
-    return Float64Array.from(primary, (component) => component * scale);
-  }
-  const guidance = signed(selected);
-  const scale = 0.65 * inverseNorm(primary);
-  const guidanceScale = 0.35 * inverseNorm(guidance);
-  return Float64Array.from(
-    primary,
-    (component, index) => component * scale + guidance[index] * guidanceScale
-  );
+  const scale = inverseNorm(primary);
+  return Float64Array.from(primary, (component) => component * scale);
 }
 
 function fieldSimilarity(
   query: Float64Array,
-  document: CatalogTagDocument
+  vector: Int8Array,
+  scale: number
 ): number {
-  const { vector } = document;
   if (query.length !== vector.length) return 0;
   let dot = 0;
   for (let i = 0; i < vector.length; i++) dot += query[i] * vector[i];
-  return dot * document.inverseNorm;
+  return dot * scale;
+}
+
+function individualScores(
+  labels: Map<string, CatalogLabel>,
+  weights: Float64Array
+) {
+  const scores = new Float64Array(labels.size);
+  for (const { id, vector } of labels.values()) {
+    scores[id] = fieldSimilarity(
+      weights,
+      vector.values,
+      vector.squaredNorm ? 1 / Math.sqrt(vector.squaredNorm) : 0
+    );
+  }
+  return scores;
+}
+
+function bestTag(ids: Uint16Array, scores: Float64Array): number {
+  let best = 0;
+  for (const id of ids) best = Math.max(best, scores[id]);
+  return best;
 }
 
 const matchesFilters = (document: CatalogTagDocument, filters: SmartFilters) =>
@@ -146,35 +157,6 @@ function meanTags(
   return sum?.some((value) => value !== 0) ? quantize(sum) : undefined;
 }
 
-function bestLabels(
-  labels: Iterable<CatalogLabel>,
-  vector: Buffer,
-  limit: number,
-  field: 'vector' | 'context'
-): string[] {
-  const query = labelVector(vector);
-  const ranked: { name: string; score: number }[] = [];
-  for (const label of labels) {
-    const candidate = label[field];
-    if (!candidate) continue;
-    const values = candidate.values;
-    let dot = 0;
-    const scale = query.squaredNorm * candidate.squaredNorm;
-    if (scale && query.values.length === values.length) {
-      for (let i = 0; i < values.length; i++)
-        dot += query.values[i] * values[i];
-    }
-    ranked.push({
-      name: label.name,
-      score: scale ? dot / Math.sqrt(scale) : 0,
-    });
-  }
-  return ranked
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit)
-    .map(({ name }) => name);
-}
-
 /** Reuse the synopsis embedding model to compare actual tags as a separate field. */
 export class CatalogTagIndex {
   private store?: SmartStore;
@@ -182,7 +164,10 @@ export class CatalogTagIndex {
   private revision?: string;
   private nextRefreshAt = 0;
   private pending?: Promise<boolean>;
-  private readonly labelSearches = new LRUCache<string, string[]>({ max: 64 });
+  private readonly queryScores = new WeakMap<
+    Buffer,
+    { snapshot: Snapshot; scores: Float64Array }
+  >();
 
   get ready(): boolean {
     return !!this.snapshot?.labels.size;
@@ -198,7 +183,6 @@ export class CatalogTagIndex {
     if (this.store !== store) {
       this.store = store;
       this.snapshot = undefined;
-      this.labelSearches.clear();
       this.revision = undefined;
       this.nextRefreshAt = 0;
       this.pending = undefined;
@@ -212,7 +196,6 @@ export class CatalogTagIndex {
         signal.throwIfAborted();
         if (this.pending !== pending) return false;
         this.snapshot = snapshot;
-        this.labelSearches.clear();
         this.revision = revision;
         return true;
       })
@@ -283,11 +266,15 @@ export class CatalogTagIndex {
     const labels = new Map<string, CatalogLabel>();
     for (const [key, term] of vocabulary) {
       const vector = vectors.get(key);
-      if (vector) labels.set(key, { ...term, vector: labelVector(vector) });
+      if (vector)
+        labels.set(key, {
+          frequency: term.frequency,
+          id: labels.size,
+          vector: labelVector(vector),
+        });
     }
     const documents: CatalogTagDocument[] = [];
     const vectorsByTitle = new Map<string, Buffer>();
-    const contexts = new Map<string, { vector: number[]; count: number }>();
     for (let i = 0; i < rows.length; i++) {
       if (i % 1024 === 0) {
         signal.throwIfAborted();
@@ -297,83 +284,49 @@ export class CatalogTagIndex {
       const tags = keywords.split('\n');
       const vector = meanTags(tags, labels);
       if (!vector) continue;
-      const signedVector = signed(vector);
+      const indices = Array.from(new Set(tags.map(catalogTagKey))).flatMap(
+        (key) => {
+          const label = labels.get(key);
+          return label ? [label.id] : [];
+        }
+      );
+      const synopsisValues = synopsis ? signed(synopsis) : undefined;
       const document = {
         ...metadata,
         genreIds: JSON.parse(genres) as number[],
-        vector: signedVector,
-        inverseNorm: inverseNorm(signedVector),
         quality: 0.045 * ratingEvidence(metadata),
         audience: 0.005 * Math.log1p(Math.max(0, metadata.voteCount)),
+        tagIds: Uint16Array.from(indices),
+        synopsis: synopsisValues,
+        synopsisInverseNorm: synopsisValues ? inverseNorm(synopsisValues) : 0,
       };
       documents.push(document);
       vectorsByTitle.set(titleKey(document), vector);
-      if (!synopsis) continue;
-      const synopsisValues = signed(synopsis);
-      for (const key of new Set(tags.map(catalogTagKey))) {
-        const label = labels.get(key);
-        if (
-          !label ||
-          label.frequency < 2 ||
-          label.vector.values.length !== synopsis.length
-        )
-          continue;
-        const context = contexts.get(key) ?? {
-          vector: new Array<number>(synopsis.length).fill(0),
-          count: 0,
-        };
-        if (context.count >= contextSampleSize) continue;
-        sumVector(context.vector, synopsisValues);
-        context.count++;
-        contexts.set(key, context);
-      }
-    }
-    for (const [key, context] of contexts) {
-      const label = labels.get(key);
-      if (label && context.vector.some((component) => component !== 0))
-        label.context = labelVector(quantize(context.vector));
     }
     return { labels, documents, vectorsByTitle };
   }
 
-  labels(
-    query: Buffer,
-    fragments: readonly Buffer[] = [],
-    limit = 160
-  ): string[] {
-    if (!this.snapshot) return [];
-    const { labels } = this.snapshot;
-    const parts = fragments.slice(0, 4);
-    const key = JSON.stringify([
-      limit,
-      query.toString('base64'),
-      ...parts.map((part) => part.toString('base64')),
-    ]);
-    const cached = this.labelSearches.get(key);
-    if (cached) return [...cached];
-    const nearest = bestLabels(
-      labels.values(),
-      query,
-      Math.max(24, limit),
-      'vector'
-    );
-    const result = [
-      ...new Set([
-        ...nearest.slice(0, 24),
-        ...bestLabels(labels.values(), query, 48, 'context'),
-        ...parts.flatMap((fragment, index) =>
-          bestLabels(
-            labels.values(),
-            fragment,
-            index === 0 ? 144 : 24,
-            'vector'
-          )
-        ),
-        ...nearest,
-      ]),
-    ].slice(0, limit);
-    this.labelSearches.set(key, result);
-    return [...result];
+  private scoresForQuery(snapshot: Snapshot, vector: Buffer): Float64Array {
+    const cached = this.queryScores.get(vector);
+    if (cached?.snapshot === snapshot) return cached.scores;
+    const scores = individualScores(snapshot.labels, queryWeights(vector));
+    this.queryScores.set(vector, { snapshot, scores });
+    return scores;
+  }
+
+  /** Read the best observed keyword for every title, including dense-only hits. */
+  scoring(query: Buffer): ((document: SmartDocument) => number) | undefined {
+    const snapshot = this.snapshot;
+    if (!snapshot) return;
+    const scores = this.scoresForQuery(snapshot, query);
+    return ({ keywords }) => {
+      let best = 0;
+      for (const tag of keywords ?? []) {
+        const label = snapshot.labels.get(catalogTagKey(tag));
+        if (label) best = Math.max(best, scores[label.id]);
+      }
+      return best;
+    };
   }
 
   async search(
@@ -404,13 +357,16 @@ export class CatalogTagIndex {
           ? target.vector
           : (snapshot.vectorsByTitle.get(titleKey(target.seed)) ??
             meanTags(target.seed.keywords ?? [], snapshot.labels));
-      const selected =
-        'vector' in target && target.labels
-          ? meanTags(target.labels.slice(0, 5), snapshot.labels)
-          : undefined;
+      const weights = primary && queryWeights(primary);
+      const scores = weights
+        ? 'vector' in target
+          ? this.scoresForQuery(snapshot, target.vector)
+          : individualScores(snapshot.labels, weights)
+        : undefined;
       return {
         seed,
-        weights: primary && queryWeights(primary, selected),
+        weights,
+        scores,
         ranked: [] as CatalogTagHit[],
       };
     });
@@ -423,17 +379,18 @@ export class CatalogTagIndex {
       }
       const document = snapshot.documents[i];
       if (!matchesFilters(document, filters)) continue;
-      for (const { seed, weights, ranked } of active) {
+      for (const { seed, weights, scores, ranked } of active) {
         if (
           !weights ||
+          !scores ||
           (seed &&
             (document.source !== seed.source ||
               (document.sourceId === seed.sourceId &&
                 document.mediaType === seed.mediaType)))
         )
           continue;
-        const relevanceScore = fieldSimilarity(weights, document);
-        if (relevanceScore <= 0) continue;
+        const relevanceScore = bestTag(document.tagIds, scores);
+        if (relevanceScore <= (seed ? 0 : 0.38)) continue;
         const overlap =
           seed?.genreIds.filter((genre) => document.genreIds.includes(genre))
             .length ?? 0;
@@ -441,7 +398,17 @@ export class CatalogTagIndex {
           ? (0.15 * (2 * overlap)) /
             Math.max(1, seed.genreIds.length + document.genreIds.length)
           : document.audience;
-        const score = relevanceScore + geometry + document.quality;
+        // For search, combine evidence before truncating the tagged candidates.
+        // A title can be strong in two fields without leading either field alone.
+        const combined =
+          !seed && document.synopsis
+            ? fieldSimilarity(
+                weights,
+                document.synopsis,
+                document.synopsisInverseNorm
+              ) + directTagBoost(relevanceScore)
+            : relevanceScore;
+        const score = combined + geometry + document.quality;
         const worst = ranked.at(-1);
         if (
           ranked.length === count &&

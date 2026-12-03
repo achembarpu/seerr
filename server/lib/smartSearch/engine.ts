@@ -9,6 +9,7 @@ import path from 'path';
 import { pipeline } from 'stream/promises';
 import { setTimeout as delay } from 'timers/promises';
 import { promisify } from 'util';
+import { embeddingModel, queryEmbeddingText } from './embeddingModel';
 
 const execFileAsync = promisify(execFile);
 
@@ -29,14 +30,7 @@ export function parseDevices(output: string): InferenceDevice[] {
   });
 }
 
-const externalModelAlias = 'seerr-bekko-q8-0b021421';
-const embeddingModel = {
-  name: 'bekko-embedding-v1-a8m-Q8_0.gguf',
-  hash: '0b0214214287e90ffb98ffb47e1071e5b193fb420d1d99b2ec8aab0ebb507fc0',
-  bytes: 118639520,
-  repository: 'hotchpotch/bekko-embedding-v1-a8m-GGUF',
-  revision: '4acacdea60b9393ae247a6ebf5b5707938c9755b',
-};
+const externalModelAlias = 'seerr-embeddinggemma-2-q8-2188ac1d';
 async function checksum(
   filename: string,
   signal: AbortSignal
@@ -253,7 +247,7 @@ export class EmbeddingEngine {
     this.externalKey = key;
     this.phase = 'ready';
     try {
-      await this.embed(['test']);
+      await this.embed([queryEmbeddingText('test')]);
       signal.throwIfAborted();
       this.activeDevice = 'external';
     } catch (error) {
@@ -280,11 +274,11 @@ export class EmbeddingEngine {
         '--pooling',
         'mean',
         '--ctx-size',
-        metal ? '2048' : '512',
+        '2048',
         '--threads',
         '2',
         '--parallel',
-        metal ? '4' : '1',
+        '1',
         ...(metal ? ['--batch-size', '1024', '--ubatch-size', '1024'] : []),
         '--host',
         '127.0.0.1',
@@ -340,7 +334,7 @@ export class EmbeddingEngine {
           continue;
         }
         this.phase = 'ready';
-        await this.embed(['test']);
+        await this.embed([queryEmbeddingText('test')]);
         signal.throwIfAborted();
         this.activeDevice = device ?? 'cpu';
         return;
@@ -432,11 +426,11 @@ export class EmbeddingEngine {
       data.length !== texts.length ||
       data.some(
         (vector) =>
-          vector.length !== 384 ||
+          vector.length !== embeddingModel.dimensions ||
           vector.some((value) => !Number.isFinite(value))
       )
     )
       throw new Error('Invalid embedding response');
-    return data;
+    return data.map((vector) => vector.slice(0, embeddingModel.retained));
   }
 }

@@ -50,7 +50,7 @@ it('uses real keyword sidecars and respects an explicit genre filter', async () 
   });
 });
 
-it('uses interpreted tags only from the actual catalog and honors user format choices', async () => {
+it('honors user format choices when preparing and ranking natural-language queries', async () => {
   let calls = 0;
   const topics: string[] = [];
   await withCatalog(
@@ -72,14 +72,11 @@ it('uses interpreted tags only from the actual catalog and honors user format ch
           vector: quantize([0.75, 0.25]),
         },
       ]);
-      await store.setKeywords('tmdb', 'tv', '1', ['book-shop']);
       const query = 'Une série un peu onirique dans une librairie';
       const topic = 'un peu onirique dans une librairie';
       const result = await service.search(query, {});
       assert.equal(result.inferredFormat, 'tv');
       assert.equal(topics.at(-1), topic);
-      assert.equal(result.matches[0].document.sourceId, '1');
-      assert.deepEqual(result.matches[0].topics, ['book-shop']);
       assert.ok(
         result.matches.every(({ document }) => document.mediaType === 'tv')
       );
@@ -122,9 +119,9 @@ it('uses interpreted tags only from the actual catalog and honors user format ch
         calls++;
         return { topic: 'un peu onirique dans une librairie', format: 'tv' };
       },
-      async selectTags(topic) {
+      async rerank(topic, matches) {
         topics.push(topic);
-        return ['bookshop', 'dreamlike'];
+        return matches;
       },
     }
   );
@@ -276,7 +273,10 @@ it('passes equivalent requested formats to search and reranking as filters', asy
       assert.ok(
         single.matches.every(({ document }) => document.mediaType === 'movie')
       );
-      assert.deepEqual(traces.embedding, ['cozy animated', 'cozy animated']);
+      assert.deepEqual(traces.embedding, [
+        'task: search result | query: cozy animated',
+        'task: search result | query: cozy animated',
+      ]);
       assert.deepEqual(traces.rerank, ['cozy animated', 'cozy animated']);
     },
     {
@@ -346,7 +346,7 @@ it('returns the original catalog order when reranking stalls', async () => {
 async function withCatalog(
   run: (service: SmartSearchService, store: SmartStore) => Promise<void>,
   model?: Pick<CatalogDecisions, 'describe'> &
-    Partial<Pick<CatalogDecisions, 'selectTags' | 'rerank'>>,
+    Partial<Pick<CatalogDecisions, 'rerank'>>,
   trace?: { embedding: string[]; rerank: string[] }
 ) {
   const directory = await mkdtemp(path.join(tmpdir(), 'seerr-catalog-search-'));
@@ -382,7 +382,6 @@ async function withCatalog(
       ? {
           available: true,
           describe: model.describe,
-          selectTags: model.selectTags ?? (async () => []),
           rerank:
             model.rerank ??
             (async (topic, matches) => {

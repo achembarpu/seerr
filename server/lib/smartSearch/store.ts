@@ -5,6 +5,7 @@ import { LRUCache } from 'lru-cache';
 import { endianness } from 'node:os';
 import path from 'node:path';
 import sqlite3 from 'sqlite3';
+import { documentEmbeddingText } from './embeddingModel';
 import {
   hydrateCatalogRatings,
   ratingSnapshotName,
@@ -79,7 +80,7 @@ export const documentText = (document: SmartDocument): string => {
 export const embeddingTextHash = (text: string): string =>
   createHash('sha256').update(text).digest('hex');
 export const documentHash = (document: SmartDocument): string =>
-  embeddingTextHash(documentText(document));
+  embeddingTextHash(documentEmbeddingText(document));
 
 type Row = {
   id: number;

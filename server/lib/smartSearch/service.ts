@@ -20,6 +20,12 @@ import {
 } from './catalogSearch';
 import { CatalogTagIndex } from './catalogTagIndex';
 import { DecisionEngine } from './decisionEngine';
+import {
+  documentEmbeddingText,
+  embeddingCatalog,
+  queryEmbeddingText,
+  tagEmbeddingText,
+} from './embeddingModel';
 import { EmbeddingEngine } from './engine';
 import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
@@ -40,7 +46,6 @@ import {
 import {
   SmartStore,
   documentHash,
-  documentText,
   embeddingTextHash,
   foldText,
   plotSearchWords,
@@ -197,15 +202,16 @@ export class SmartSearchService {
     ),
     private readonly source: MetadataSource = new TmdbMetadataSource(),
     private readonly createStore: () => SmartStore = () =>
-      new SmartStore(path.join(appDataPath(), 'smart-search.sqlite3')),
+      new SmartStore(path.join(appDataPath(), embeddingCatalog)),
     private readonly decisions?: Pick<
       CatalogDecisions,
-      'available' | 'describe' | 'selectTags' | 'rerank' | 'stop'
+      'available' | 'describe' | 'rerank' | 'stop'
     >,
     private readonly tagIndex?: Pick<
       CatalogTagIndex,
-      'ready' | 'labels' | 'search' | 'searchMany' | 'refresh'
-    >
+      'ready' | 'search' | 'searchMany' | 'refresh'
+    > &
+      Partial<Pick<CatalogTagIndex, 'scoring'>>
   ) {}
   private retrievalWarning?: string;
   private denseBusy = false;
@@ -453,7 +459,7 @@ export class SmartSearchService {
         async (labels, batchSignal) => {
           await this.startEngine();
           batchSignal.throwIfAborted();
-          return this.engine.embed(labels, batchSignal);
+          return this.engine.embed(labels.map(tagEmbeddingText), batchSignal);
         },
         signal
       );
@@ -689,7 +695,7 @@ export class SmartSearchService {
       documents.map((doc) => doc.sourceId)
     );
     const prepared = documents.map((document) => {
-      const text = documentText(document);
+      const text = documentEmbeddingText(document);
       return { document, text, hash: embeddingTextHash(text) };
     });
     const changed = prepared.filter(
@@ -1395,14 +1401,10 @@ export class SmartSearchService {
         if (!(await warming))
           throw new Error('Local embedding model is unavailable');
         signal?.throwIfAborted();
-        const fragments =
-          analysis && this.tagIndex?.ready
-            ? plotSearchWords(topic).slice(0, 4)
-            : [];
         const vectors = await optional(
           (stage) =>
             this.engine.embed(
-              [topic, ...fragments],
+              [queryEmbeddingText(topic)],
               stage ?? AbortSignal.timeout(3000),
               3000
             ),
@@ -1416,7 +1418,7 @@ export class SmartSearchService {
         ([result]) => result
       );
       const constraints = intent.filters;
-      // These catalog paths can run while the model scores potential tags.
+      // Text retrieval can run while the encoder prepares the query.
       const denseSearch = embedding.then(([vector]) =>
         store && vector
           ? this.searchDense(vector, constraints, 700, signal)
@@ -1427,22 +1429,6 @@ export class SmartSearchService {
         store?.searchLexical(topic, constraints, 100, signal) ?? [],
         store?.searchKeywords(topic, constraints, 100, signal) ?? [],
       ]);
-      const tagsFromModel =
-        analysis && decisions
-          ? await (async () => {
-              const result = await embeddedQuery;
-              const [vector, ...fragments] =
-                result.status === 'fulfilled' ? result.value : [];
-              const labels = vector
-                ? (this.tagIndex?.labels(vector, fragments) ?? [])
-                : [];
-              return optional(
-                (stage) => decisions.selectTags(topic, labels, stage),
-                [],
-                450
-              );
-            })()
-          : [];
       signal?.throwIfAborted();
       const semantic = (async () => {
         const result = await embeddedQuery;
@@ -1452,30 +1438,16 @@ export class SmartSearchService {
         const [[scan], tagNeighbors] = await Promise.all([
           pendingDense,
           this.tagIndex
-            ?.search(
-              store,
-              { vector, labels: tagsFromModel },
-              constraints,
-              64,
-              signal
-            )
+            ?.search(store, { vector }, constraints, 64, signal)
             .catch(() => []) ?? [],
         ]);
         if (scan.status === 'rejected') throw scan.reason;
         return { vector, dense: scan.value, tagNeighbors };
       })();
       const pendingSemantic = Promise.allSettled([semantic]);
-      const [[lexical, tags], [inferredTags, shortTags]] = await Promise.all([
+      const [[lexical, tags], [shortTags]] = await Promise.all([
         localText,
         Promise.allSettled([
-          tagsFromModel.length
-            ? (store?.searchCatalogTags(
-                tagsFromModel,
-                constraints,
-                signal,
-                220
-              ) ?? [])
-            : [],
           intent.wantsShorts
             ? (store?.searchCatalogTags(
                 ['short film'],
@@ -1529,7 +1501,7 @@ export class SmartSearchService {
       this.retrievalWarning =
         !store ||
         failed ||
-        [embedded, lexical, tags, inferredTags, shortTags].some(
+        [embedded, lexical, tags, shortTags].some(
           (result) => result.status === 'rejected'
         )
           ? 'Some search sources are unavailable; showing available results.'
@@ -1542,10 +1514,9 @@ export class SmartSearchService {
           dense,
           lexical: available(lexical),
           tags: available(tags),
-          inferredTags: available(inferredTags),
-          verifiedTags: tagsFromModel,
           shortTags: available(shortTags),
           tagNeighbors,
+          scoreCatalogTags: vector && this.tagIndex?.scoring?.(vector),
           remote: documents
             .filter((document) => matchesFilters(document, constraints))
             .map((document) => ({ document, score: 0 })),
@@ -1649,7 +1620,7 @@ export class SmartSearchService {
         ]);
         if (document) {
           const [embedding] = await this.engine.embed(
-            [documentText(document)],
+            [documentEmbeddingText(document)],
             AbortSignal.timeout(2000)
           );
           seed = { document, vector: quantize(embedding) };
@@ -1726,7 +1697,10 @@ export class SmartSearchService {
       return vectors;
 
     const embeddings = await this.engine
-      .embed([...missing.values()].map(documentText), AbortSignal.timeout(900))
+      .embed(
+        [...missing.values()].map(documentEmbeddingText),
+        AbortSignal.timeout(900)
+      )
       .catch(() => []);
     if (embeddings.length !== missing.size || runtime.aborted) return vectors;
 

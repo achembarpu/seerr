@@ -54,7 +54,7 @@ if (args.includes('--list-devices')) {
 fs.appendFileSync(${JSON.stringify(path.join(directory, 'launches'))}, args.join(' ') + '\\n');
 const gpu = args[args.indexOf('--device') + 1] === 'Vulkan0';
 if (gpu && !process.env.FAKE_GPU_FAIL_PROBE) process.exit(1);
-http.createServer((req, res) => { if (gpu && req.url === '/v1/embeddings') { res.writeHead(500); res.end(); return; } res.writeHead(200); res.end(req.url === '/v1/embeddings' ? JSON.stringify({data: [{index: 0, embedding: Array(384).fill(0)}]}) : '{}'); }).listen(Number(args[args.indexOf('--port') + 1]), '127.0.0.1');
+http.createServer((req, res) => { if (gpu && req.url === '/v1/embeddings') { res.writeHead(500); res.end(); return; } res.writeHead(200); res.end(req.url === '/v1/embeddings' ? JSON.stringify({data: [{index: 0, embedding: Array(768).fill(0)}]}) : '{}'); }).listen(Number(args[args.indexOf('--port') + 1]), '127.0.0.1');
 `,
       { mode: 0o755 }
     );
@@ -163,7 +163,7 @@ http.createServer((req, res) => { if (gpu && req.url === '/v1/embeddings') { res
 describe('host inference', () => {
   it('checks the model identity and authenticates embedding requests', async () => {
     const key = 'a'.repeat(32);
-    let model = 'seerr-bekko-q8-0b021421';
+    let model = 'seerr-embeddinggemma-2-q8-2188ac1d';
     let offline = false;
     const server = createServer((request, response) => {
       if (offline) {
@@ -175,7 +175,7 @@ describe('host inference', () => {
       } else {
         response.end(
           JSON.stringify({
-            data: [{ index: 0, embedding: Array(384).fill(1) }],
+            data: [{ index: 0, embedding: Array(768).fill(1) }],
           })
         );
       }
@@ -191,7 +191,7 @@ describe('host inference', () => {
     try {
       await engine.start(new AbortController().signal);
       assert.equal(engine.activeDevice, 'external');
-      assert.equal((await engine.embed(['example']))[0].length, 384);
+      assert.equal((await engine.embed(['example']))[0].length, 256);
       offline = true;
       await assert.rejects(engine.embed(['example']));
       assert.equal(engine.phase, 'idle');
@@ -246,8 +246,8 @@ it('retries an oversized local embedding with the model context limit', async ()
       response.end(
         JSON.stringify({
           data: [
-            { index: 1, embedding: Array(384).fill(2) },
-            { index: 0, embedding: Array(384).fill(1) },
+            { index: 1, embedding: Array(768).fill(2) },
+            { index: 0, embedding: Array(768).fill(1) },
           ],
         })
       );

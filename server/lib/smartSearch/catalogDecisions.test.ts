@@ -3,39 +3,6 @@ import { it } from 'node:test';
 import { CatalogDecisions } from './catalogDecisions';
 import type { SmartMatch } from './store';
 
-it('grounds expansion in offered tags and caches the result for equivalent topics', async () => {
-  let calls = 0;
-  const decisions = new CatalogDecisions({
-    available: true,
-    stop() {},
-    async decideWithText() {
-      throw new Error('Unexpected interpretation');
-    },
-    async decide(state, questions) {
-      calls++;
-      assert.equal(questions.tags.criteria.t0, 'city at night');
-      assert.deepEqual(state, { request: 'cities after dark' });
-      return {
-        tags: {
-          choice: 't0',
-          confidence: 0.68,
-          probabilities: { t0: 0.68, t1: 0.02, invented: 0.99, none: 0.3 },
-        },
-      };
-    },
-  });
-  for (let i = 0; i < 2; i++) {
-    assert.deepEqual(
-      await decisions.selectTags('cities after dark', [
-        'city at night',
-        'night vision',
-      ]),
-      ['city at night']
-    );
-  }
-  assert.equal(calls, 1);
-});
-
 it('holds eligibility and scores constant when the decision model reorders a list', async () => {
   const match = (title: string, score: number): SmartMatch => ({
     document: {

@@ -8,9 +8,6 @@ import {
 import { documentText, type SmartMatch } from './store';
 import type { SmartDocument } from './types';
 
-const tagQuestion =
-  'Choose a catalog tag that conveys the requested atmosphere, tone, theme or premise. Ignore a tag that only repeats the requested format or medium. A tag must help find good matches for this request. Choose none if no listed tag helps.';
-
 function titleEvidence(
   document: SmartDocument,
   topics: readonly string[] = []
@@ -30,14 +27,9 @@ function titleEvidence(
   };
 }
 
-/** Both decisions use one local worker and title evidence already in the catalog. */
+/** Query interpretation and reranking share one local decision worker. */
 export class CatalogDecisions {
   private readonly requests = new LRUCache<string, SearchQuery>({
-    max: 128,
-    ttl: 30 * 60 * 1000,
-  });
-
-  private readonly tags = new LRUCache<string, string[]>({
     max: 128,
     ttl: 30 * 60 * 1000,
   });
@@ -73,44 +65,6 @@ export class CatalogDecisions {
       return result;
     } catch {
       return undefined;
-    }
-  }
-
-  async selectTags(
-    request: string,
-    labels: readonly string[],
-    signal?: AbortSignal
-  ): Promise<string[]> {
-    if (!this.available || signal?.aborted || !labels.length) return [];
-    const key = JSON.stringify([request, labels]);
-    const cached = this.tags.get(key);
-    if (cached) return cached;
-    const criteria = Object.fromEntries(
-      labels.slice(0, 160).map((label, index) => [`t${index}`, label])
-    );
-    try {
-      const { tags } = await this.engine.decide(
-        { request },
-        {
-          tags: {
-            type: 'choice',
-            instructions: tagQuestion,
-            criteria: { none: 'No label helps', ...criteria },
-          },
-        },
-        signal
-      );
-      signal?.throwIfAborted();
-      const cutoff = Math.max(0.004, tags.probabilities.none * 0.25);
-      const verified = Object.entries(tags.probabilities)
-        .filter(([id, score]) => Object.hasOwn(criteria, id) && score >= cutoff)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 10)
-        .map(([id]) => criteria[id]);
-      this.tags.set(key, verified);
-      return verified;
-    } catch {
-      return [];
     }
   }
 
@@ -180,7 +134,6 @@ export class CatalogDecisions {
 
   stop(): void {
     this.requests.clear();
-    this.tags.clear();
     this.fits.clear();
     this.engine.stop();
   }

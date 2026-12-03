@@ -70,10 +70,6 @@ it('uses actual sidecar tags for both a query and a seed, independently of plot'
   assert.equal(await index.refresh(store, embed, signal), false);
 
   const query = quantize([1, 0, 0]);
-  const labels = index.labels(query, [], 2);
-  assert.deepEqual(labels, ['gentle', 'whimsical']);
-  labels.pop();
-  assert.deepEqual(index.labels(query, [], 2), ['gentle', 'whimsical']);
   const matches = await index.search(
     store,
     { vector: query },
@@ -131,4 +127,46 @@ it('keeps new labels from a canceled build invisible until refresh resumes', asy
   assert.deepEqual(await store.catalogTagEmbeddings(signal), new Map());
   assert.equal(await index.refresh(store, async () => [[1, 0]], signal), true);
   assert.equal(index.ready, true);
+});
+
+it('preserves one strong catalog tag through unrelated tags in search and similar titles', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const seed = film('1', { keywords: ['meditative'] });
+  const tagged = film('2', {
+    keywords: ['quiet', 'mountains', 'cooking', 'competition'],
+  });
+  const unrelated = film('3', { keywords: ['mountains'] });
+  await store.upsertBatch(
+    [seed, tagged, unrelated].map((document) => ({
+      document,
+      vector: quantize([0, 0, 1]),
+    }))
+  );
+  const vectors = new Map([
+    ['meditative', [1, 0, 0]],
+    ['quiet', [1, 0, 0]],
+    ['mountains', [0, 1, 0]],
+    ['cooking', [0, 1, 0]],
+    ['competition', [0, 1, 0]],
+  ]);
+  const index = new CatalogTagIndex();
+  const signal = new AbortController().signal;
+  await index.refresh(
+    store,
+    async (tags) => tags.map((tag) => vectors.get(tag)!),
+    signal
+  );
+  const query = quantize([1, 0, 0]);
+  const score = index.scoring(query);
+  assert.equal(score?.(tagged), 1);
+  assert.equal(score?.(unrelated), 0);
+  const search = await index.search(store, { vector: query }, {}, 5, signal);
+  assert.deepEqual(
+    search.map(({ document }) => document.sourceId),
+    ['1', '2']
+  );
+  const similar = await index.search(store, { seed }, {}, 5, signal);
+  assert.equal(similar[0]?.document.sourceId, '2');
 });
