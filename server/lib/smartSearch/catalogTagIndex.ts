@@ -51,12 +51,14 @@ type CatalogLabel = {
   id: number;
   vector: LabelVector;
   frequency: number;
+  seedWeight: number;
 };
 
 type Snapshot = {
   labels: Map<string, CatalogLabel>;
   documents: CatalogTagDocument[];
-  vectorsByTitle: Map<string, Buffer>;
+  labelsById: CatalogLabel[];
+  tagsByTitle: Map<string, Uint16Array>;
   genreAdjustments: Map<number, Float64Array>;
 };
 
@@ -140,24 +142,30 @@ const matchesFilters = (document: CatalogTagDocument, filters: SmartFilters) =>
   (filters.minVotes === undefined || document.voteCount >= filters.minVotes) &&
   (filters.genre === undefined || document.genreIds.includes(filters.genre));
 
-function sumVector(sum: number[], vector: Int8Array, weight = 1): void {
+function sumVector(sum: number[], vector: Int8Array, weight: number): void {
   for (let i = 0; i < vector.length; i++) sum[i] += vector[i] * weight;
 }
 
 function meanTags(
-  tags: readonly string[],
-  labels: Map<string, CatalogLabel>
+  ids: Uint16Array,
+  labels: readonly CatalogLabel[]
 ): Buffer | undefined {
-  const keys = new Set(tags.map(catalogTagKey));
-  let sum: number[] | undefined;
-  for (const key of keys) {
-    const label = labels.get(key);
-    if (!label) continue;
-    sum ??= new Array<number>(label.vector.values.length).fill(0);
-    const weight = 1 + 0.15 * Math.log10(1 + 3000 / label.frequency);
-    sumVector(sum, label.vector.values, weight);
+  if (!ids.length) return undefined;
+  const sum = new Array<number>(labels[ids[0]].vector.values.length).fill(0);
+  for (const id of ids) {
+    const { vector, seedWeight } = labels[id];
+    sumVector(sum, vector.values, seedWeight);
   }
-  return sum?.some((value) => value !== 0) ? quantize(sum) : undefined;
+  return sum.some((value) => value !== 0) ? quantize(sum) : undefined;
+}
+
+function tagIds(tags: readonly string[], labels: Map<string, CatalogLabel>) {
+  return Uint16Array.from(
+    Array.from(new Set(tags.map(catalogTagKey))).flatMap((key) => {
+      const label = labels.get(key);
+      return label ? [label.id] : [];
+    })
+  );
 }
 
 /** Reuse the synopsis embedding model to compare actual tags as a separate field. */
@@ -272,50 +280,45 @@ export class CatalogTagIndex {
       if (vector)
         labels.set(key, {
           frequency: term.frequency,
+          seedWeight: 1 + 0.15 * Math.log10(1 + 3000 / term.frequency),
           id: labels.size,
           vector: labelVector(vector),
         });
     }
     const documents: CatalogTagDocument[] = [];
     const genreAdjustments = new Map<number, Float64Array>();
-    const vectorsByTitle = new Map<string, Buffer>();
+    const labelsById = [...labels.values()];
+    const tagsByTitle = new Map<string, Uint16Array>();
     for (let i = 0; i < rows.length; i++) {
       if (i % 1024 === 0) {
         signal.throwIfAborted();
         await setImmediate();
       }
       const { keywords, synopsis, genres, ...metadata } = rows[i];
-      const tags = keywords.split('\n');
-      const vector = meanTags(tags, labels);
-      if (!vector) continue;
+      const indices = tagIds(keywords.split('\n'), labels);
+      if (!indices.some((id) => labelsById[id].vector.squaredNorm > 0))
+        continue;
       const genreIds = JSON.parse(genres) as number[];
-      const indices = Array.from(new Set(tags.map(catalogTagKey))).flatMap(
-        (key) => {
-          const label = labels.get(key);
-          if (!label) return [];
-          for (const genre of genreIds) {
-            let counts = genreAdjustments.get(genre);
-            if (!counts) {
-              counts = new Float64Array(labels.size);
-              genreAdjustments.set(genre, counts);
-            }
-            counts[label.id]++;
-          }
-          return [label.id];
+      for (const genre of genreIds) {
+        let counts = genreAdjustments.get(genre);
+        if (!counts) {
+          counts = new Float64Array(labels.size);
+          genreAdjustments.set(genre, counts);
         }
-      );
+        for (const id of indices) counts[id]++;
+      }
       const synopsisValues = synopsis ? signed(synopsis) : undefined;
       const document = {
         ...metadata,
         genreIds,
         quality: 0.045 * ratingEvidence(metadata),
         audience: 0.005 * Math.log1p(Math.max(0, metadata.voteCount)),
-        tagIds: Uint16Array.from(indices),
+        tagIds: indices,
         synopsis: synopsisValues,
         synopsisInverseNorm: synopsisValues ? inverseNorm(synopsisValues) : 0,
       };
       documents.push(document);
-      vectorsByTitle.set(titleKey(document), vector);
+      tagsByTitle.set(titleKey(document), indices);
     }
     // Metadata already says whether the genre matches. Tags that largely
     // restate that metadata contribute less independent topical evidence.
@@ -324,7 +327,7 @@ export class CatalogTagIndex {
         adjustments[id] = 0.24 * (adjustments[id] / (frequency + 12)) ** 2;
       }
     }
-    return { labels, documents, vectorsByTitle, genreAdjustments };
+    return { labels, labelsById, documents, tagsByTitle, genreAdjustments };
   }
 
   private scoresForQuery(snapshot: Snapshot, vector: Buffer): Float64Array {
@@ -385,11 +388,16 @@ export class CatalogTagIndex {
     if (!snapshot || count <= 0) return targets.map(() => []);
     const queries = targets.map((target) => {
       const seed = 'seed' in target ? target.seed : undefined;
+      // Use the published sidecar tags rather than re-reading each indexed seed.
+      const indexedTags = seed && snapshot.tagsByTitle.get(titleKey(seed));
       const primary =
         'vector' in target
           ? target.vector
-          : (snapshot.vectorsByTitle.get(titleKey(target.seed)) ??
-            meanTags(target.seed.keywords ?? [], snapshot.labels));
+          : ((indexedTags && meanTags(indexedTags, snapshot.labelsById)) ??
+            meanTags(
+              tagIds(target.seed.keywords ?? [], snapshot.labels),
+              snapshot.labelsById
+            ));
       const weights = primary && queryWeights(primary);
       const scores = weights
         ? 'vector' in target

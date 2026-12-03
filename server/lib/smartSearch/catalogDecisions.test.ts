@@ -34,9 +34,11 @@ it('holds eligibility and scores constant when the decision model reorders a lis
     async decide(state, questions) {
       calls++;
       assert.equal(typeof state, 'string');
-      const evidence = JSON.parse(state as string);
-      assert.match(evidence.titles.r0.summary, /Fishing boats/);
-      assert.deepEqual(evidence.titles.r1.tags, ['fishing']);
+      assert.match(
+        String(state),
+        /r0: A \(movie\) \| Fishing boats head through rough waters\. \| fishing/
+      );
+      assert.match(String(state), /r1: B \(movie\).*\| fishing/);
       assert.deepEqual(Object.keys(questions.fit.criteria), ['r0', 'r1']);
       return {
         fit: {

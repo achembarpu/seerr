@@ -93,7 +93,13 @@ export class CatalogDecisions {
     );
     try {
       signal?.throwIfAborted();
-      const state = JSON.stringify({ request: query, titles });
+      const state = [
+        `Request: ${query}`,
+        ...Object.entries(titles).map(
+          ([id, { title, format, summary, tags }]) =>
+            `${id}: ${title} (${format}) | ${summary} | ${tags.join(', ')}`
+        ),
+      ].join('\n');
       let adjustments = this.fits.get(state);
       if (!adjustments) {
         const { fit } = await this.engine.decide(

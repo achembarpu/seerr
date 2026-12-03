@@ -207,3 +207,32 @@ it('discounts labels that repeat the requested genre and keeps distinct themes',
   );
   assert.equal(matches[0].document.sourceId, '29');
 });
+
+it('builds a seed vector from indexed sidecar tags even if the caller has older keywords', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const seed = film('1', { keywords: ['violent'] });
+  const close = film('2', { keywords: ['quiet'] });
+  const different = film('3', { keywords: ['violent'] });
+  await store.upsertBatch(
+    [seed, close, different].map((document) => ({
+      document,
+      vector: quantize([0, 0, 1]),
+    }))
+  );
+  await store.setKeywords('tmdb', 'movie', '1', ['quiet']);
+  const index = new CatalogTagIndex();
+  const signal = new AbortController().signal;
+  await index.refresh(
+    store,
+    async (tags) =>
+      tags.map((tag) => (tag === 'quiet' ? [1, 0, 0] : [0, 1, 0])),
+    signal
+  );
+  const matches = await index.search(store, { seed }, { genre: 16 });
+  assert.deepEqual(
+    matches.map(({ document }) => document.sourceId),
+    ['2']
+  );
+});
