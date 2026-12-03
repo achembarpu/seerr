@@ -199,7 +199,10 @@ export async function rankCatalogMatches(
         document.genreIds.some(
           (id) => id === genre || formatGenres.get(id)?.includes(genre)
         );
-      const tagScore = directTagBoost(scoreCatalogTags?.(document) ?? 0);
+      const tagStrength = scoreCatalogTags?.(document) ?? 0;
+      const tagScore =
+        directTagBoost(tagStrength) +
+        (genreFit ? 0.3 * Math.max(0, tagStrength - 0.69) : 0);
       const score =
         (similarity ?? 0) +
         0.055 * (text ?? 0) +

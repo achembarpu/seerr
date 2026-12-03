@@ -1438,7 +1438,13 @@ export class SmartSearchService {
         const [[scan], tagNeighbors] = await Promise.all([
           pendingDense,
           this.tagIndex
-            ?.search(store, { vector }, constraints, 64, signal)
+            ?.search(
+              store,
+              { vector, genreHint: intent.genreHint },
+              constraints,
+              64,
+              signal
+            )
             .catch(() => []) ?? [],
         ]);
         if (scan.status === 'rejected') throw scan.reason;
@@ -1516,7 +1522,8 @@ export class SmartSearchService {
           tags: available(tags),
           shortTags: available(shortTags),
           tagNeighbors,
-          scoreCatalogTags: vector && this.tagIndex?.scoring?.(vector),
+          scoreCatalogTags:
+            vector && this.tagIndex?.scoring?.(vector, intent.genreHint),
           remote: documents
             .filter((document) => matchesFilters(document, constraints))
             .map((document) => ({ document, score: 0 })),
@@ -1531,7 +1538,7 @@ export class SmartSearchService {
           ? await optional(
               (stage) => decisions.rerank(topic, ordered, stage),
               ordered,
-              650
+              700
             )
           : ordered;
       signal?.throwIfAborted();

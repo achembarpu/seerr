@@ -170,3 +170,40 @@ it('preserves one strong catalog tag through unrelated tags in search and simila
   const similar = await index.search(store, { seed }, {}, 5, signal);
   assert.equal(similar[0]?.document.sourceId, '2');
 });
+
+it('discounts labels that repeat the requested genre and keeps distinct themes', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const genreLabel = 'animated cartoon';
+  const topicalLabel = 'restful';
+  const documents = [
+    ...Array.from({ length: 28 }, (_, i) =>
+      film(String(i + 1), { keywords: [genreLabel] })
+    ),
+    film('29', { keywords: [topicalLabel] }),
+    film('30', { keywords: [topicalLabel], genreIds: [18] }),
+  ];
+  await store.upsertBatch(
+    documents.map((document) => ({ document, vector: quantize([0, 0, 1]) }))
+  );
+  const index = new CatalogTagIndex();
+  const signal = new AbortController().signal;
+  await index.refresh(
+    store,
+    async (tags) =>
+      tags.map((tag) => (tag === genreLabel ? [1, 0, 0] : [1, 0.3, 0])),
+    signal
+  );
+  const vector = quantize([1, 0, 0]);
+  const unadjusted = index.scoring(vector)!;
+  const genreAdjusted = index.scoring(vector, 16)!;
+  assert.ok(unadjusted(documents[0]) > unadjusted(documents[28]));
+  assert.ok(genreAdjusted(documents[0]) < genreAdjusted(documents[28]));
+  const matches = await index.search(
+    store,
+    { vector, genreHint: 16 },
+    { genre: 16 }
+  );
+  assert.equal(matches[0].document.sourceId, '29');
+});

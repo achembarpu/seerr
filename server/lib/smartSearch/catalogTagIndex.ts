@@ -9,7 +9,9 @@ import {
 import type { SmartDocument, SmartFilters } from './types';
 import { quantize } from './vectors';
 
-type CatalogTagTarget = { vector: Buffer } | { seed: SmartDocument };
+type CatalogTagTarget =
+  | { vector: Buffer; genreHint?: number }
+  | { seed: SmartDocument };
 
 type EmbedLabels = (
   labels: string[],
@@ -55,6 +57,7 @@ type Snapshot = {
   labels: Map<string, CatalogLabel>;
   documents: CatalogTagDocument[];
   vectorsByTitle: Map<string, Buffer>;
+  genreAdjustments: Map<number, Float64Array>;
 };
 
 export const directTagBoost = (similarity: number): number =>
@@ -274,6 +277,7 @@ export class CatalogTagIndex {
         });
     }
     const documents: CatalogTagDocument[] = [];
+    const genreAdjustments = new Map<number, Float64Array>();
     const vectorsByTitle = new Map<string, Buffer>();
     for (let i = 0; i < rows.length; i++) {
       if (i % 1024 === 0) {
@@ -284,16 +288,26 @@ export class CatalogTagIndex {
       const tags = keywords.split('\n');
       const vector = meanTags(tags, labels);
       if (!vector) continue;
+      const genreIds = JSON.parse(genres) as number[];
       const indices = Array.from(new Set(tags.map(catalogTagKey))).flatMap(
         (key) => {
           const label = labels.get(key);
-          return label ? [label.id] : [];
+          if (!label) return [];
+          for (const genre of genreIds) {
+            let counts = genreAdjustments.get(genre);
+            if (!counts) {
+              counts = new Float64Array(labels.size);
+              genreAdjustments.set(genre, counts);
+            }
+            counts[label.id]++;
+          }
+          return [label.id];
         }
       );
       const synopsisValues = synopsis ? signed(synopsis) : undefined;
       const document = {
         ...metadata,
-        genreIds: JSON.parse(genres) as number[],
+        genreIds,
         quality: 0.045 * ratingEvidence(metadata),
         audience: 0.005 * Math.log1p(Math.max(0, metadata.voteCount)),
         tagIds: Uint16Array.from(indices),
@@ -303,7 +317,14 @@ export class CatalogTagIndex {
       documents.push(document);
       vectorsByTitle.set(titleKey(document), vector);
     }
-    return { labels, documents, vectorsByTitle };
+    // Metadata already says whether the genre matches. Tags that largely
+    // restate that metadata contribute less independent topical evidence.
+    for (const adjustments of genreAdjustments.values()) {
+      for (const { id, frequency } of labels.values()) {
+        adjustments[id] = 0.24 * (adjustments[id] / (frequency + 12)) ** 2;
+      }
+    }
+    return { labels, documents, vectorsByTitle, genreAdjustments };
   }
 
   private scoresForQuery(snapshot: Snapshot, vector: Buffer): Float64Array {
@@ -314,11 +335,23 @@ export class CatalogTagIndex {
     return scores;
   }
 
+  private genreScores(snapshot: Snapshot, query: Buffer, genre?: number) {
+    const scores = this.scoresForQuery(snapshot, query);
+    const adjustment =
+      genre === undefined ? undefined : snapshot.genreAdjustments.get(genre);
+    return adjustment
+      ? scores.map((score, id) => score - adjustment[id])
+      : scores;
+  }
+
   /** Read the best observed keyword for every title, including dense-only hits. */
-  scoring(query: Buffer): ((document: SmartDocument) => number) | undefined {
+  scoring(
+    query: Buffer,
+    genre?: number
+  ): ((document: SmartDocument) => number) | undefined {
     const snapshot = this.snapshot;
     if (!snapshot) return;
-    const scores = this.scoresForQuery(snapshot, query);
+    const scores = this.genreScores(snapshot, query, genre);
     return ({ keywords }) => {
       let best = 0;
       for (const tag of keywords ?? []) {
@@ -360,7 +393,7 @@ export class CatalogTagIndex {
       const weights = primary && queryWeights(primary);
       const scores = weights
         ? 'vector' in target
-          ? this.scoresForQuery(snapshot, target.vector)
+          ? this.genreScores(snapshot, target.vector, target.genreHint)
           : individualScores(snapshot.labels, weights)
         : undefined;
       return {

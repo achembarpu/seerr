@@ -3,25 +3,26 @@ import { it } from 'node:test';
 import { CatalogDecisions } from './catalogDecisions';
 import type { SmartMatch } from './store';
 
+const match = (title: string, score: number): SmartMatch => ({
+  document: {
+    source: 'tmdb',
+    sourceId: title,
+    title,
+    overview: 'Fishing boats head through rough waters.',
+    year: 2005,
+    mediaType: 'movie',
+    genreIds: [],
+    keywords: ['fishing'],
+    voteAverage: 6,
+    voteCount: 20,
+    originalLanguage: 'en',
+    popularity: 2,
+    card: {},
+  },
+  score,
+});
+
 it('holds eligibility and scores constant when the decision model reorders a list', async () => {
-  const match = (title: string, score: number): SmartMatch => ({
-    document: {
-      source: 'tmdb',
-      sourceId: title,
-      title,
-      overview: 'Fishing boats head through rough waters.',
-      year: 2005,
-      mediaType: 'movie',
-      genreIds: [],
-      keywords: ['fishing'],
-      voteAverage: 6,
-      voteCount: 20,
-      originalLanguage: 'en',
-      popularity: 2,
-      card: {},
-    },
-    score,
-  });
   const candidates = [match('A', 0.65), match('B', 0.63)];
   let calls = 0;
   const decisions = new CatalogDecisions({
@@ -30,10 +31,13 @@ it('holds eligibility and scores constant when the decision model reorders a lis
     async decideWithText() {
       throw new Error('Unexpected interpretation');
     },
-    async decide(_state, questions) {
+    async decide(state, questions) {
       calls++;
-      assert.match(questions.fit.criteria.r0, /Fishing boats/);
-      assert.match(questions.fit.criteria.r1, /"tags":\["fishing"\]/);
+      assert.equal(typeof state, 'string');
+      const evidence = JSON.parse(state as string);
+      assert.match(evidence.titles.r0.summary, /Fishing boats/);
+      assert.deepEqual(evidence.titles.r1.tags, ['fishing']);
+      assert.deepEqual(Object.keys(questions.fit.criteria), ['r0', 'r1']);
       return {
         fit: {
           choice: 'r1',
@@ -69,4 +73,33 @@ it('holds eligibility and scores constant when the decision model reorders a lis
     clearLeader
   );
   assert.equal(calls, 2);
+});
+
+it('can promote a candidate beyond the previous twelve-title cutoff', async () => {
+  const candidates = Array.from({ length: 20 }, (_, i) =>
+    match(`Candidate ${i}`, 0.8 - i * 0.003)
+  );
+  const decisions = new CatalogDecisions({
+    available: true,
+    stop() {},
+    async decideWithText() {
+      throw new Error('Unexpected interpretation');
+    },
+    async decide(_state, questions) {
+      const ids = Object.keys(questions.fit.criteria);
+      assert.equal(ids.length, 16);
+      return {
+        fit: {
+          choice: 'r15',
+          confidence: 0.7,
+          probabilities: Object.fromEntries(
+            ids.map((id) => [id, id === 'r15' ? 0.7 : 0.02])
+          ),
+        },
+      };
+    },
+  });
+  const ranked = await decisions.rerank('quiet slow film', candidates);
+  assert.equal(ranked[0], candidates[15]);
+  assert.deepEqual(ranked.slice(16), candidates.slice(16));
 });

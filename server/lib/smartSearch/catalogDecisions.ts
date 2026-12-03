@@ -22,8 +22,8 @@ function titleEvidence(
       document.runtime <= 40
         ? 'short film'
         : document.mediaType,
-    summary: Array.from(documentText(document)).slice(0, 250).join(''),
-    tags: [...new Set([...matching, ...tags])].slice(0, 10),
+    summary: Array.from(documentText(document)).slice(0, 180).join(''),
+    tags: [...new Set([...matching, ...tags])].slice(0, 8),
   };
 }
 
@@ -81,46 +81,49 @@ export class CatalogDecisions {
       matches[0].score - matches[1].score >= 0.03
     )
       return matches;
-    const shortlist = matches.slice(0, 12);
-    const criteria = Object.fromEntries(
+    const shortlist = matches.slice(0, 16);
+    const titles = Object.fromEntries(
       shortlist.map(({ document, topics }, index) => [
         `r${index}`,
-        JSON.stringify(titleEvidence(document, topics)),
+        titleEvidence(document, topics),
       ])
+    );
+    const criteria = Object.fromEntries(
+      Object.keys(titles).map((id) => [id, ''])
     );
     try {
       signal?.throwIfAborted();
-      const key = JSON.stringify([query, Object.values(criteria)]);
-      let scores = this.fits.get(key);
-      if (!scores) {
+      const state = JSON.stringify({ request: query, titles });
+      let adjustments = this.fits.get(state);
+      if (!adjustments) {
         const { fit } = await this.engine.decide(
-          { request: query },
+          state,
           {
             fit: {
               type: 'choice',
               instructions:
-                "Which catalog title best fits the viewer's whole request? Use the recorded synopsis and actual tags. Consider tone, plot, genre and format. A single shared word is weak evidence.",
+                "Which listed title best fits the viewer's whole request? Use its synopsis and actual tags. Consider tone, plot, genre and format. A single shared word is weak evidence.",
               criteria,
             },
           },
           signal
         );
         signal?.throwIfAborted();
-        scores = shortlist.map((_, index) => fit?.probabilities[`r${index}`]);
+        const scores = Object.keys(titles).map((id) => fit?.probabilities[id]);
         if (
           scores.some(
             (score) => !Number.isFinite(score) || score < 0 || score > 1
           )
         )
           return matches;
-        this.fits.set(key, scores);
+        const best = Math.max(...scores);
+        if (!best) return matches;
+        adjustments = scores.map((score) => 0.12 * Math.sqrt(score / best));
+        this.fits.set(state, adjustments);
       }
-      const best = Math.max(...scores);
-      if (!best) return matches;
-
       const head = shortlist.map((match, index) => ({
         match,
-        score: match.score + 0.12 * Math.sqrt(scores[index] / best),
+        score: match.score + adjustments[index],
       }));
       head.sort((a, b) => b.score - a.score);
       return [
