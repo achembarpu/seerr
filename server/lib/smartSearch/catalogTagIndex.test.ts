@@ -27,6 +27,28 @@ const film = (
   ...overrides,
 });
 
+it('does not reuse tag similarities after changing catalogs', async (t) => {
+  const first = new SmartStore(':memory:');
+  const second = new SmartStore(':memory:');
+  t.after(async () => {
+    await Promise.all([first.close(), second.close()]);
+  });
+  const vector = quantize([1, 0]);
+  const quiet = film('1', { keywords: ['quiet'] });
+  const loud = film('1', { keywords: ['loud'] });
+  await Promise.all([first.initialize(), second.initialize()]);
+  await Promise.all([first.upsert(quiet, vector), second.upsert(loud, vector)]);
+  const index = new CatalogTagIndex();
+  const { signal } = new AbortController();
+  const embed = async (labels: string[]) =>
+    labels.map((label) => (label === 'quiet' ? [1, 0] : [0, 1]));
+  assert.equal(await index.refresh(first, embed, signal), true);
+  assert.equal(index.scoring(vector)?.(quiet).strength, 1);
+  assert.equal(index.scoring(Buffer.from(vector))?.(quiet).strength, 1);
+  assert.equal(await index.refresh(second, embed, signal), true);
+  assert.equal(index.scoring(vector)?.(loud).strength, 0);
+});
+
 it('uses actual sidecar tags for both a query and a seed, independently of plot', async (t) => {
   const store = new SmartStore(':memory:');
   t.after(() => store.close());

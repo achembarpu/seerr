@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { it } from 'node:test';
 import {
   DecisionEngine,
+  DecisionWorker,
   readDecisionAnswers,
   type DecisionQuestion,
 } from './decisionEngine';
@@ -13,6 +15,41 @@ const questions = {
     criteria: { any: 'Any format', movie: 'Feature film' },
   },
 } satisfies Record<string, DecisionQuestion>;
+
+it('shares a pending decision and allows one cancellable queued decision', async (t) => {
+  const child = spawn(process.execPath, [
+    '-e',
+    `const {createInterface} = require('node:readline');
+      let sequence = 0;
+      let release;
+      createInterface({input: process.stdin}).on('line', (request) => {
+        if (request === 'release') return release();
+        const order = ++sequence;
+        const finish = () => console.log(JSON.stringify({request, order}));
+        if (request === 'first') release = finish;
+        else finish();
+      });
+      console.log(JSON.stringify({ready: true}));`,
+  ]);
+  const worker = new DecisionWorker(child, () => undefined);
+  t.after(() => worker.stop());
+  assert.deepEqual(await worker.exchange(1_000), { ready: true });
+
+  const first = worker.decide('first\n');
+  const duplicate = worker.decide('first\n');
+  const request = new AbortController();
+  const cancelled = worker.decide('cancelled\n', request.signal);
+  await assert.rejects(worker.decide('extra\n'), /busy/);
+  request.abort(new Error('Superseded'));
+  await assert.rejects(cancelled, /Superseded/);
+  const next = worker.decide('next\n');
+  child.stdin.write('release\n');
+
+  const firstAnswer = { request: 'first', order: 1 };
+  assert.deepEqual(await first, firstAnswer);
+  assert.deepEqual(await duplicate, firstAnswer);
+  assert.deepEqual(await next, { request: 'next', order: 2 });
+});
 
 it('uses only validated probabilities for the supplied catalog choices', () => {
   const format = {

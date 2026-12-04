@@ -34,10 +34,10 @@ function titleEvidence(
 // Estimate the input size that fits the remaining time. Leave time for the
 // worker and template overhead, then trim evidence before dropping titles.
 const evidenceSizes = [
-  { synopsisLength: 110, tagCount: 5 },
-  { synopsisLength: 88, tagCount: 4 },
-  { synopsisLength: 64, tagCount: 3 },
-  { synopsisLength: 45, tagCount: 2 },
+  { synopsisLength: 80, tagCount: 4 },
+  { synopsisLength: 64, tagCount: 4 },
+  { synopsisLength: 52, tagCount: 3 },
+  { synopsisLength: 40, tagCount: 2 },
 ];
 
 function rankingPrompt(

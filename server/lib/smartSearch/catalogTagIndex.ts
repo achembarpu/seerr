@@ -1,3 +1,4 @@
+import { LRUCache } from 'lru-cache';
 import { performance } from 'node:perf_hooks';
 import { setImmediate } from 'node:timers/promises';
 import { deserialize, serialize } from 'node:v8';
@@ -206,10 +207,9 @@ export class CatalogTagIndex {
   private nextRefreshAt = 0;
   private pending?: Promise<boolean>;
   private restoring?: Promise<boolean>;
-  private readonly queryScores = new WeakMap<
-    Buffer,
-    { snapshot: Snapshot; scores: Float64Array }
-  >();
+  private readonly labelScores = new LRUCache<string, Float64Array>({
+    max: 16,
+  });
 
   get ready(): boolean {
     return !!this.snapshot?.labels.size;
@@ -229,6 +229,7 @@ export class CatalogTagIndex {
           return false;
         try {
           this.snapshot = restoreSnapshot(saved.data);
+          this.labelScores.clear();
           this.revision = saved.revision;
           return true;
         } catch {
@@ -247,6 +248,7 @@ export class CatalogTagIndex {
     if (this.store === store) return;
     this.store = store;
     this.snapshot = undefined;
+    this.labelScores.clear();
     this.revision = undefined;
     this.nextRefreshAt = 0;
     this.pending = undefined;
@@ -286,6 +288,7 @@ export class CatalogTagIndex {
         if (!published || signal.aborted || this.pending !== pending)
           return restored;
         this.snapshot = snapshot;
+        this.labelScores.clear();
         this.revision = source;
         upToDate = true;
         return true;
@@ -408,16 +411,29 @@ export class CatalogTagIndex {
     return { labels, labelsById, documents, tagsByTitle, genreAdjustments };
   }
 
-  private scoresForQuery(snapshot: Snapshot, vector: Buffer): Float64Array {
-    const cached = this.queryScores.get(vector);
-    if (cached?.snapshot === snapshot) return cached.scores;
-    const scores = individualScores(snapshot.labels, queryWeights(vector));
-    this.queryScores.set(vector, { snapshot, scores });
+  private scoresForVector(
+    snapshot: Snapshot,
+    vector: Buffer,
+    weights?: Float64Array
+  ): Float64Array {
+    const key = vector.toString('base64');
+    const cached = this.labelScores.get(key);
+    if (cached) return cached;
+    const scores = individualScores(
+      snapshot.labels,
+      weights ?? queryWeights(vector)
+    );
+    this.labelScores.set(key, scores);
     return scores;
   }
 
-  private genreScores(snapshot: Snapshot, query: Buffer, genre?: number) {
-    const scores = this.scoresForQuery(snapshot, query);
+  private genreScores(
+    snapshot: Snapshot,
+    query: Buffer,
+    genre?: number,
+    weights?: Float64Array
+  ) {
+    const scores = this.scoresForVector(snapshot, query, weights);
     const adjustment =
       genre === undefined ? undefined : snapshot.genreAdjustments.get(genre);
     return adjustment
@@ -485,10 +501,13 @@ export class CatalogTagIndex {
               snapshot.labelsById
             ));
       const weights = primary && queryWeights(primary);
-      const scores = weights
-        ? 'vector' in target
-          ? this.genreScores(snapshot, target.vector, target.genreHint)
-          : individualScores(snapshot.labels, weights)
+      const scores = primary
+        ? this.genreScores(
+            snapshot,
+            primary,
+            'vector' in target ? target.genreHint : undefined,
+            weights
+          )
         : undefined;
       return {
         seed,

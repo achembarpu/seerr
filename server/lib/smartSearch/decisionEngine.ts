@@ -223,8 +223,10 @@ function interruptible<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
-class DecisionWorker {
+export class DecisionWorker {
   private settle?: (error?: Error, answer?: unknown) => void;
+  private decision?: { message: string; result: Promise<unknown> };
+  private waiting = false;
 
   constructor(
     private readonly child: ChildProcessWithoutNullStreams,
@@ -272,6 +274,32 @@ class DecisionWorker {
       };
       if (message) this.child.stdin.write(message);
     });
+  }
+
+  async decide(message: string, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
+    const previous = this.decision;
+    if (previous?.message === message)
+      return interruptible(previous.result, signal);
+    if (this.waiting) throw new Error('The MLX worker is busy');
+    if (previous) {
+      // An abandoned caller cannot interrupt Metal's current pass. Let one
+      // live request wait within its own deadline instead of dropping it.
+      this.waiting = true;
+      try {
+        await interruptible(previous.result, signal);
+      } finally {
+        this.waiting = false;
+      }
+    }
+    signal?.throwIfAborted();
+    const current = { message, result: this.exchange(8000, message) };
+    this.decision = current;
+    const finish = () => {
+      if (this.decision === current) this.decision = undefined;
+    };
+    void current.result.then(finish, finish);
+    return interruptible(current.result, signal);
   }
 
   stop(): void {
@@ -479,10 +507,7 @@ export class DecisionEngine {
     signal?.throwIfAborted();
     if (!this.worker) throw new Error('The MLX worker is unavailable');
     this.unloadWhenIdle();
-    const result = await interruptible(
-      this.worker.exchange(8000, message),
-      signal
-    );
+    const result = await this.worker.decide(message, signal);
     return readDecisionAnswers(result, questions, state);
   }
 
