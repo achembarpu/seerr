@@ -50,6 +50,7 @@ import {
   type Response,
 } from 'express';
 import { LRUCache } from 'lru-cache';
+import { setTimeout as delay } from 'node:timers/promises';
 import { In } from 'typeorm';
 
 const searchRoutes = Router();
@@ -187,11 +188,24 @@ const boundedSmartRead =
     }
   };
 
-searchRoutes.post('/smart/warmup', (req, res) => {
+searchRoutes.post('/smart/warmup', async (req, res) => {
   if (!req.user)
     return res.status(401).json({ message: 'User missing from request.' });
-  smartSearch.warmUp();
-  return res.status(202).end();
+  const wait = new AbortController();
+  const disconnect = () => wait.abort();
+  res.once('close', disconnect);
+  try {
+    const ready = await Promise.race([
+      smartSearch.warmUp().then(() => true),
+      delay(10_000, false, { signal: wait.signal }),
+    ]);
+    if (!res.destroyed) res.status(ready ? 204 : 202).end();
+  } catch (error) {
+    if (!wait.signal.aborted) throw error;
+  } finally {
+    res.off('close', disconnect);
+    disconnect();
+  }
 });
 
 searchRoutes.get(
@@ -206,6 +220,13 @@ searchRoutes.get(
         enabled: status.enabled,
         ready: status.count > 0,
       });
+    if (smartSearch.searchNeedsWarmup()) {
+      void smartSearch.warmUp();
+      return res.set('Cache-Control', 'no-store').status(202).json({
+        enabled: true,
+        warming: true,
+      });
+    }
     const { matches, inferredFilters } = await smartSearch.search(
       query.slice(0, 500),
       smartFilters(req.query),

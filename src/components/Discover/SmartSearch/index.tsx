@@ -26,7 +26,7 @@ import type {
 } from '@server/lib/smartSearch/types';
 import axios from 'axios';
 import { useRouter } from 'next/router';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
 
 const messages = defineMessages('components.Search', {
@@ -38,14 +38,18 @@ const messages = defineMessages('components.Search', {
   descriptionUnavailable: 'Description search is temporarily unavailable.',
   smartLoading: 'The search index is still getting ready.',
   smartSearching: 'Searching descriptions…',
+  smartWarming: 'Warming up Smart Search…',
 });
 
-interface SmartSearchResponse {
-  enabled: boolean;
-  ready: boolean;
-  inferredFilters?: InferredSearchFilters;
-  results: SearchItem[];
-}
+type SmartSearchResponse =
+  | { enabled: true; warming: true }
+  | {
+      enabled: boolean;
+      warming?: false;
+      ready: boolean;
+      inferredFilters?: InferredSearchFilters;
+      results: SearchItem[];
+    };
 
 const inferredKeys = {
   type: 'mediaType',
@@ -80,14 +84,42 @@ const SmartSearchForm = () => {
     values?: InferredSearchFilters;
   }>();
   const [attempt, setAttempt] = useState(0);
-  const warmingRequested = useRef(false);
+  const [warming, setWarming] = useState(true);
 
   useEffect(() => {
-    if (warmingRequested.current) return;
-    warmingRequested.current = true;
-    // Search still works with the normal deadline if the warmup fails.
-    void axios.post('/api/v1/search/smart/warmup').catch(() => undefined);
-  }, []);
+    if (!warming) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const ready = () => {
+      if (controller.signal.aborted) return;
+      setAttempt((previous) => previous + 1);
+      setWarming(false);
+    };
+    const prepare = async () => {
+      try {
+        const { status } = await axios.post(
+          '/api/v1/search/smart/warmup',
+          null,
+          {
+            signal: controller.signal,
+          }
+        );
+        if (controller.signal.aborted) return;
+        if (status === 202) {
+          timer = setTimeout(() => void prepare(), 250);
+          return;
+        }
+        ready();
+      } catch {
+        if (!controller.signal.aborted) timer = setTimeout(ready, 500);
+      }
+    };
+    void prepare();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [warming]);
 
   const ignoredKeys = ignored?.query === query ? ignored.keys : [];
   useEffect(() => {
@@ -115,15 +147,21 @@ const SmartSearchForm = () => {
       !filters.yearTo ||
       filters.yearFrom <= filters.yearTo);
   const descriptionKey =
-    query && validYears
+    query && validYears && !warming
       ? `/api/v1/search/smart?${serializeSmartSearchParams(params)}`
       : null;
   const response = useSearchResponse<SmartSearchResponse>(
     descriptionKey,
     attempt
   );
-  const results = response?.data;
+  const data = response?.data;
+  const waiting = data?.warming === true;
+  const results = data && 'results' in data ? data : undefined;
   const isSearching = !!descriptionKey && !response;
+  const isPreparing = warming || waiting;
+  useEffect(() => {
+    if (waiting) setWarming(true);
+  }, [waiting]);
   useEffect(() => {
     if (results?.ready) setInferred({ query, values: results.inferredFilters });
   }, [query, results]);
@@ -152,7 +190,12 @@ const SmartSearchForm = () => {
     router.asPath,
     (nextQuery) => {
       if (nextQuery === query) {
-        if (query && response && (response.error || !results?.ready))
+        if (
+          !isPreparing &&
+          query &&
+          response &&
+          (response.error || !results?.ready)
+        )
           setAttempt((previous) => previous + 1);
         return;
       }
@@ -218,9 +261,9 @@ const SmartSearchForm = () => {
           showShorts
         />
       </div>
-      {query && (
+      {(query || isPreparing) && (
         <section aria-label={intl.formatMessage(messages.matches)}>
-          {isSearching && (
+          {(isPreparing || isSearching) && (
             <p
               role="status"
               className="mb-3 inline-flex items-center gap-2 text-sm text-gray-400"
@@ -229,7 +272,9 @@ const SmartSearchForm = () => {
                 className="h-4 w-4 animate-spin motion-reduce:animate-none"
                 aria-hidden="true"
               />
-              {intl.formatMessage(messages.smartSearching)}
+              {intl.formatMessage(
+                isPreparing ? messages.smartWarming : messages.smartSearching
+              )}
             </p>
           )}
           {response?.error && (

@@ -657,6 +657,7 @@
   "components.Search.smartLoading": "The search index is still getting ready.",
   "components.Search.smartPlaceholder": "Search by description, mood, or genre",
   "components.Search.smartSearching": "Searching descriptions…",
+  "components.Search.smartWarming": "Warming up Smart Search…",
   "components.Search.titleUnavailable": "Some title matches are temporarily unavailable.",
   "components.Selector.CertificationSelector.errorLoading": "Failed to load certifications",
   "components.Selector.CertificationSelector.maxRating": "Maximum rating",

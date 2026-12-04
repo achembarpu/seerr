@@ -245,11 +245,11 @@ export class EmbeddingEngine {
       );
     this.baseUrl = baseUrl;
     this.externalKey = key;
-    this.phase = 'ready';
     try {
-      await this.embed([queryEmbeddingText('test')]);
+      await this.requestEmbeddings([queryEmbeddingText('test')], signal, 5000);
       signal.throwIfAborted();
       this.activeDevice = 'external';
+      this.phase = 'ready';
     } catch (error) {
       this.externalKey = undefined;
       throw error;
@@ -333,10 +333,14 @@ export class EmbeddingEngine {
           );
           continue;
         }
-        this.phase = 'ready';
-        await this.embed([queryEmbeddingText('test')]);
+        await this.requestEmbeddings(
+          [queryEmbeddingText('test')],
+          signal,
+          5000
+        );
         signal.throwIfAborted();
         this.activeDevice = device ?? 'cpu';
+        this.phase = 'ready';
         return;
       }
       throw new Error('Embedding process did not start');
@@ -361,6 +365,14 @@ export class EmbeddingEngine {
     timeout = 120000
   ): Promise<number[][]> {
     if (this.phase !== 'ready') throw new Error('Embedding model is not ready');
+    return this.requestEmbeddings(texts, signal, timeout);
+  }
+
+  private async requestEmbeddings(
+    texts: string[],
+    signal: AbortSignal | undefined,
+    timeout: number
+  ): Promise<number[][]> {
     const options = {
       timeout,
       signal,

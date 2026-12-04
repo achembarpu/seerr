@@ -89,13 +89,48 @@ after(() => {
   related.mock.restore();
 });
 
-it('accepts a warmup from a signed-in user before the models are ready', async (t) => {
-  const warm = t.mock.method(smartSearch, 'warmUp', () => undefined);
+it('waits for warmup before marking the first query ready', async (t) => {
+  let finish!: () => void;
+  let entered!: () => void;
+  const warming = new Promise<void>((resolve) => (finish = resolve));
+  const started = new Promise<void>((resolve) => (entered = resolve));
+  const warm = t.mock.method(smartSearch, 'warmUp', () => {
+    entered();
+    return warming;
+  });
   const url = '/api/v1/search/smart/warmup';
   await request(app).post(url).expect(401);
   assert.equal(warm.mock.callCount(), 0);
-  await request(app).post(url).set('test-user', '1').expect(202);
+
+  let responded = false;
+  const pending = request(app)
+    .post(url)
+    .set('test-user', '1')
+    .expect(204)
+    .then(() => {
+      responded = true;
+    });
+  try {
+    await started;
+    assert.equal(responded, false);
+  } finally {
+    finish();
+    await pending;
+  }
   assert.equal(warm.mock.callCount(), 1);
+});
+
+it('reports pending readiness without searching or returning an empty result list', async (t) => {
+  t.mock.method(smartSearch, 'searchNeedsWarmup', () => true);
+  const warm = t.mock.method(smartSearch, 'warmUp', async () => undefined);
+  const previous = search.mock.callCount();
+  const response = await request(app)
+    .get('/api/v1/search/smart')
+    .query({ query: 'cozy animated movie' })
+    .expect(202);
+  assert.deepEqual(response.body, { enabled: true, warming: true });
+  assert.equal(warm.mock.callCount(), 1);
+  assert.equal(search.mock.callCount(), previous);
 });
 
 it('passes structured filters through the validated smart search endpoint', async () => {

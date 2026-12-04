@@ -5806,16 +5806,28 @@ paths:
                       originalLanguage: { type: string }
                       yearFrom: { type: integer, minimum: 1870, maximum: 2200 }
                       yearTo: { type: integer, minimum: 1870, maximum: 2200 }
+        '202':
+          description: The local models are warming. Wait for the warmup endpoint before retrying.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled, warming]
+                properties:
+                  enabled: { type: boolean }
+                  warming: { type: boolean }
         '503':
           $ref: '#/components/responses/SmartReadTimeout'
   /search/smart/warmup:
     post:
-      summary: Start preparing Smart Search in the background
-      description: Starts local inference when Smart Search is enabled and indexed titles are available. The response can arrive before inference is ready.
+      summary: Prepare Smart Search and wait for readiness
+      description: Shares an existing warmup. If preparation is still pending after the wait, a client can call again.
       tags: [search]
       responses:
+        '204':
+          description: Smart Search can accept a query.
         '202':
-          description: The warmup request was accepted
+          description: Warmup is still in progress.
         '401':
           description: A signed-in user is required
   /search/smart/recommendations:

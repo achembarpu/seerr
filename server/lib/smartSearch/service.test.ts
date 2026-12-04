@@ -220,6 +220,88 @@ it('coalesces page warmups, yields the read-ahead to searches, and stops on disa
   }
 });
 
+it('signals readiness once both models have started even while pages are warming', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  await store.upsert(document, quantize([1, 0]));
+  let finishEmbedding!: () => void;
+  let finishDecision!: () => void;
+  let decisionReady = false;
+  let pageRead: AbortSignal | undefined;
+  const embedding = new Promise<void>((resolve) => (finishEmbedding = resolve));
+  const decision = new Promise<void>((resolve) => (finishDecision = resolve));
+  t.mock.method(store, 'warmVectorPages', async (signal: AbortSignal) => {
+    pageRead = signal;
+    if (!signal.aborted)
+      await new Promise<void>((resolve) =>
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      );
+  });
+  const engine = {
+    phase: 'idle' as 'idle' | 'ready',
+    downloadBytes: 0,
+    downloadTotal: 1,
+    async start() {
+      await embedding;
+      this.phase = 'ready';
+    },
+    stop() {},
+    async embed() {
+      return [[1, 0]];
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    engine,
+    {
+      id: 'tmdb',
+      async fetchOne() {
+        return undefined;
+      },
+      async fetchPage() {
+        return { documents: [], totalPages: 0 };
+      },
+    },
+    () => store,
+    {
+      available: true,
+      get needsWarmup() {
+        return !decisionReady;
+      },
+      async warmUp() {
+        await decision;
+        decisionReady = true;
+      },
+      async describe() {
+        return undefined;
+      },
+      async rerank(_query, matches) {
+        return matches;
+      },
+      stop() {},
+    }
+  );
+  try {
+    assert.equal(service.searchNeedsWarmup(), true);
+    const pending = service.warmUp();
+    assert.equal(service.warmUp(), pending);
+    await waitFor(() => pageRead !== undefined);
+    finishEmbedding();
+    await embedding;
+    assert.equal(service.searchNeedsWarmup(), true);
+    finishDecision();
+    await pending;
+    assert.equal(service.searchNeedsWarmup(), false);
+    assert.ok(pageRead && !pageRead.aborted);
+    await service.search(document.title, {});
+    assert.ok(pageRead.aborted);
+  } finally {
+    finishEmbedding();
+    finishDecision();
+    await service.close();
+  }
+});
+
 it('returns catalog tags when the dense scan runs out of time', async () => {
   const match = { document, score: 0.8 };
   const engine = {

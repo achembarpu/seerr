@@ -206,7 +206,7 @@ export class SmartSearchService {
       CatalogDecisions,
       'available' | 'describe' | 'rerank' | 'stop'
     > &
-      Partial<Pick<CatalogDecisions, 'warmUp'>>,
+      Partial<Pick<CatalogDecisions, 'warmUp' | 'needsWarmup'>>,
     private readonly tagIndex?: Pick<
       CatalogTagIndex,
       'ready' | 'search' | 'searchMany' | 'refresh'
@@ -225,6 +225,7 @@ export class SmartSearchService {
   private closing = false;
   private store?: SmartStore;
   private opening?: Promise<SmartStore>;
+  private catalogInitialized?: Promise<number>;
   private controller?: AbortController;
   private timer?: NodeJS.Timeout;
   private keywordTimer?: NodeJS.Timeout;
@@ -238,6 +239,7 @@ export class SmartSearchService {
   private catalogWork?: Promise<void>;
   private idleTimer?: NodeJS.Timeout;
   private warming?: Promise<void>;
+  private warmupRetryAt = 0;
   private warmPageReader?: AbortController;
   private runtimeController = new AbortController();
   private cursor?: Cursor;
@@ -395,6 +397,7 @@ export class SmartSearchService {
   }
 
   reconfigure(): void {
+    this.warmupRetryAt = 0;
     this.recommendationLists.clear();
     this.catalogCandidates.clear();
     this.similarLists.clear();
@@ -644,40 +647,74 @@ export class SmartSearchService {
     this.timer.unref();
   }
 
-  warmUp(): void {
+  searchNeedsWarmup(): boolean {
+    return (
+      this.enabled() &&
+      !this.closing &&
+      !this.runtimeController.signal.aborted &&
+      (!!this.warming ||
+        (performance.now() >= this.warmupRetryAt &&
+          (!this.store ||
+            (this.count > 0 &&
+              (this.engine.phase !== 'ready' ||
+                this.decisions?.needsWarmup === true)))))
+    );
+  }
+
+  warmUp(): Promise<void> {
+    if (this.warming) return this.warming;
+    if (!this.searchNeedsWarmup()) return Promise.resolve();
     const signal = this.runtimeController.signal;
-    if (this.closing || !this.enabled() || this.warming || signal.aborted)
-      return;
-    const pageReader = new AbortController();
-    const stopReading = () => pageReader.abort();
-    signal.addEventListener('abort', stopReading, { once: true });
-    this.warmPageReader = pageReader;
-    this.warming = (async () => {
-      try {
-        const store = await this.open();
-        if (signal.aborted || !this.count) return;
-        const readTimeout = setTimeout(stopReading, 3000);
-        readTimeout.unref();
-        await Promise.allSettled([
-          this.startEngine(),
-          this.decisions?.warmUp?.(signal),
-          store
-            .warmVectorPages(pageReader.signal)
-            .finally(() => clearTimeout(readTimeout)),
-        ]);
-      } catch (error) {
-        if (!signal.aborted)
-          logger.debug('Local search warmup could not open the catalog', {
-            label: 'Smart Search',
-            errorMessage: String(error),
-          });
-      } finally {
-        signal.removeEventListener('abort', stopReading);
+    const opening = this.open();
+    const initialized = this.catalogInitialized ?? this.count;
+    const prepareModels = async () => {
+      if (!(await initialized) || signal.aborted) return;
+      await Promise.allSettled([
+        this.startEngine().catch(() => {
+          if (!signal.aborted) this.warmupRetryAt = performance.now() + 30_000;
+        }),
+        this.decisions?.warmUp?.(signal),
+      ]);
+    };
+    this.warming = Promise.all([
+      opening.then((store) => {
+        if (this.count && !signal.aborted) this.readWarmPages(store, signal);
+      }),
+      prepareModels(),
+    ])
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        if (signal.aborted) return;
+        this.warmupRetryAt = performance.now() + 30_000;
+        logger.debug('Local search warmup could not open the catalog', {
+          label: 'Smart Search',
+          errorMessage: String(error),
+        });
+      })
+      .finally(() => {
         if (!signal.aborted) this.unloadWhenIdle();
-        this.warmPageReader = undefined;
         this.warming = undefined;
-      }
-    })();
+      });
+    return this.warming;
+  }
+
+  private readWarmPages(store: SmartStore, signal: AbortSignal): void {
+    if (this.warmPageReader) return;
+    const reader = new AbortController();
+    const stop = () => reader.abort();
+    signal.addEventListener('abort', stop, { once: true });
+    const timer = setTimeout(stop, 3000);
+    timer.unref();
+    this.warmPageReader = reader;
+    // Search can start as soon as the models and catalog are ready.
+    void store
+      .warmVectorPages(reader.signal)
+      .catch(() => undefined)
+      .finally(() => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', stop);
+        if (this.warmPageReader === reader) this.warmPageReader = undefined;
+      });
   }
 
   private async startEngine(): Promise<void> {
@@ -707,9 +744,11 @@ export class SmartSearchService {
     if (this.store) return this.store;
     if (this.opening) return this.opening;
     const store = this.createStore();
+    const initialized = store.initialize();
+    this.catalogInitialized = initialized;
     this.opening = (async () => {
       try {
-        this.count = await store.initialize();
+        this.count = await initialized;
         const saved = await store.getState('cursor');
         this.cursor = saved ? (JSON.parse(saved) as Cursor) : undefined;
         const popular = await store.getState('popularBootstrapCursor');
@@ -739,6 +778,7 @@ export class SmartSearchService {
       return await this.opening;
     } finally {
       this.opening = undefined;
+      this.catalogInitialized = undefined;
     }
   }
 
@@ -1424,6 +1464,7 @@ export class SmartSearchService {
       const decisions = this.decisions;
       const warming =
         store &&
+        performance.now() >= this.warmupRetryAt &&
         withDeadline(
           this.startEngine(),
           deadline === undefined ? 2000 : 550

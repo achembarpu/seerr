@@ -127,7 +127,7 @@ describe('Search results', () => {
       { method: 'GET', pathname: '/api/v1/search/suggestions' },
       { results: [] }
     ).as('titleSuggestions');
-    cy.intercept('POST', '/api/v1/search/smart/warmup', { statusCode: 202 }).as(
+    cy.intercept('POST', '/api/v1/search/smart/warmup', { statusCode: 204 }).as(
       'warmup'
     );
     cy.intercept({ method: 'GET', pathname: '/api/v1/search/smart' }, (req) => {
@@ -230,7 +230,7 @@ describe('Search results', () => {
         res.body.smartSearch = true;
       });
     });
-    cy.intercept('POST', '/api/v1/search/smart/warmup', { statusCode: 202 });
+    cy.intercept('POST', '/api/v1/search/smart/warmup', { statusCode: 204 });
     cy.intercept('GET', '/api/v1/languages', [
       { iso_639_1: 'en', english_name: 'English' },
       { iso_639_1: 'ja', english_name: 'Japanese' },
@@ -277,5 +277,99 @@ describe('Search results', () => {
     cy.wait('@editedYear').its('request.query.yearFrom').should('eq', '1994');
     cy.contains('label', 'To').find('input').should('have.value', '1999');
     cy.contains('.react-select__multi-value', 'Japanese').should('be.visible');
+  });
+
+  it('shows model warmup and searches only the latest query after readiness', () => {
+    cy.loginAsAdmin();
+    cy.intercept('GET', '/api/v1/settings/public', (req) => {
+      delete req.headers['if-none-match'];
+      delete req.headers['if-modified-since'];
+      req.continue((res) => {
+        res.body.smartSearch = true;
+      });
+    });
+    let finishWarmup: (() => void) | undefined;
+    cy.intercept('POST', '/api/v1/search/smart/warmup', (req) => {
+      return new Cypress.Promise<void>((resolve) => {
+        finishWarmup = () => {
+          req.reply({ statusCode: 204 });
+          resolve();
+        };
+      });
+    }).as('warmup');
+    cy.intercept(
+      { method: 'GET', pathname: '/api/v1/search/smart' },
+      { enabled: true, ready: true, results: [searchPage(1).results[0]] }
+    ).as('smartSearch');
+
+    cy.visit('/discover/smart-search?query=old');
+    cy.contains('[role="status"]', 'Warming up Smart Search').should(
+      'be.visible'
+    );
+    cy.get('#smart-search-field').clear().type('cozy animated movie{enter}');
+    cy.location('search').should('contain', 'query=cozy');
+    cy.get('@smartSearch.all').should('have.length', 0);
+    cy.contains('No matches found.').should('not.exist');
+    cy.wrap(null).should(() => expect(finishWarmup).to.be.a('function'));
+    cy.then(() => finishWarmup?.());
+    cy.wait('@warmup');
+    cy.wait('@smartSearch')
+      .its('request.query.query')
+      .should('eq', 'cozy animated movie');
+    cy.get('[data-testid=title-card]').should('have.length', 1);
+    cy.contains('[role="status"]', 'Warming up Smart Search').should(
+      'not.exist'
+    );
+    cy.get('@smartSearch.all').should('have.length', 1);
+  });
+
+  it('restarts warmup when an idle model has unloaded on the page', () => {
+    cy.loginAsAdmin();
+    cy.intercept('GET', '/api/v1/settings/public', (req) => {
+      delete req.headers['if-none-match'];
+      delete req.headers['if-modified-since'];
+      req.continue((res) => {
+        res.body.smartSearch = true;
+      });
+    });
+    let warmups = 0;
+    let finishWarmup: (() => void) | undefined;
+    cy.intercept('POST', '/api/v1/search/smart/warmup', (req) => {
+      if (++warmups === 1) {
+        req.reply({ statusCode: 204 });
+        return;
+      }
+      return new Cypress.Promise<void>((resolve) => {
+        finishWarmup = () => {
+          req.reply({ statusCode: 204 });
+          resolve();
+        };
+      });
+    }).as('warmup');
+    let searches = 0;
+    cy.intercept({ method: 'GET', pathname: '/api/v1/search/smart' }, (req) => {
+      req.reply(
+        ++searches === 1
+          ? { statusCode: 202, body: { enabled: true, warming: true } }
+          : { enabled: true, ready: true, results: [searchPage(1).results[0]] }
+      );
+    }).as('smartSearch');
+
+    cy.visit('/discover/smart-search');
+    cy.wait('@warmup');
+    cy.get('#smart-search-field').type('cozy animated movie{enter}');
+    cy.wait('@smartSearch').its('response.statusCode').should('eq', 202);
+    cy.contains('[role="status"]', 'Warming up Smart Search').should(
+      'be.visible'
+    );
+    cy.wrap(null).should(() => expect(finishWarmup).to.be.a('function'));
+    cy.then(() => finishWarmup?.());
+    cy.wait('@warmup');
+    cy.wait('@smartSearch')
+      .its('request.query.query')
+      .should('eq', 'cozy animated movie');
+    cy.get('[data-testid=title-card]').should('have.length', 1);
+    cy.get('@smartSearch.all').should('have.length', 2);
+    cy.get('@warmup.all').should('have.length', 2);
   });
 });

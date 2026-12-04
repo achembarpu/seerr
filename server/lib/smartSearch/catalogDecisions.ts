@@ -80,11 +80,15 @@ export class CatalogDecisions {
       DecisionEngine,
       'available' | 'decide' | 'decideWithText' | 'stop'
     > &
-      Partial<Pick<DecisionEngine, 'warmUp'>>
+      Partial<Pick<DecisionEngine, 'warmUp' | 'needsWarmup'>>
   ) {}
 
   get available(): boolean {
     return this.engine.available;
+  }
+
+  get needsWarmup(): boolean {
+    return this.engine.needsWarmup === true;
   }
 
   async warmUp(signal?: AbortSignal): Promise<void> {

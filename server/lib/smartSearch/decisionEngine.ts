@@ -58,6 +58,7 @@ export interface DecisionRuntime {
 
 const modelRevision = 'afeb4a3141bf4040cbc312d0ccc14eac719024c5';
 const modelUrl = `https://huggingface.co/LiquidAI/d1-2B-MLX-4bit/resolve/${modelRevision}/`;
+const checkpointName = 'model.safetensors';
 const modelFiles: readonly [name: string, bytes: number, sha256: string][] = [
   [
     'LICENSE',
@@ -100,7 +101,7 @@ const modelFiles: readonly [name: string, bytes: number, sha256: string][] = [
     '594a96e4caedd07536a595b48f5dc84655bd672b715b6ac891ca3d503d439f76',
   ],
   [
-    'model.safetensors',
+    checkpointName,
     1351860276,
     '0b638f4d347f14411e4b2e66b10d0c8ec952156840844d0260bbd2f33bcc2a26',
   ],
@@ -332,6 +333,14 @@ export class DecisionEngine {
     );
   }
 
+  get needsWarmup(): boolean {
+    return (
+      this.phase !== 'ready' &&
+      performance.now() >= this.retryAfter &&
+      this.available
+    );
+  }
+
   get activeDevice(): 'MLX' | undefined {
     return this.phase === 'ready' ? 'MLX' : undefined;
   }
@@ -366,14 +375,7 @@ export class DecisionEngine {
     if (this.phase === 'ready') this.unloadWhenIdle();
   }
 
-  private async prepareModel(signal: AbortSignal) {
-    const directory =
-      this.runtime.modelDirectory ??
-      path.join(
-        appDataPath(),
-        'models',
-        `d1-2B-MLX-4bit-${modelRevision.slice(0, 12)}`
-      );
+  private async prepareModel(directory: string, signal: AbortSignal) {
     await mkdir(directory, { recursive: true });
     signal.throwIfAborted();
     this.downloadBytes = 0;
@@ -433,23 +435,35 @@ export class DecisionEngine {
         await unlink(temporary).catch(() => undefined);
       }
     }
-    return directory;
   }
 
   private async launch(signal: AbortSignal) {
-    const directory = await this.prepareModel(signal);
+    const directory =
+      this.runtime.modelDirectory ??
+      path.join(
+        appDataPath(),
+        'models',
+        `d1-2B-MLX-4bit-${modelRevision.slice(0, 12)}`
+      );
+    const localCheckpoint = existsSync(path.join(directory, checkpointName));
+    if (!localCheckpoint) await this.prepareModel(directory, signal);
     signal.throwIfAborted();
     this.phase = 'starting';
-    const child = spawn(this.runtime.python, [
-      '-IB',
-      this.runtime.worker,
-      directory,
-    ]);
+    const child = spawn(this.runtime.python, ['-IB', this.runtime.worker]);
     const worker = new DecisionWorker(child, () => {
-      if (this.worker === worker) this.stop();
+      if (this.worker !== worker) return;
+      this.retryAfter = performance.now() + 30_000;
+      this.stop();
     });
     this.worker = worker;
-    const message = await worker.exchange(30_000);
+    // Python and MLX can import while we authenticate the local checkpoint.
+    // The worker receives its path only after all pinned hashes pass.
+    if (localCheckpoint) await this.prepareModel(directory, signal);
+    signal.throwIfAborted();
+    const message = await worker.exchange(
+      30_000,
+      JSON.stringify({ directory }) + '\n'
+    );
     signal.throwIfAborted();
     if (!object(message) || message.ready !== true)
       throw new Error('The MLX worker did not load the model');
