@@ -1,7 +1,9 @@
 import Badge from '@app/components/Common/Badge';
 import { menuMessages } from '@app/components/Layout/Sidebar';
 import useClickOutside from '@app/hooks/useClickOutside';
+import useSettings from '@app/hooks/useSettings';
 import { Permission, useUser } from '@app/hooks/useUser';
+import globalMessages from '@app/i18n/globalMessages';
 import { Transition } from '@headlessui/react';
 import {
   ClockIcon,
@@ -10,6 +12,7 @@ import {
   ExclamationTriangleIcon,
   EyeSlashIcon,
   FilmIcon,
+  MagnifyingGlassIcon,
   SparklesIcon,
   TvIcon,
   UsersIcon,
@@ -20,6 +23,7 @@ import {
   ExclamationTriangleIcon as FilledExclamationTriangleIcon,
   EyeSlashIcon as FilledEyeSlashIcon,
   FilmIcon as FilledFilmIcon,
+  MagnifyingGlassIcon as FilledMagnifyingGlassIcon,
   SparklesIcon as FilledSparklesIcon,
   TvIcon as FilledTvIcon,
   UsersIcon as FilledUsersIcon,
@@ -42,6 +46,7 @@ interface MenuLink {
   content: React.ReactNode;
   activeRegExp: RegExp;
   as?: string;
+  requiresSmartSearch?: boolean;
   requiredPermission?: Permission | Permission[];
   permissionType?: 'and' | 'or';
   dataTestId?: string;
@@ -55,6 +60,7 @@ const MobileMenu = ({
   const intl = useIntl();
   const [isOpen, setIsOpen] = useState(false);
   const { hasPermission } = useUser();
+  const { currentSettings } = useSettings();
   const router = useRouter();
   useClickOutside(ref, () => {
     setTimeout(() => {
@@ -94,6 +100,14 @@ const MobileMenu = ({
       svgIcon: <ClockIcon className="h-6 w-6" />,
       svgIconSelected: <FilledClockIcon className="h-6 w-6" />,
       activeRegExp: /^\/requests/,
+    },
+    {
+      href: '/discover/smart-search',
+      content: intl.formatMessage(globalMessages.smartSearch),
+      svgIcon: <MagnifyingGlassIcon />,
+      svgIconSelected: <FilledMagnifyingGlassIcon />,
+      activeRegExp: /^\/discover\/smart-search$/,
+      requiresSmartSearch: true,
     },
     {
       href: '/blocklist',
@@ -142,10 +156,11 @@ const MobileMenu = ({
 
   const filteredLinks = menuLinks.filter(
     (link) =>
-      !link.requiredPermission ||
-      hasPermission(link.requiredPermission, {
-        type: link.permissionType ?? 'and',
-      })
+      (!link.requiresSmartSearch || currentSettings.smartSearch) &&
+      (!link.requiredPermission ||
+        hasPermission(link.requiredPermission, {
+          type: link.permissionType ?? 'and',
+        }))
   );
 
   return (
@@ -217,6 +232,9 @@ const MobileMenu = ({
                 <Link
                   key={`mobile-menu-link-${link.href}`}
                   href={link.href}
+                  aria-label={
+                    typeof link.content === 'string' ? link.content : undefined
+                  }
                   className={`relative flex flex-col items-center space-y-1 ${
                     isActive ? 'text-indigo-500' : ''
                   }`}

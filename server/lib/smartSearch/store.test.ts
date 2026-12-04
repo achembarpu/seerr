@@ -1728,6 +1728,36 @@ it('interrupts an aborted lexical read on its own connection', async () => {
   }
 });
 
+it('counts catalog documents once when reopening a complete plot index', async () => {
+  const { directory, filename, store } = await versionTestStore();
+  const reopened = new SmartStore(filename);
+  try {
+    await store.upsert(doc('1'), quantize([1, 0]));
+    await store.upsert(doc('2'), quantize([0, 1]));
+    const internals = reopened as unknown as VersionTestInternals;
+    const all = internals.all.bind(reopened);
+    const counts: string[] = [];
+    internals.all = (sql, params, db) => {
+      if (sql.includes('count(*)')) counts.push(sql);
+      return all(sql, params, db);
+    };
+
+    assert.equal(await reopened.initialize(), 2);
+    assert.deepEqual(counts, ['SELECT count(*) AS n FROM smart_documents']);
+    assert.deepEqual(reopened.lexicalStatus(), {
+      indexed: 2,
+      total: 2,
+      indexing: false,
+      complete: true,
+      error: undefined,
+    });
+  } finally {
+    await reopened.close();
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it('serves the old plot index through a cancelled upgrade and atomically publishes the replacement', async () => {
   const { directory, filename, store: existing } = await versionTestStore();
   const vector = quantize([1, 0]);
@@ -1756,6 +1786,7 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
   };
   try {
     await existing.upsert(original, vector);
+    await existing.upsert(doc('23'), vector);
     const old = existing as unknown as VersionTestInternals;
     for (const sql of [
       'DROP TRIGGER smart_fts_insert',
@@ -1766,7 +1797,7 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
       'DROP VIEW smart_plot_content',
       "CREATE VIRTUAL TABLE smart_fts USING fts5(title, overview, columnsize=1, tokenize='unicode61 remove_diacritics 2')",
       'CREATE VIRTUAL TABLE smart_plot_terms USING fts5vocab(smart_fts, col)',
-      "INSERT INTO smart_fts(rowid,title,overview) SELECT id, json_extract(document, '$.title'), json_extract(document, '$.overview') FROM smart_documents",
+      "INSERT INTO smart_fts(rowid,title,overview) SELECT id, json_extract(document, '$.title'), json_extract(document, '$.overview') FROM smart_documents WHERE sourceId = '22'",
     ])
       await old.run(sql);
     await existing.close();
@@ -1784,6 +1815,8 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
     await store.initialize();
     await rebuilding;
     assert.doesNotMatch(await plotDefinition(), /smart_plot_content/);
+    assert.equal(store.lexicalStatus().indexed, 1);
+    assert.equal(store.lexicalStatus().total, 2);
     assert.equal(
       (await store.findExactTitle('Moonlit Bakery', {}))?.sourceId,
       '22'
@@ -1803,7 +1836,8 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
     await internals.lexicalTask;
     assert.match(await plotDefinition(), /smart_plot_content/);
     assert.equal(store.lexicalStatus().complete, true);
-    assert.equal(store.lexicalStatus().indexed, 1);
+    assert.equal(store.lexicalStatus().indexed, 2);
+    assert.equal((await store.findExactTitle('Film 23', {}))?.sourceId, '23');
     assert.deepEqual((await store.find('tmdb', 'movie', '22'))?.vector, vector);
     assert.equal(
       (await store.findExactTitle('Moonlit Bakery', {}))?.sourceId,

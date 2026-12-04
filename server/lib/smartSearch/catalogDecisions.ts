@@ -79,11 +79,16 @@ export class CatalogDecisions {
     private readonly engine: Pick<
       DecisionEngine,
       'available' | 'decide' | 'decideWithText' | 'stop'
-    >
+    > &
+      Partial<Pick<DecisionEngine, 'warmUp'>>
   ) {}
 
   get available(): boolean {
     return this.engine.available;
+  }
+
+  async warmUp(signal?: AbortSignal): Promise<void> {
+    if (this.available) await this.engine.warmUp?.(signal);
   }
 
   async describe(

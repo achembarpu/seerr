@@ -67,4 +67,69 @@ describe('Search results', () => {
       expect($title.text()).to.include('Alpha Series');
     });
   });
+
+  it('only warms and queries Smart Search from its Discover page', () => {
+    cy.viewport(1280, 900);
+    cy.loginAsAdmin();
+    cy.intercept('GET', '/api/v1/settings/public', (req) => {
+      delete req.headers['if-none-match'];
+      delete req.headers['if-modified-since'];
+      req.continue((res) => {
+        res.body.smartSearch = true;
+      });
+    }).as('settings');
+    cy.intercept(
+      { method: 'GET', pathname: '/api/v1/search' },
+      searchPage(1)
+    ).as('titleSearch');
+    cy.intercept(
+      { method: 'GET', pathname: '/api/v1/search/suggestions' },
+      { results: [] }
+    ).as('titleSuggestions');
+    cy.intercept('POST', '/api/v1/search/smart/warmup', { statusCode: 202 }).as(
+      'warmup'
+    );
+    cy.intercept(
+      { method: 'GET', pathname: '/api/v1/search/smart' },
+      {
+        enabled: true,
+        ready: true,
+        inferredFormat: 'movie',
+        results: [searchPage(1).results[0]],
+      }
+    ).as('smartSearch');
+
+    cy.visit('/search?query=alpha');
+    cy.wait('@settings');
+    cy.wait(['@titleSearch', '@titleSuggestions']);
+    cy.contains('button', 'Smart search').should('not.exist');
+    cy.get('@warmup.all').should('have.length', 0);
+    cy.get('@smartSearch.all').should('have.length', 0);
+
+    cy.get('[data-testid=sidebar-menu-smart-search]').click();
+    cy.location('pathname').should('eq', '/discover/smart-search');
+    cy.wait('@warmup');
+    cy.get('@smartSearch.all').should('have.length', 0);
+    cy.get('#smart-search-field').type('cozy animated movie{enter}');
+    cy.wait('@smartSearch')
+      .its('request.query.query')
+      .should('eq', 'cozy animated movie');
+    cy.location('search').should('contain', 'query=cozy');
+    cy.get('[data-testid=title-card]').should('have.length', 1);
+    cy.get('[aria-label="Remove inferred filter: Movies"]').click();
+    cy.wait('@smartSearch')
+      .its('request.query.inferMediaType')
+      .should('eq', 'false');
+    cy.get('@warmup.all').should('have.length', 1);
+    cy.get('@titleSearch.all').should('have.length', 1);
+    cy.get('@titleSuggestions.all').should('have.length', 1);
+
+    cy.get('#search_field')
+      .should('have.value', '')
+      .type('cozy animated movie');
+    cy.location('pathname').should('eq', '/search');
+    cy.wait(['@titleSearch', '@titleSuggestions']);
+    cy.get('@smartSearch.all').should('have.length', 2);
+    cy.get('@warmup.all').should('have.length', 1);
+  });
 });

@@ -17,6 +17,10 @@ app.use(
     validateSecurity: false,
   })
 );
+app.use((req, _res, next) => {
+  if (req.header('test-user')) req.user = { id: 1 } as typeof req.user;
+  next();
+});
 app.use('/api/v1/search', searchRoutes);
 const status = mock.method(smartSearch, 'status', () => ({
   enabled: true,
@@ -77,6 +81,15 @@ after(() => {
   search.mock.restore();
   similar.mock.restore();
   related.mock.restore();
+});
+
+it('accepts a warmup from a signed-in user before the models are ready', async (t) => {
+  const warm = t.mock.method(smartSearch, 'warmUp', () => undefined);
+  const url = '/api/v1/search/smart/warmup';
+  await request(app).post(url).expect(401);
+  assert.equal(warm.mock.callCount(), 0);
+  await request(app).post(url).set('test-user', '1').expect(202);
+  assert.equal(warm.mock.callCount(), 1);
 });
 
 it('passes structured filters through the validated smart search endpoint', async () => {

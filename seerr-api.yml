@@ -5798,6 +5798,16 @@ paths:
                   inferredFormat: { type: string, enum: [movie, tv, short] }
         '503':
           $ref: '#/components/responses/SmartReadTimeout'
+  /search/smart/warmup:
+    post:
+      summary: Start preparing Smart Search in the background
+      description: Starts local inference when Smart Search is enabled and indexed titles are available. The response can arrive before inference is ready.
+      tags: [search]
+      responses:
+        '202':
+          description: The warmup request was accepted
+        '401':
+          description: A signed-in user is required
   /search/smart/recommendations:
     get:
       summary: Recommend media for the current user

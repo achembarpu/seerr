@@ -135,6 +135,7 @@ type NeighborPool = {
   exhaustive: boolean;
 };
 const neighborReserve = 24;
+const parallelSearchMinDocuments = 100_000;
 const vectorPartitions = 6;
 const languageIndexMaxCandidates = 50_000;
 const diskNeighborhoods = 128;
@@ -330,6 +331,7 @@ export class SmartStore {
   private nativeVoteRanking?: boolean;
   private nativeBatchRanking?: boolean;
   private denseReadAhead?: Promise<void>;
+  private vectorPagesRead = false;
   private relatedMetadataAvailable = false;
   private relatedMetadataTask?: Promise<void>;
   private keywordTokenization: Promise<void> = Promise.resolve();
@@ -595,11 +597,12 @@ export class SmartStore {
       DELETE FROM smart_keywords WHERE rowid = old.id;
     END`);
     await this.installCatalogTagSnapshot();
-    // Default FTS5 column sizes have one small row per indexed document.
-    // COUNT on the virtual table reads the much larger synopsis content.
-    [this.lexicalCount, this.lexicalTotal] = await Promise.all([
-      this.countLexical(),
-      this.read((connection) => this.count(connection)),
+    // The rebuilt plot index and its write triggers commit together, so its
+    // document count matches the catalog. Only a legacy index can be partial.
+    const catalogCount = this.read((connection) => this.count(connection));
+    [this.lexicalTotal, this.lexicalCount] = await Promise.all([
+      catalogCount,
+      this.lexicalComplete ? catalogCount : this.countLexical(),
     ]);
     this.relatedMetadataAvailable =
       (
@@ -2528,6 +2531,31 @@ export class SmartStore {
     ).catch(() => undefined);
   }
 
+  async warmVectorPages(signal: AbortSignal): Promise<void> {
+    if (
+      this.vectorPagesRead ||
+      !this.vectorExtension ||
+      this.lexicalTotal < parallelSearchMinDocuments ||
+      isTransientDatabase(this.filename)
+    )
+      return;
+    signal.throwIfAborted();
+    // Read the same B-tree the native scan uses without scoring any vectors.
+    // A one-shot reader leaves the pages in the OS cache, not a pooled mapping.
+    await this.readSearch(
+      (reader) =>
+        this.all(
+          'SELECT sum(length(vector)) FROM smart_vectors NOT INDEXED',
+          [],
+          reader
+        ),
+      signal,
+      false,
+      false
+    );
+    this.vectorPagesRead = true;
+  }
+
   /** Scan independent ranges of the same SQLite snapshot in parallel. */
   private async scanParallel(
     snapshot: sqlite3.Database,
@@ -2542,7 +2570,7 @@ export class SmartStore {
     if (
       !this.vectorExtension ||
       !littleEndian ||
-      this.lexicalTotal < 100_000 ||
+      this.lexicalTotal < parallelSearchMinDocuments ||
       !vectors.length ||
       vectors.length > 8 ||
       limit > 1024 ||

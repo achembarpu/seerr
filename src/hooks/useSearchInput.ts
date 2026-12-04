@@ -19,11 +19,16 @@ interface SearchObject {
 
 const useSearchInput = (): SearchObject => {
   const router = useRouter();
+  const isSearchPage = router.pathname === '/search';
+  const query =
+    isSearchPage && typeof router.query.query === 'string'
+      ? router.query.query
+      : '';
   const [composing, setComposing] = useState(false);
-  const [searchOpen, setIsOpen] = useState(false);
+  const [searchOpen, setIsOpen] = useState(isSearchPage);
   const [lastRoute, setLastRoute] = useState<Nullable<Url>>(null);
   const [searchValue, debouncedValue, setSearchValue] = useDebouncedState(
-    (router.query.query as string) ?? '',
+    query,
     120
   );
 
@@ -40,9 +45,9 @@ const useSearchInput = (): SearchObject => {
       searchOpen &&
       !composing &&
       debouncedValue === searchValue &&
-      router.query.query !== debouncedValue
+      query !== debouncedValue
     ) {
-      if (router.pathname.startsWith('/search')) {
+      if (isSearchPage) {
         router.replace(
           {
             pathname: router.pathname,
@@ -73,11 +78,7 @@ const useSearchInput = (): SearchObject => {
    * (in the case of a deeplink) we take the user back to the index route
    */
   useEffect(() => {
-    if (
-      searchValue === '' &&
-      router.pathname.startsWith('/search') &&
-      !searchOpen
-    ) {
+    if (searchValue === '' && isSearchPage && !searchOpen) {
       if (lastRoute) {
         router.push(lastRoute).then(() => window.scrollTo(0, 0));
       } else {
@@ -86,34 +87,11 @@ const useSearchInput = (): SearchObject => {
     }
   }, [searchOpen]);
 
-  /**
-   * This effect handles behavior for when the route is changed.
-   *
-   * If after a route change, the new debounced value is not the same
-   * as the query value then we will update the searchValue to either the
-   * new query or to an empty string (in the case of null). This makes sure
-   * that the value in the searchbox is whatever the user last entered regardless
-   * of routing to something like a detail page.
-   *
-   * If the new route is not /search and query is null, then we will close the
-   * search if it is open.
-   *
-   * In the final case, we want the search to always be open in the case the user
-   * is on /search
-   */
+  // The global field reflects regular search URLs only. Discover has its own field.
   useEffect(() => {
-    if (router.query.query !== debouncedValue) {
-      setSearchValue(router.query.query ? (router.query.query as string) : '');
-
-      if (!router.pathname.startsWith('/search') && !router.query.query) {
-        setIsOpen(false);
-      }
-    }
-
-    if (router.pathname.startsWith('/search')) {
-      setIsOpen(true);
-    }
-  }, [router, setSearchValue]);
+    if (query !== debouncedValue) setSearchValue(query);
+    setIsOpen(isSearchPage);
+  }, [router.asPath, isSearchPage, query, setSearchValue]);
 
   const clear = () => {
     setIsOpen(false);

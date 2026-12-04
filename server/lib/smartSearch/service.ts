@@ -206,7 +206,8 @@ export class SmartSearchService {
     private readonly decisions?: Pick<
       CatalogDecisions,
       'available' | 'describe' | 'rerank' | 'stop'
-    >,
+    > &
+      Partial<Pick<CatalogDecisions, 'warmUp'>>,
     private readonly tagIndex?: Pick<
       CatalogTagIndex,
       'ready' | 'search' | 'searchMany' | 'refresh'
@@ -237,6 +238,8 @@ export class SmartSearchService {
   private catalogController?: AbortController;
   private catalogWork?: Promise<void>;
   private idleTimer?: NodeJS.Timeout;
+  private warming?: Promise<void>;
+  private warmPageReader?: AbortController;
   private runtimeController = new AbortController();
   private cursor?: Cursor;
   private popularCursor?: {
@@ -640,6 +643,42 @@ export class SmartSearchService {
       this.start();
     }, delay);
     this.timer.unref();
+  }
+
+  warmUp(): void {
+    const signal = this.runtimeController.signal;
+    if (this.closing || !this.enabled() || this.warming || signal.aborted)
+      return;
+    const pageReader = new AbortController();
+    const stopReading = () => pageReader.abort();
+    signal.addEventListener('abort', stopReading, { once: true });
+    this.warmPageReader = pageReader;
+    this.warming = (async () => {
+      try {
+        const store = await this.open();
+        if (signal.aborted || !this.count) return;
+        const readTimeout = setTimeout(stopReading, 3000);
+        readTimeout.unref();
+        await Promise.allSettled([
+          this.startEngine(),
+          this.decisions?.warmUp?.(signal),
+          store
+            .warmVectorPages(pageReader.signal)
+            .finally(() => clearTimeout(readTimeout)),
+        ]);
+      } catch (error) {
+        if (!signal.aborted)
+          logger.debug('Local search warmup could not open the catalog', {
+            label: 'Smart Search',
+            errorMessage: String(error),
+          });
+      } finally {
+        signal.removeEventListener('abort', stopReading);
+        if (!signal.aborted) this.unloadWhenIdle();
+        this.warmPageReader = undefined;
+        this.warming = undefined;
+      }
+    })();
   }
 
   private async startEngine(): Promise<void> {
@@ -1349,6 +1388,7 @@ export class SmartSearchService {
   ): Promise<CatalogSearchResults> {
     signal?.throwIfAborted();
     if (!this.enabled()) return { matches: [] };
+    this.warmPageReader?.abort();
     this.prepareSearchKeywords();
     const store = await this.open().catch(() => undefined);
     const optional = async <T>(
@@ -1766,6 +1806,7 @@ export class SmartSearchService {
       indexedOnly?: boolean;
     } = {}
   ): Promise<SmartMatch[]> {
+    this.warmPageReader?.abort();
     const applied = { ...filters, mediaType: filters.mediaType ?? type };
     const key = JSON.stringify([
       type,
@@ -2167,6 +2208,7 @@ export class SmartSearchService {
     } = {}
   ): Promise<SmartMatch[]> {
     if (!seeds.length || !this.enabled() || this.closing) return [];
+    this.warmPageReader?.abort();
     const key = JSON.stringify([
       seeds,
       filters,
@@ -2549,6 +2591,7 @@ export class SmartSearchService {
     await this.keywordWork;
     await this.catalogWork;
     await this.tagRefreshWork;
+    await this.warming;
     await this.opening?.catch(() => undefined);
     await this.store?.close();
     this.store = undefined;

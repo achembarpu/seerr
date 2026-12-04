@@ -1,7 +1,9 @@
 import Badge from '@app/components/Common/Badge';
 import VersionStatus from '@app/components/Layout/VersionStatus';
 import useClickOutside from '@app/hooks/useClickOutside';
+import useSettings from '@app/hooks/useSettings';
 import { Permission, useUser } from '@app/hooks/useUser';
+import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
 import { Transition, TransitionChild } from '@headlessui/react';
 import {
@@ -10,6 +12,7 @@ import {
   ExclamationTriangleIcon,
   EyeSlashIcon,
   FilmIcon,
+  MagnifyingGlassIcon,
   SparklesIcon,
   TvIcon,
   UsersIcon,
@@ -42,9 +45,10 @@ interface SidebarProps {
 interface SidebarLinkProps {
   href: string;
   svgIcon: React.ReactNode;
-  messagesKey: keyof typeof menuMessages;
+  messagesKey: keyof typeof menuMessages | 'smartSearch';
   activeRegExp: RegExp;
   as?: string;
+  requiresSmartSearch?: boolean;
   requiredPermission?: Permission | Permission[];
   permissionType?: 'and' | 'or';
   dataTestId?: string;
@@ -56,6 +60,14 @@ const SidebarLinks: SidebarLinkProps[] = [
     messagesKey: 'dashboard',
     svgIcon: <SparklesIcon className="mr-3 h-6 w-6" />,
     activeRegExp: /^\/(discover\/?)?$/,
+  },
+  {
+    href: '/discover/smart-search',
+    messagesKey: 'smartSearch',
+    svgIcon: <MagnifyingGlassIcon className="mr-3 h-6 w-6" />,
+    activeRegExp: /^\/discover\/smart-search$/,
+    requiresSmartSearch: true,
+    dataTestId: 'sidebar-menu-smart-search',
   },
   {
     href: '/discover/movies',
@@ -126,6 +138,21 @@ const Sidebar = ({
   const router = useRouter();
   const intl = useIntl();
   const { hasPermission } = useUser();
+  const { currentSettings } = useSettings();
+  const links = SidebarLinks.filter(
+    (link) =>
+      (!link.requiresSmartSearch || currentSettings.smartSearch) &&
+      (!link.requiredPermission ||
+        hasPermission(link.requiredPermission, {
+          type: link.permissionType ?? 'and',
+        }))
+  );
+  const linkLabel = ({ messagesKey }: SidebarLinkProps) =>
+    intl.formatMessage(
+      messagesKey === 'smartSearch'
+        ? globalMessages.smartSearch
+        : menuMessages[messagesKey]
+    );
   useClickOutside(navRef, () => setClosed());
 
   return (
@@ -178,13 +205,7 @@ const Sidebar = ({
                       </span>
                     </div>
                     <nav className="mt-10 flex-1 space-y-4 px-4">
-                      {SidebarLinks.filter((link) =>
-                        link.requiredPermission
-                          ? hasPermission(link.requiredPermission, {
-                              type: link.permissionType ?? 'and',
-                            })
-                          : true
-                      ).map((sidebarLink) => {
+                      {links.map((sidebarLink) => {
                         return (
                           <Link
                             key={`mobile-${sidebarLink.messagesKey}`}
@@ -206,9 +227,7 @@ const Sidebar = ({
                             data-testid={`${sidebarLink.dataTestId}-mobile`}
                           >
                             {sidebarLink.svgIcon}
-                            {intl.formatMessage(
-                              menuMessages[sidebarLink.messagesKey]
-                            )}
+                            {linkLabel(sidebarLink)}
                           </Link>
                         );
                       })}
@@ -246,13 +265,7 @@ const Sidebar = ({
                 </span>
               </div>
               <nav className="mt-8 flex-1 space-y-4 px-4">
-                {SidebarLinks.filter((link) =>
-                  link.requiredPermission
-                    ? hasPermission(link.requiredPermission, {
-                        type: link.permissionType ?? 'and',
-                      })
-                    : true
-                ).map((sidebarLink) => {
+                {links.map((sidebarLink) => {
                   return (
                     <Link
                       key={`desktop-${sidebarLink.messagesKey}`}
@@ -266,9 +279,7 @@ const Sidebar = ({
                       data-testid={sidebarLink.dataTestId}
                     >
                       {sidebarLink.svgIcon}
-                      {intl.formatMessage(
-                        menuMessages[sidebarLink.messagesKey]
-                      )}
+                      {linkLabel(sidebarLink)}
                       {sidebarLink.messagesKey === 'requests' &&
                         pendingRequestsCount > 0 &&
                         hasPermission(Permission.MANAGE_REQUESTS) && (

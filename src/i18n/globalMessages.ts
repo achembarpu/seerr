@@ -51,6 +51,7 @@ const globalMessages = defineMessages('i18n', {
   restartRequired: 'Restart Required',
   loading: 'Loading…',
   settings: 'Settings',
+  smartSearch: 'Smart Search',
   usersettings: 'User Settings',
   delimitedlist: '{a}, {b}',
   error: 'Something went wrong. Please try again.',

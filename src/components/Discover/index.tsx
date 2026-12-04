@@ -25,6 +25,7 @@ import {
   ArrowDownOnSquareIcon,
   ArrowPathIcon,
   ArrowUturnLeftIcon,
+  MagnifyingGlassIcon,
   PencilIcon,
   PlusIcon,
 } from '@heroicons/react/24/solid';
@@ -32,6 +33,7 @@ import { DiscoverSliderType } from '@server/constants/discover';
 import type DiscoverSlider from '@server/entity/DiscoverSlider';
 import axios from 'axios';
 import dynamic from 'next/dynamic';
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR from 'swr';
@@ -134,6 +136,15 @@ const Discover = () => {
   return (
     <>
       <PageTitle title={intl.formatMessage(messages.discover)} />
+      {settings.currentSettings.smartSearch && (
+        <Link
+          href="/discover/smart-search"
+          className="mb-5 inline-flex items-center gap-2 rounded-md border border-gray-600 bg-gray-800/80 px-4 py-2 text-sm font-medium text-gray-200 hover:border-gray-400 hover:bg-gray-700 hover:text-white"
+        >
+          <MagnifyingGlassIcon className="h-5 w-5" aria-hidden="true" />
+          {intl.formatMessage(globalMessages.smartSearch)}
+        </Link>
+      )}
       {hasPermission(Permission.ADMIN) && (
         <>
           {isEditing && (

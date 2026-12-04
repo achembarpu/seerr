@@ -360,6 +360,12 @@ export class DecisionEngine {
     return interruptible(this.running.ready, signal);
   }
 
+  async warmUp(signal?: AbortSignal): Promise<void> {
+    await this.start(signal);
+    signal?.throwIfAborted();
+    if (this.phase === 'ready') this.unloadWhenIdle();
+  }
+
   private async prepareModel(signal: AbortSignal) {
     const directory =
       this.runtime.modelDirectory ??

@@ -8,7 +8,7 @@ import type {
   PersonResult,
   TvResult,
 } from '@server/models/Search';
-import type { SearchFilters } from './SmartSearch';
+import type { SearchFilters } from './SearchFilterControl';
 
 export type SearchItem = (MovieResult | TvResult | PersonResult) & {
   matchScore?: number;
@@ -74,7 +74,7 @@ export const matchesFilters = (
   );
 };
 
-export const resultKey = (item: SearchItem) => `${item.mediaType}:${item.id}`;
+const resultKey = (item: SearchItem) => `${item.mediaType}:${item.id}`;
 
 export const isDirectLookup = (query: string) =>
   /(?:tmdb:|tvdb:)\d+|imdb:(?:tt|nm)\d+|year:\d{4}/i.test(query);
@@ -82,7 +82,7 @@ export const isDirectLookup = (query: string) =>
 type TitleMatch = {
   item: SearchItem;
   evidence: number;
-  pin: boolean;
+  rank: number;
 };
 
 /** Rank title and alias evidence independently of the description search. */
@@ -94,7 +94,7 @@ export const rankTitleResults = (
 ) => {
   const normalized = normalizeTitle(query);
   const matchTitle = prepareTitleSimilarity(normalized);
-  const entries = new Map<string, TitleMatch & { rank: number }>();
+  const entries = new Map<string, TitleMatch>();
   for (const source of [regular, approximate]) {
     source.forEach((item, position) => {
       if (!matchesFilters(item, filters)) return;
@@ -108,18 +108,11 @@ export const rankTitleResults = (
         item.matchScore ?? 0,
         compact >= 0.75 ? 0.94 + (compact - 0.75) * 0.2 : 0
       );
-      // An exact word anywhere in a longer title can score 0.94. Reserve
-      // pinning for stronger matches and short, same-length script typos.
-      const pin =
-        item.mediaType === 'person'
-          ? similarity === 1
-          : evidence > 0.94 || compact >= 0.75;
       entries.set(key, {
         // The regular result includes current localized TMDB metadata.
         item: existing?.item ?? item,
         rank: (existing?.rank ?? 0) + 1 / (position + 3),
         evidence: Math.max(existing?.evidence ?? 0, evidence),
-        pin: !!existing?.pin || pin,
       });
     });
   }
@@ -128,60 +121,4 @@ export const rankTitleResults = (
       (b.evidence >= 0.94 ? b.evidence : 0) -
         (a.evidence >= 0.94 ? a.evidence : 0) || b.rank - a.rank
   );
-};
-
-const mergeCardDetails = (
-  title: SearchItem,
-  semantic: SearchItem
-): SearchItem =>
-  title.mediaType === 'person' || semantic.mediaType === 'person'
-    ? title
-    : {
-        ...title,
-        overview: title.overview || semantic.overview,
-        posterPath: title.posterPath ?? semantic.posterPath,
-        mediaInfo: title.mediaInfo ?? semantic.mediaInfo,
-        matchExplanation: semantic.matchExplanation ?? title.matchExplanation,
-      };
-
-/** Combine rank positions because the title and semantic scores use different scales. */
-export const mergeSearchResults = (
-  titles: TitleMatch[],
-  descriptions: SearchItem[],
-  filters: SearchFilters
-) => {
-  const entries = new Map<string, TitleMatch & { score: number }>();
-  titles.forEach((match, position) => {
-    entries.set(resultKey(match.item), {
-      ...match,
-      score: (0.25 + 0.5 * match.evidence) / (10 + position),
-    });
-  });
-  const seen = new Set<string>();
-  let position = 0;
-  for (const item of descriptions) {
-    const key = resultKey(item);
-    if (seen.has(key) || !matchesFilters(item, filters)) continue;
-    seen.add(key);
-    const score = 1 / (10 + position++);
-    const title = entries.get(key);
-    entries.set(
-      key,
-      title
-        ? {
-            ...title,
-            item: mergeCardDetails(title.item, item),
-            score: title.score + score,
-          }
-        : { item, evidence: 0, pin: false, score }
-    );
-  }
-  return [...entries.values()]
-    .sort(
-      (a, b) =>
-        Number(b.pin) - Number(a.pin) ||
-        (a.pin && b.pin ? b.evidence - a.evidence : 0) ||
-        b.score - a.score
-    )
-    .map(({ item }) => item);
 };

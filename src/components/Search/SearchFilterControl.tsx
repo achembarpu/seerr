@@ -50,12 +50,14 @@ export const emptySearchFilters: SearchFilters = {
   genre: '',
 };
 
-const SmartSearch = ({
+const SearchFilterControl = ({
   filters,
   setFilters,
+  showPeople = true,
 }: {
   filters: SearchFilters;
   setFilters: (filters: SearchFilters) => void;
+  showPeople?: boolean;
 }) => {
   const intl = useIntl();
   const [showFilters, setShowFilters] = useState(false);
@@ -121,9 +123,11 @@ const SmartSearch = ({
                 {intl.formatMessage(messages.movie)}
               </option>
               <option value="tv">{intl.formatMessage(messages.tv)}</option>
-              <option value="person">
-                {intl.formatMessage(messages.person)}
-              </option>
+              {showPeople && (
+                <option value="person">
+                  {intl.formatMessage(messages.person)}
+                </option>
+              )}
             </select>
           </div>
           <div>
@@ -236,4 +240,4 @@ const SmartSearch = ({
     </>
   );
 };
-export default SmartSearch;
+export default SearchFilterControl;

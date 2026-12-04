@@ -135,6 +135,91 @@ it('starts required fallback before the vector scan finishes', async () => {
   }
 });
 
+it('coalesces page warmups, yields the read-ahead to searches, and stops on disable', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  await store.upsert(document, quantize([1, 0]));
+  let enabled = false;
+  const started: AbortSignal[] = [];
+  let pageRead: AbortSignal | undefined;
+  t.mock.method(store, 'warmVectorPages', async (signal: AbortSignal) => {
+    pageRead = signal;
+    await new Promise<void>((resolve) =>
+      signal.addEventListener('abort', () => resolve(), { once: true })
+    );
+  });
+  let stopped = 0;
+  let finish: () => void = () => undefined;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const start = async (signal: AbortSignal) => {
+    started.push(signal);
+    await pending;
+  };
+  const stop = () => {
+    stopped++;
+    finish();
+  };
+  const engine = {
+    phase: 'idle' as const,
+    downloadBytes: 0,
+    downloadTotal: 1,
+    start,
+    stop,
+    async embed() {
+      return [[1, 0]];
+    },
+  };
+  const service = new SmartSearchService(
+    () => enabled,
+    engine,
+    undefined,
+    () => store,
+    {
+      available: true,
+      async describe() {
+        return undefined;
+      },
+      async rerank(_query, matches) {
+        return matches;
+      },
+      async warmUp(signal) {
+        assert.ok(signal);
+        await start(signal);
+      },
+      stop,
+    }
+  );
+  const settings = getSettings().main;
+  const liveKeywords = settings.smartSearchLiveKeywords;
+  settings.smartSearchLiveKeywords = false;
+  try {
+    service.warmUp();
+    assert.equal(started.length, 0);
+    enabled = true;
+    service.warmUp();
+    service.warmUp();
+    await waitFor(() => started.length === 2);
+    service.warmUp();
+    assert.equal(started.length, 2);
+    assert.ok(started.every((signal) => !signal.aborted));
+    assert.ok(pageRead && !pageRead.aborted);
+    const { matches } = await service.search(document.title, {});
+    assert.equal(matches[0]?.document.sourceId, document.sourceId);
+    assert.ok(pageRead.aborted);
+    assert.ok(started.every((signal) => !signal.aborted));
+    enabled = false;
+    service.start();
+    assert.ok(started.every((signal) => signal.aborted));
+    assert.equal(stopped, 2);
+  } finally {
+    settings.smartSearchLiveKeywords = liveKeywords;
+    finish();
+    await service.close();
+  }
+});
+
 it('returns catalog tags when the dense scan runs out of time', async () => {
   const match = { document, score: 0.8 };
   const engine = {

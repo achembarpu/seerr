@@ -186,6 +186,13 @@ const boundedSmartRead =
     }
   };
 
+searchRoutes.post('/smart/warmup', (req, res) => {
+  if (!req.user)
+    return res.status(401).json({ message: 'User missing from request.' });
+  smartSearch.warmUp();
+  return res.status(202).end();
+});
+
 searchRoutes.get(
   '/smart',
   boundedSmartRead(async (req, res, signal, deadline) => {
