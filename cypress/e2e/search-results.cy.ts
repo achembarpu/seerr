@@ -68,6 +68,47 @@ describe('Search results', () => {
     });
   });
 
+  it('waits for regular search typing and flushes once on Enter', () => {
+    cy.loginAsAdmin();
+    cy.intercept(
+      { method: 'GET', pathname: '/api/v1/search' },
+      searchPage(1)
+    ).as('titleSearch');
+    cy.intercept(
+      { method: 'GET', pathname: '/api/v1/search/suggestions' },
+      { results: [] }
+    ).as('suggestions');
+
+    cy.visit('/search?query=alpha');
+    cy.wait(['@titleSearch', '@suggestions']);
+    cy.clock(Date.now(), ['setTimeout', 'clearTimeout']);
+    cy.get('#search_field').clear().type('Po');
+    cy.tick(200);
+    cy.get('#search_field').type('nyo');
+    cy.tick(299);
+    cy.get('@titleSearch.all').should('have.length', 1);
+    cy.get('@suggestions.all').should('have.length', 1);
+    cy.tick(1);
+    cy.wait('@titleSearch').its('request.query.query').should('eq', 'Ponyo');
+    cy.wait('@suggestions');
+
+    cy.get('#search_field').clear().type('Totoro{enter}');
+    cy.wait('@titleSearch').its('request.query.query').should('eq', 'Totoro');
+    cy.wait('@suggestions');
+    cy.tick(600);
+    cy.get('@titleSearch.all').should('have.length', 3);
+    cy.get('@suggestions.all').should('have.length', 3);
+
+    cy.get('#search_field').trigger('compositionstart');
+    cy.get('#search_field').clear().type('魔女');
+    cy.tick(600);
+    cy.get('@titleSearch.all').should('have.length', 3);
+    cy.get('#search_field').trigger('compositionend');
+    cy.tick(300);
+    cy.wait('@titleSearch').its('request.query.query').should('eq', '魔女');
+    cy.wait('@suggestions');
+  });
+
   it('only warms and queries Smart Search from its Discover page', () => {
     cy.viewport(1280, 900);
     cy.loginAsAdmin();
@@ -89,15 +130,17 @@ describe('Search results', () => {
     cy.intercept('POST', '/api/v1/search/smart/warmup', { statusCode: 202 }).as(
       'warmup'
     );
-    cy.intercept(
-      { method: 'GET', pathname: '/api/v1/search/smart' },
-      {
+    cy.intercept({ method: 'GET', pathname: '/api/v1/search/smart' }, (req) => {
+      req.reply({
         enabled: true,
         ready: true,
-        inferredFormat: 'movie',
+        inferredFormat:
+          req.query.inferMediaType === 'false' || req.query.mediaType
+            ? undefined
+            : 'short',
         results: [searchPage(1).results[0]],
-      }
-    ).as('smartSearch');
+      });
+    }).as('smartSearch');
 
     cy.visit('/search?query=alpha');
     cy.wait('@settings');
@@ -110,16 +153,58 @@ describe('Search results', () => {
     cy.location('pathname').should('eq', '/discover/smart-search');
     cy.wait('@warmup');
     cy.get('@smartSearch.all').should('have.length', 0);
-    cy.get('#smart-search-field').type('cozy animated movie{enter}');
+    cy.clock(Date.now(), ['setTimeout', 'clearTimeout']);
+    cy.get('#smart-search-field').type('cozy animated');
+    cy.tick(200);
+    cy.get('#smart-search-field').type(' short films');
+    cy.tick(299);
+    cy.get('@smartSearch.all').should('have.length', 0);
+    cy.tick(1);
     cy.wait('@smartSearch')
       .its('request.query.query')
-      .should('eq', 'cozy animated movie');
+      .should('eq', 'cozy animated short films');
     cy.location('search').should('contain', 'query=cozy');
     cy.get('[data-testid=title-card]').should('have.length', 1);
-    cy.get('[aria-label="Remove inferred filter: Movies"]').click();
+    cy.get('#smart-search-field').type('{enter}');
+    cy.tick(300);
+    cy.get('@smartSearch.all').should('have.length', 1);
+    cy.clock().then((clock) => clock.restore());
+
+    cy.contains('button', '1 Active Filter').click();
+    cy.get('#smart-media-type').should('have.value', 'short');
+    cy.get('#smart-genre').select('16');
+    cy.wait('@smartSearch').then(({ request }) => {
+      expect(request.query.genre).to.equal('16');
+      expect(request.query).not.to.have.property('mediaType');
+    });
+    cy.get('#smart-media-type').should('have.value', 'short');
+    cy.get('#smart-media-type').select('movie');
+    cy.wait('@smartSearch')
+      .its('request.query.mediaType')
+      .should('eq', 'movie');
+    cy.get('#smart-media-type').select('short');
+    cy.wait('@smartSearch')
+      .its('request.query.mediaType')
+      .should('eq', 'short');
+    cy.contains('button', 'Clear Active Filters').click();
     cy.wait('@smartSearch')
       .its('request.query.inferMediaType')
       .should('eq', 'false');
+    cy.get('#smart-media-type').should('have.value', '');
+    cy.get('button[aria-label="Close panel"]').click();
+    cy.contains('button', '0 Active Filters').should('be.visible');
+
+    cy.clock(Date.now(), ['setTimeout', 'clearTimeout']);
+    cy.get('#smart-search-field').clear().type('space adventure');
+    cy.get('form[aria-label="Smart Search"]')
+      .contains('button', 'Search')
+      .click();
+    cy.wait('@smartSearch')
+      .its('request.query.query')
+      .should('eq', 'space adventure');
+    cy.tick(600);
+    cy.get('@smartSearch.all').should('have.length', 6);
+    cy.clock().then((clock) => clock.restore());
     cy.get('@warmup.all').should('have.length', 1);
     cy.get('@titleSearch.all').should('have.length', 1);
     cy.get('@titleSuggestions.all').should('have.length', 1);
@@ -129,7 +214,7 @@ describe('Search results', () => {
       .type('cozy animated movie');
     cy.location('pathname').should('eq', '/search');
     cy.wait(['@titleSearch', '@titleSuggestions']);
-    cy.get('@smartSearch.all').should('have.length', 2);
+    cy.get('@smartSearch.all').should('have.length', 6);
     cy.get('@warmup.all').should('have.length', 1);
   });
 });

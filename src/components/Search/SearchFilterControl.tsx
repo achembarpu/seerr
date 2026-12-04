@@ -17,6 +17,7 @@ const messages = defineMessages('components.Search.SmartSearch', {
   person: 'People',
   movie: 'Movies',
   tv: 'Series',
+  short: 'Short films',
   language: 'Original Language',
   filters: 'Filters',
   activeFilters:
@@ -53,17 +54,22 @@ export const emptySearchFilters: SearchFilters = {
 const SearchFilterControl = ({
   filters,
   setFilters,
+  inferredType,
   showPeople = true,
+  showShorts = false,
 }: {
   filters: SearchFilters;
-  setFilters: (filters: SearchFilters) => void;
+  setFilters: (filters: SearchFilters, typeChanged?: boolean) => void;
+  inferredType?: string;
   showPeople?: boolean;
+  showShorts?: boolean;
 }) => {
   const intl = useIntl();
   const [showFilters, setShowFilters] = useState(false);
   const [hasOpenedFilters, setHasOpenedFilters] = useState(false);
   const { type, language, yearFrom, yearTo, rating, votes, genre } = filters;
-  const setType = (type: string) => setFilters({ ...filters, type });
+  const activeType = type || inferredType || '';
+  const setType = (type: string) => setFilters({ ...filters, type }, true);
   const setLanguage = (language: string) =>
     setFilters({ ...filters, language });
   const setYearFrom = (yearFrom: string) =>
@@ -73,7 +79,7 @@ const SearchFilterControl = ({
   const setVotes = (votes: string) => setFilters({ ...filters, votes });
   const setGenre = (genre: string) => setFilters({ ...filters, genre });
   const activeFilters = [
-    type,
+    activeType,
     language,
     yearFrom,
     yearTo,
@@ -113,7 +119,7 @@ const SearchFilterControl = ({
             </label>
             <select
               id="smart-media-type"
-              value={type}
+              value={activeType}
               onChange={(event) => setType(event.target.value)}
             >
               <option value="">
@@ -123,6 +129,11 @@ const SearchFilterControl = ({
                 {intl.formatMessage(messages.movie)}
               </option>
               <option value="tv">{intl.formatMessage(messages.tv)}</option>
+              {showShorts && (
+                <option value="short">
+                  {intl.formatMessage(messages.short)}
+                </option>
+              )}
               {showPeople && (
                 <option value="person">
                   {intl.formatMessage(messages.person)}
@@ -229,7 +240,7 @@ const SearchFilterControl = ({
           {activeFilters > 0 && (
             <Button
               type="button"
-              onClick={() => setFilters(emptySearchFilters)}
+              onClick={() => setFilters(emptySearchFilters, !!activeType)}
             >
               <XCircleIcon />
               <span>{intl.formatMessage(messages.clearFilters)}</span>

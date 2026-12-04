@@ -144,6 +144,14 @@ it('passes explicit filters and controls for inferred filters to local search', 
   });
 });
 
+it('accepts Short films as an explicit type on Smart Search', async () => {
+  await request(app)
+    .get('/api/v1/search/smart')
+    .query({ query: 'cozy animation', mediaType: 'short' })
+    .expect(200);
+  assert.equal(search.mock.calls.at(-1)?.arguments[4]?.shortFilmsOnly, true);
+});
+
 it('serves a valid paginated response for similar-title sliders', async () => {
   const response = await request(app)
     .get('/api/v1/search/smart/similar')

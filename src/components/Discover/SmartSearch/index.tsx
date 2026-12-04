@@ -5,10 +5,12 @@ import ListView from '@app/components/Common/ListView';
 import PageTitle from '@app/components/Common/PageTitle';
 import SearchFilterControl, {
   emptySearchFilters,
+  type SearchFilters,
 } from '@app/components/Search/SearchFilterControl';
 import { serializeSmartSearchParams } from '@app/components/Search/smartSearchQuery';
 import type { SearchItem } from '@app/components/Search/titleResults';
 import useSearchResponse from '@app/components/Search/useSearchResponse';
+import useDebouncedSearchInput from '@app/hooks/useDebouncedSearchInput';
 import useSettings from '@app/hooks/useSettings';
 import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
@@ -33,23 +35,12 @@ const messages = defineMessages('components.Search', {
   descriptionUnavailable: 'Description search is temporarily unavailable.',
   smartLoading: 'The search index is still getting ready.',
   smartSearching: 'Searching descriptions…',
-  inferredMovie: 'Movies',
-  inferredSeries: 'Series',
-  inferredShorts: 'Short films',
-  inferredFilters: 'Interpreted as:',
-  removeInferredFilter: 'Remove inferred filter: {filter}',
 });
-
-const formatLabels = {
-  movie: messages.inferredMovie,
-  tv: messages.inferredSeries,
-  short: messages.inferredShorts,
-} satisfies Record<Exclude<QueryFormat, 'any'>, unknown>;
 
 interface SmartSearchResponse {
   enabled: boolean;
   ready: boolean;
-  inferredFormat?: QueryFormat;
+  inferredFormat?: Exclude<QueryFormat, 'any'>;
   results: SearchItem[];
 }
 
@@ -61,9 +52,12 @@ const SmartSearchForm = () => {
     typeof router.query.query === 'string'
       ? router.query.query.trim().slice(0, 500)
       : '';
-  const [draft, setDraft] = useState(query);
   const [filters, setFilters] = useState(emptySearchFilters);
   const [dismissedFormat, setDismissedFormat] = useState<string>();
+  const [inferredFormat, setInferredFormat] = useState<{
+    query: string;
+    type?: SmartSearchResponse['inferredFormat'];
+  }>();
   const [attempt, setAttempt] = useState(0);
   const warmingRequested = useRef(false);
 
@@ -74,9 +68,13 @@ const SmartSearchForm = () => {
     void axios.post('/api/v1/search/smart/warmup').catch(() => undefined);
   }, []);
 
-  useEffect(() => setDraft(query), [query]);
-
   const formatDismissed = dismissedFormat === query;
+  useEffect(() => {
+    setDismissedFormat((previous) =>
+      previous === query ? previous : undefined
+    );
+  }, [query]);
+
   const params = new URLSearchParams({ query });
   for (const [key, value] of Object.entries({
     mediaType: filters.type,
@@ -98,11 +96,38 @@ const SmartSearchForm = () => {
   );
   const results = response?.data;
   const isSearching = !!descriptionKey && !response;
-  const inferredFormat = !formatDismissed ? results?.inferredFormat : undefined;
-  const inferredLabel =
-    inferredFormat && inferredFormat !== 'any'
-      ? intl.formatMessage(formatLabels[inferredFormat])
+  useEffect(() => {
+    if (!results?.ready || filters.type || formatDismissed) return;
+    setInferredFormat({ query, type: results.inferredFormat });
+  }, [filters.type, formatDismissed, query, results]);
+
+  const inferredType =
+    !formatDismissed && inferredFormat?.query === query
+      ? inferredFormat.type
       : undefined;
+  const updateFilters = (next: SearchFilters, typeChanged = false) => {
+    if (typeChanged) setDismissedFormat(next.type ? undefined : query);
+    setFilters(next);
+  };
+  const { input, submit } = useDebouncedSearchInput(
+    query,
+    router.asPath,
+    (nextQuery) => {
+      if (nextQuery === query) {
+        if (query && response && (response.error || !results?.ready))
+          setAttempt((previous) => previous + 1);
+        return;
+      }
+      void router.replace(
+        {
+          pathname: router.pathname,
+          query: nextQuery ? { query: nextQuery } : {},
+        },
+        undefined,
+        { shallow: true, scroll: false }
+      );
+    }
+  );
   const showBlocked = hasPermission(
     [Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST],
     { type: 'or' }
@@ -122,18 +147,7 @@ const SmartSearchForm = () => {
           className="flex w-full min-w-0 flex-1 items-stretch gap-2 sm:w-auto"
           onSubmit={(event) => {
             event.preventDefault();
-            const nextQuery = draft.trim();
-            if (!nextQuery) return;
-            if (nextQuery === query) {
-              setAttempt((previous) => previous + 1);
-            } else {
-              setDismissedFormat(undefined);
-              void router.push(
-                { pathname: router.pathname, query: { query: nextQuery } },
-                undefined,
-                { shallow: true, scroll: false }
-              );
-            }
+            submit();
           }}
         >
           <label htmlFor="smart-search-field" className="sr-only">
@@ -146,10 +160,13 @@ const SmartSearchForm = () => {
             maxLength={500}
             placeholder={intl.formatMessage(messages.smartPlaceholder)}
             className="min-w-0 flex-1 rounded-md border border-gray-600 bg-gray-900/80 px-3 py-2 text-sm text-white placeholder-gray-300 focus:border-indigo-500 focus:ring-indigo-500 sm:text-base"
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
+            {...input}
           />
-          <Button type="submit" buttonType="primary" disabled={!draft.trim()}>
+          <Button
+            type="submit"
+            buttonType="primary"
+            disabled={!input.value.trim()}
+          >
             <MagnifyingGlassIcon aria-hidden="true" />
             <span className="sr-only sm:not-sr-only">
               {intl.formatMessage(messages.search)}
@@ -158,8 +175,10 @@ const SmartSearchForm = () => {
         </form>
         <SearchFilterControl
           filters={filters}
-          setFilters={setFilters}
+          setFilters={updateFilters}
+          inferredType={inferredType}
           showPeople={false}
+          showShorts
         />
       </div>
       {query && (
@@ -175,23 +194,6 @@ const SmartSearchForm = () => {
               />
               {intl.formatMessage(messages.smartSearching)}
             </p>
-          )}
-          {inferredLabel && (
-            <div className="mb-3 flex flex-wrap gap-2">
-              <span className="self-center text-sm text-gray-400">
-                {intl.formatMessage(messages.inferredFilters)}
-              </span>
-              <button
-                type="button"
-                className="rounded-full bg-gray-700 px-3 py-1 text-sm text-gray-100 hover:bg-gray-600"
-                aria-label={intl.formatMessage(messages.removeInferredFilter, {
-                  filter: inferredLabel,
-                })}
-                onClick={() => setDismissedFormat(query)}
-              >
-                {inferredLabel} ×
-              </button>
-            </div>
           )}
           {response?.error && (
             <Alert type="warning">

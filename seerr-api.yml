@@ -5759,7 +5759,7 @@ paths:
           schema: { type: string, maxLength: 500 }
         - in: query
           name: mediaType
-          schema: { type: string, enum: [movie, tv] }
+          schema: { type: string, enum: [movie, tv, short] }
         - in: query
           name: inferMediaType
           description: Set to false to suppress the format inferred from the query.

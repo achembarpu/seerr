@@ -15,6 +15,7 @@ import { prepareCosine } from './vectors';
 export interface SearchInferenceOptions {
   inferMediaType?: boolean;
   inferGenre?: boolean;
+  shortFilmsOnly?: boolean;
 }
 
 export function catalogSearchQuery(
@@ -23,24 +24,27 @@ export function catalogSearchQuery(
   options: SearchInferenceOptions = {}
 ) {
   const format = request.format;
+  const shortFilmsOnly = options.shortFilmsOnly === true;
   const useFormat =
     !!format &&
     options.inferMediaType !== false &&
-    (!filters.mediaType ||
-      filters.mediaType === format ||
-      (filters.mediaType === 'movie' && format === 'short'));
+    (shortFilmsOnly
+      ? format === 'short'
+      : !filters.mediaType || filters.mediaType === format);
   const inferredFormat =
-    useFormat && format !== filters.mediaType ? format : undefined;
+    useFormat && !shortFilmsOnly && format !== filters.mediaType
+      ? format
+      : undefined;
+  const wantsShorts = shortFilmsOnly || inferredFormat === 'short';
   return {
     filters: {
       ...filters,
-      mediaType:
-        filters.mediaType ??
-        (inferredFormat === 'short' ? 'movie' : inferredFormat),
+      mediaType: wantsShorts ? 'movie' : (filters.mediaType ?? inferredFormat),
     },
     useFormat,
     inferredFormat,
-    wantsShorts: inferredFormat === 'short',
+    wantsShorts,
+    shortFilmsOnly,
     genreHint:
       filters.genre === undefined && options.inferGenre !== false
         ? request.genreHint
@@ -192,7 +196,8 @@ export async function rankCatalogMatches(
         document,
         new Map(document.keywords?.map((tag) => [catalogTagKey(tag), tag]))
       );
-      if (intent.wantsShorts && !short && !exact) return [];
+      if (intent.wantsShorts && !short && (intent.shortFilmsOnly || !exact))
+        return [];
       const genre = intent.genreHint;
       const genreFit =
         genre !== undefined &&

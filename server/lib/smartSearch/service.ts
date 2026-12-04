@@ -1422,7 +1422,7 @@ export class SmartSearchService {
       }
     };
     try {
-      if (store) {
+      if (store && !options?.shortFilmsOnly) {
         const document = await store
           .findExactTitle?.(query, filters, signal)
           .catch(() => undefined);

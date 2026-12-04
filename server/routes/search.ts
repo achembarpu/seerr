@@ -213,6 +213,7 @@ searchRoutes.get(
       {
         inferMediaType: req.query.inferMediaType !== 'false',
         inferGenre: req.query.inferGenre !== 'false',
+        ...(req.query.mediaType === 'short' && { shortFilmsOnly: true }),
       },
       deadline
     );

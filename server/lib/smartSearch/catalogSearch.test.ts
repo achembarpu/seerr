@@ -155,7 +155,7 @@ it('uses a genre inferred from the query as evidence and honors an explicit genr
   );
 });
 
-it('returns only supported shorts for a short-film request', async () => {
+it('filters inferred and explicit shorts and honors an explicit movie type', async () => {
   await withCatalog(
     async (service, store) => {
       await store.upsertBatch([
@@ -171,12 +171,40 @@ it('returns only supported shorts for a short-film request', async () => {
       await store.setKeywords('tmdb', 'movie', '4', ['short film']);
       // A real runtime takes precedence over a contradictory catalog label.
       await store.setKeywords('tmdb', 'movie', '1', ['short film']);
-      const ids = (
-        await service.search('cozy animated short films', {})
-      ).matches
-        .map(({ document }) => document.sourceId)
-        .sort();
-      assert.deepEqual(ids, ['2', '4']);
+      const inferred = await service.search('cozy animated short films', {});
+      const explicit = await service.search(
+        'cozy animated',
+        {},
+        undefined,
+        undefined,
+        { shortFilmsOnly: true }
+      );
+      for (const result of [inferred, explicit])
+        assert.deepEqual(
+          result.matches.map(({ document }) => document.sourceId).sort(),
+          ['2', '4']
+        );
+      assert.equal(inferred.inferredFormat, 'short');
+      assert.equal(explicit.inferredFormat, undefined);
+
+      const movies = await service.search('cozy animated short films', {
+        mediaType: 'movie',
+      });
+      assert.equal(movies.inferredFormat, undefined);
+      assert.ok(
+        movies.matches.some(({ document }) => document.sourceId === '1')
+      );
+
+      const exactFeature = await service.search(
+        'Film 1',
+        {},
+        undefined,
+        undefined,
+        { shortFilmsOnly: true }
+      );
+      assert.ok(
+        !exactFeature.matches.some(({ document }) => document.sourceId === '1')
+      );
     },
     {
       async describe() {
