@@ -134,10 +134,16 @@ export class CatalogDecisions {
       matches[0].score - matches[1].score >= 0.03
     )
       return matches;
-    const shortlist = matches.slice(0, 16);
     try {
       signal?.throwIfAborted();
-      const state = rankingPrompt(query, shortlist, milliseconds);
+      const base = matches.slice(0, 16);
+      const wider = matches.slice(0, 18);
+      const widerPrompt =
+        wider.length > base.length
+          ? rankingPrompt(query, wider, milliseconds)
+          : undefined;
+      const shortlist = widerPrompt ? wider : base;
+      const state = widerPrompt ?? rankingPrompt(query, base, milliseconds);
       if (!state) return matches;
       let adjustments = this.fits.get(state);
       if (!adjustments) {

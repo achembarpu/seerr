@@ -77,8 +77,8 @@ it('holds eligibility and scores constant when the decision model reorders a lis
   assert.equal(calls, 2);
 });
 
-it('can promote a candidate beyond the previous twelve-title cutoff', async () => {
-  const candidates = Array.from({ length: 20 }, (_, i) =>
+it('can promote the seventeenth candidate without reranking the whole list', async () => {
+  const candidates = Array.from({ length: 24 }, (_, i) =>
     match(`Candidate ${i}`, 0.8 - i * 0.003)
   );
   const decisions = new CatalogDecisions({
@@ -89,21 +89,21 @@ it('can promote a candidate beyond the previous twelve-title cutoff', async () =
     },
     async decide(_state, questions) {
       const ids = Object.keys(questions.fit.criteria);
-      assert.equal(ids.length, 16);
+      assert.equal(ids.length, 18);
       return {
         fit: {
-          choice: 'r15',
+          choice: 'r16',
           confidence: 0.7,
           probabilities: Object.fromEntries(
-            ids.map((id) => [id, id === 'r15' ? 0.7 : 0.02])
+            ids.map((id) => [id, id === 'r16' ? 0.7 : 0.02])
           ),
         },
       };
     },
   });
   const ranked = await decisions.rerank('quiet slow film', candidates);
-  assert.equal(ranked[0], candidates[15]);
-  assert.deepEqual(ranked.slice(16), candidates.slice(16));
+  assert.equal(ranked[0], candidates[16]);
+  assert.deepEqual(ranked.slice(18), candidates.slice(18));
 });
 
 it('shortens the evidence before skipping a rerank under a tighter deadline', async () => {

@@ -135,6 +135,69 @@ it('starts required fallback before the vector scan finishes', async () => {
   }
 });
 
+it('applies inferred, edited, and cleared genres before scanning vectors', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  await store.upsertBatch(
+    [16, 18].map((genre) => ({
+      document: { ...document, sourceId: String(genre), genreIds: [genre] },
+      vector: quantize([1, 0]),
+    }))
+  );
+  const genres: (number | undefined)[] = [];
+  const scan = store.search.bind(store);
+  t.mock.method(store, 'search', (...args: Parameters<typeof scan>) => {
+    genres.push(args[1]?.genre);
+    return scan(...args);
+  });
+  const query = 'an animated story';
+  const service = new SmartSearchService(
+    () => true,
+    {
+      phase: 'ready',
+      downloadBytes: 0,
+      downloadTotal: 0,
+      async start() {},
+      stop() {},
+      async embed() {
+        return [[1, 0]];
+      },
+    },
+    {
+      id: 'tmdb',
+      async fetchOne() {
+        return undefined;
+      },
+      async fetchPage() {
+        return { documents: [], totalPages: 0 };
+      },
+    },
+    () => store,
+    {
+      available: true,
+      async describe() {
+        return { topic: query, genreHint: 16 };
+      },
+      async rerank(_query, matches) {
+        return matches;
+      },
+      stop() {},
+    }
+  );
+  t.after(() => service.close());
+  const inferred = await service.search(query, {});
+  const edited = await service.search(query, { genre: 18 });
+  const cleared = await service.search(query, {}, undefined, undefined, {
+    ignoreInferred: ['genre'],
+  });
+  const ids = ({ matches }: typeof inferred) =>
+    matches.map(({ document }) => document.sourceId).sort();
+  assert.deepEqual(genres, [16, 18, undefined]);
+  assert.deepEqual(ids(inferred), ['16']);
+  assert.deepEqual(ids(edited), ['18']);
+  assert.deepEqual(ids(cleared), ['16', '18']);
+});
+
 it('coalesces page warmups, yields the read-ahead to searches, and stops on disable', async (t) => {
   const store = new SmartStore(':memory:');
   await store.initialize();
@@ -2144,6 +2207,80 @@ it('starts the required related-title provider while indexed retrieval is pendin
     mode: 'related',
   });
   assert.equal(matches[0]?.document.sourceId, '2');
+});
+
+it('starts local related lists before tags are restored and still ranks with tags', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const peer = { ...document, sourceId: 'peer', title: 'Related title' };
+  await store.upsert(document, quantize([1, 0]));
+  await store.upsert(peer, quantize([1, 0]));
+  let finishRestore!: () => void;
+  const restoring = new Promise<void>((resolve) => (finishRestore = resolve));
+  let tagsReady = false;
+  let lookups = 0;
+  let tagLookups = 0;
+  t.mock.method(store, 'searchNeighbors', async () => {
+    lookups++;
+    return [[{ document: peer, score: 0.9 }]];
+  });
+  const tagIndex = {
+    get ready() {
+      return tagsReady;
+    },
+    async restore() {
+      await restoring;
+      tagsReady = true;
+      return true;
+    },
+    async search() {
+      assert.ok(tagsReady);
+      tagLookups++;
+      return [];
+    },
+    async searchMany() {
+      assert.ok(tagsReady);
+      tagLookups++;
+      return [[]];
+    },
+    async refresh() {
+      return false;
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    undefined,
+    {
+      id: 'tmdb',
+      async fetchOne() {
+        throw new Error('The seed should come from the local catalog');
+      },
+      async fetchPage() {
+        return { documents: [], totalPages: 0 };
+      },
+    },
+    () => store,
+    undefined,
+    tagIndex
+  );
+  t.after(() => service.close());
+  const type = document.mediaType;
+  const id = document.sourceId;
+  const results = Promise.all([
+    service.similar(type, id, {}, 'en', { indexedOnly: true }),
+    service.recommendations([{ type, id }], {}, 'en', { localOnly: true }),
+  ]);
+  try {
+    await waitFor(() => lookups === 2);
+    assert.equal(tagLookups, 0);
+  } finally {
+    finishRestore();
+    await results;
+  }
+  assert.equal(tagLookups, 2);
+  for (const list of await results) {
+    assert.ok(list.some(({ document }) => document.sourceId === peer.sourceId));
+  }
 });
 
 it('never fetches provider recommendations for indexed-only title lists', async (t) => {

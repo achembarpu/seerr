@@ -258,11 +258,11 @@ it('keeps the previous complete snapshot when another SQLite connection changes 
   const restarted = new CatalogTagIndex();
   assert.equal(await restarted.restore(writer, signal), true);
   const oldScores = restarted.scoring(vector)!;
-  assert.equal(oldScores(filmWith('rainy')), 1);
-  assert.equal(oldScores(filmWith('gentle')), 0);
-  assert.equal(oldScores(filmWith('boisterous')), 0);
+  assert.equal(oldScores(filmWith('rainy')).strength, 1);
+  assert.equal(oldScores(filmWith('gentle')).strength, 0);
+  assert.equal(oldScores(filmWith('boisterous')).strength, 0);
   assert.equal(await restarted.refresh(writer, embed, signal), true);
-  assert.equal(restarted.scoring(vector)?.(filmWith('boisterous')), 1);
+  assert.equal(restarted.scoring(vector)?.(filmWith('boisterous')).strength, 1);
 });
 
 it('preserves one strong catalog tag through unrelated tags in search and similar titles', async (t) => {
@@ -271,7 +271,7 @@ it('preserves one strong catalog tag through unrelated tags in search and simila
   await store.initialize();
   const seed = film('1', { keywords: ['meditative'] });
   const tagged = film('2', {
-    keywords: ['quiet', 'mountains', 'cooking', 'competition'],
+    keywords: ['mountains', 'cooking', 'competition', 'meditative', 'quiet'],
   });
   const unrelated = film('3', { keywords: ['mountains'] });
   await store.upsertBatch(
@@ -296,8 +296,11 @@ it('preserves one strong catalog tag through unrelated tags in search and simila
   );
   const query = quantize([1, 0, 0]);
   const score = index.scoring(query);
-  assert.equal(score?.(tagged), 1);
-  assert.equal(score?.(unrelated), 0);
+  assert.deepEqual(score?.(tagged), {
+    strength: 1,
+    topics: ['meditative', 'quiet'],
+  });
+  assert.deepEqual(score?.(unrelated), { strength: 0, topics: [] });
   const search = await index.search(store, { vector: query }, {}, 5, signal);
   assert.deepEqual(
     search.map(({ document }) => document.sourceId),
@@ -334,8 +337,12 @@ it('discounts labels that repeat the requested genre and keeps distinct themes',
   const vector = quantize([1, 0, 0]);
   const unadjusted = index.scoring(vector)!;
   const genreAdjusted = index.scoring(vector, 16)!;
-  assert.ok(unadjusted(documents[0]) > unadjusted(documents[28]));
-  assert.ok(genreAdjusted(documents[0]) < genreAdjusted(documents[28]));
+  assert.ok(
+    unadjusted(documents[0]).strength > unadjusted(documents[28]).strength
+  );
+  assert.ok(
+    genreAdjusted(documents[0]).strength < genreAdjusted(documents[28]).strength
+  );
   const matches = await index.search(
     store,
     { vector, genreHint: 16 },

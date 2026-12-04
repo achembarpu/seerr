@@ -226,6 +226,7 @@ export class SmartSearchService {
   private store?: SmartStore;
   private opening?: Promise<SmartStore>;
   private catalogInitialized?: Promise<number>;
+  private restoringTags?: Promise<void>;
   private controller?: AbortController;
   private timer?: NodeJS.Timeout;
   private keywordTimer?: NodeJS.Timeout;
@@ -459,6 +460,7 @@ export class SmartSearchService {
     let retrySoon = false;
     this.tagRefreshWork = (async () => {
       const store = await this.open();
+      await this.restoringTags;
       signal.throwIfAborted();
       // The one-time text upgrade holds a SQLite writer while the old
       // index is still readable. Defer the initial snapshot publication.
@@ -656,7 +658,8 @@ export class SmartSearchService {
         (performance.now() >= this.warmupRetryAt &&
           (!this.store ||
             (this.count > 0 &&
-              (this.engine.phase !== 'ready' ||
+              (!!this.restoringTags ||
+                this.engine.phase !== 'ready' ||
                 this.decisions?.needsWarmup === true)))))
     );
   }
@@ -677,7 +680,8 @@ export class SmartSearchService {
       ]);
     };
     this.warming = Promise.all([
-      opening.then((store) => {
+      opening.then(async (store) => {
+        await this.restoringTags;
         if (this.count && !signal.aborted) this.readWarmPages(store, signal);
       }),
       prepareModels(),
@@ -749,23 +753,32 @@ export class SmartSearchService {
     this.opening = (async () => {
       try {
         this.count = await initialized;
-        const saved = await store.getState('cursor');
+        const [saved, popular] = await Promise.all([
+          store.getState('cursor'),
+          store.getState('popularBootstrapCursor'),
+        ]);
         this.cursor = saved ? (JSON.parse(saved) as Cursor) : undefined;
-        const popular = await store.getState('popularBootstrapCursor');
         this.popularCursor =
           popular && popular !== 'complete'
             ? { ...JSON.parse(popular), totalPages: 25 }
             : undefined;
-        if (this.enabled())
-          await this.tagIndex
-            ?.restore?.(store, this.runtimeController.signal)
+        if (this.enabled() && this.tagIndex?.restore) {
+          const signal = this.runtimeController.signal;
+          // Title and synopsis lookups can start while SQLite reads the tags.
+          this.restoringTags = this.tagIndex
+            .restore(store, signal)
+            .then(() => undefined)
             .catch((error: unknown) => {
-              if (!this.runtimeController.signal.aborted)
+              if (!signal.aborted)
                 logger.warn('Local catalog tag snapshot could not be loaded', {
                   label: 'Smart Search',
                   errorMessage: String(error),
                 });
+            })
+            .finally(() => {
+              this.restoringTags = undefined;
             });
+        }
         this.store = store;
         if (!this.enabled()) store.pauseLexical();
         return store;
@@ -1515,9 +1528,6 @@ export class SmartSearchService {
         return optional(work, undefined, 850, reserve).catch(() => undefined);
       };
       const constraints = intent.filters;
-      // Apply inferred genre to the vector shortlist before ranking. Keeping
-      // the initial vector scan broader preserves useful tag and tone matches.
-      const denseFilters = { ...constraints, genre: filters.genre };
       const localText = Promise.all([
         store
           ? retrieve((stage) =>
@@ -1540,21 +1550,20 @@ export class SmartSearchService {
         .then(async ([vector]) => {
           if (!store || !vector) return { vector, dense: [], tagNeighbors: [] };
           const [dense, tagNeighbors] = await Promise.all([
-            retrieve(async (stage) =>
-              (await this.searchDense(vector, denseFilters, 700, stage)).filter(
-                ({ document }) => matchesFilters(document, constraints)
-              )
+            retrieve((stage) =>
+              this.searchDense(vector, constraints, 700, stage)
             ),
             tagIndex
-              ? retrieve((stage) =>
-                  tagIndex.search(
+              ? retrieve(async (stage) => {
+                  await this.restoringTags;
+                  return tagIndex.search(
                     store,
                     { vector, genreHint: intent.genreHint },
                     constraints,
                     64,
                     stage
-                  )
-                )
+                  );
+                })
               : [],
           ]);
           return { vector, dense, tagNeighbors };
@@ -2052,6 +2061,7 @@ export class SmartSearchService {
     seed: SmartDocument,
     filters: SmartFilters
   ): Promise<SmartMatch[]> {
+    await this.restoringTags;
     return (
       this.tagIndex
         ?.search(store, { seed }, filters, 64, this.runtimeController.signal)
@@ -2368,20 +2378,25 @@ export class SmartSearchService {
     const tagSeeds = sources.flatMap(({ indexed }) =>
       indexed ? [{ seed: indexed.document }] : []
     );
-    const tagLists = tagSeeds.length
-      ? this.tagIndex
-          ?.searchMany(
-            store,
-            tagSeeds,
-            filters,
-            64,
-            this.runtimeController.signal
-          )
-          .then(
-            (lists) => new Map(lists.map((list, i) => [tagSeeds[i].seed, list]))
-          )
-          .catch(() => undefined)
-      : undefined;
+    const tagIndex = this.tagIndex;
+    const tagLists =
+      tagSeeds.length && tagIndex
+        ? Promise.resolve(this.restoringTags)
+            .then(() =>
+              tagIndex.searchMany(
+                store,
+                tagSeeds,
+                filters,
+                64,
+                this.runtimeController.signal
+              )
+            )
+            .then(
+              (lists) =>
+                new Map(lists.map((list, i) => [tagSeeds[i].seed, list]))
+            )
+            .catch(() => undefined)
+        : undefined;
     const supplements = Promise.all(
       sources.map(async ({ type, id, indexed }) => {
         const [links, content, newTags] = await Promise.all([
@@ -2617,6 +2632,7 @@ export class SmartSearchService {
     await this.tagRefreshWork;
     await this.warming;
     await this.opening?.catch(() => undefined);
+    await this.restoringTags;
     await this.store?.close();
     this.store = undefined;
   }

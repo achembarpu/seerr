@@ -1,4 +1,4 @@
-import { directTagBoost } from './catalogTagIndex';
+import { directTagBoost, type CatalogTagEvidence } from './catalogTagIndex';
 import type { SearchQuery } from './queryIntent';
 import { externalRatingEvidence } from './ratingSnapshot';
 import {
@@ -132,7 +132,7 @@ export async function rankCatalogMatches(
     lexical: SmartMatch[];
     tags: SmartMatch[];
     tagNeighbors?: SmartMatch[];
-    scoreCatalogTags?: (document: SmartDocument) => number;
+    scoreCatalogTags?: (document: SmartDocument) => CatalogTagEvidence;
     shortTags: SmartMatch[];
     remote: SmartMatch[];
   },
@@ -218,7 +218,8 @@ export async function rankCatalogMatches(
         document.genreIds.some(
           (id) => id === genre || formatGenres.get(id)?.includes(genre)
         );
-      const tagStrength = scoreCatalogTags?.(document) ?? 0;
+      const tagEvidence = scoreCatalogTags?.(document);
+      const tagStrength = tagEvidence?.strength ?? 0;
       const tagScore =
         directTagBoost(tagStrength) +
         (genreFit ? 0.3 * Math.max(0, tagStrength - 0.69) : 0);
@@ -234,7 +235,14 @@ export async function rankCatalogMatches(
             2 * externalRatingEvidence(document.catalogRating)) +
         audience -
         (short && !intent.wantsShorts ? 0.1 : 0);
-      return [{ document, methods, score }];
+      return [
+        {
+          document,
+          methods,
+          score,
+          ...(tagEvidence?.topics.length && { topics: tagEvidence.topics }),
+        },
+      ];
     })
     .sort((a, b) => b.score - a.score);
 }

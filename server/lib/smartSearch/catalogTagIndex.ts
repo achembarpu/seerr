@@ -69,8 +69,15 @@ type StoredSnapshot = Pick<
   'labels' | 'documents' | 'genreAdjustments'
 >;
 
+export interface CatalogTagEvidence {
+  strength: number;
+  topics: string[];
+}
+
+const minimumTagSimilarity = 0.38;
+
 export const directTagBoost = (similarity: number): number =>
-  0.315 * Math.max(0, similarity - 0.38);
+  0.315 * Math.max(0, similarity - minimumTagSimilarity);
 
 const vocabularySize = 20_000;
 const embedBatchSize = 16;
@@ -418,21 +425,29 @@ export class CatalogTagIndex {
       : scores;
   }
 
-  /** Read the best observed keyword for every title, including dense-only hits. */
+  /** Score actual catalog tags and retain the strongest evidence for reranking. */
   scoring(
     query: Buffer,
     genre?: number
-  ): ((document: SmartDocument) => number) | undefined {
+  ): ((document: SmartDocument) => CatalogTagEvidence) | undefined {
     const snapshot = this.snapshot;
     if (!snapshot) return;
     const scores = this.genreScores(snapshot, query, genre);
     return ({ keywords }) => {
-      let best = 0;
-      for (const tag of keywords ?? []) {
-        const label = snapshot.labels.get(catalogTagKey(tag));
-        if (label) best = Math.max(best, scores[label.id]);
-      }
-      return best;
+      const ranked = (keywords ?? [])
+        .flatMap((tag) => {
+          const label = snapshot.labels.get(catalogTagKey(tag));
+          return label ? [{ tag, score: scores[label.id] }] : [];
+        })
+        .sort((a, b) => b.score - a.score);
+      return {
+        strength: Math.max(0, ranked[0]?.score ?? 0),
+        topics: ranked
+          .slice(0, 2)
+          .flatMap(({ tag, score }) =>
+            score > minimumTagSimilarity ? [tag] : []
+          ),
+      };
     };
   }
 
