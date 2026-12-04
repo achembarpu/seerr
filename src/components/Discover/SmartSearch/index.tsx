@@ -20,7 +20,10 @@ import {
   MagnifyingGlassIcon,
 } from '@heroicons/react/24/outline';
 import { MediaStatus } from '@server/constants/media';
-import type { QueryFormat } from '@server/lib/smartSearch/types';
+import type {
+  InferredFilterKey,
+  InferredSearchFilters,
+} from '@server/lib/smartSearch/types';
 import axios from 'axios';
 import { useRouter } from 'next/router';
 import { useEffect, useRef, useState } from 'react';
@@ -40,9 +43,24 @@ const messages = defineMessages('components.Search', {
 interface SmartSearchResponse {
   enabled: boolean;
   ready: boolean;
-  inferredFormat?: Exclude<QueryFormat, 'any'>;
+  inferredFilters?: InferredSearchFilters;
   results: SearchItem[];
 }
+
+const inferredKeys = {
+  type: 'mediaType',
+  language: 'originalLanguage',
+  genre: 'genre',
+  yearFrom: 'yearFrom',
+  yearTo: 'yearTo',
+} as const satisfies Partial<Record<keyof SearchFilters, InferredFilterKey>>;
+const inferredFields = Object.entries(inferredKeys) as [
+  keyof typeof inferredKeys,
+  InferredFilterKey,
+][];
+const validYear = (year: string) =>
+  !year ||
+  (/^[0-9]{4}$/.test(year) && Number(year) >= 1870 && Number(year) <= 2200);
 
 const SmartSearchForm = () => {
   const intl = useIntl();
@@ -53,10 +71,13 @@ const SmartSearchForm = () => {
       ? router.query.query.trim().slice(0, 500)
       : '';
   const [filters, setFilters] = useState(emptySearchFilters);
-  const [dismissedFormat, setDismissedFormat] = useState<string>();
-  const [inferredFormat, setInferredFormat] = useState<{
+  const [ignored, setIgnored] = useState<{
     query: string;
-    type?: SmartSearchResponse['inferredFormat'];
+    keys: InferredFilterKey[];
+  }>();
+  const [inferred, setInferred] = useState<{
+    query: string;
+    values?: InferredSearchFilters;
   }>();
   const [attempt, setAttempt] = useState(0);
   const warmingRequested = useRef(false);
@@ -68,10 +89,10 @@ const SmartSearchForm = () => {
     void axios.post('/api/v1/search/smart/warmup').catch(() => undefined);
   }, []);
 
-  const formatDismissed = dismissedFormat === query;
+  const ignoredKeys = ignored?.query === query ? ignored.keys : [];
   useEffect(() => {
-    setDismissedFormat((previous) =>
-      previous === query ? previous : undefined
+    setIgnored((previous) =>
+      previous?.query === query ? previous : undefined
     );
   }, [query]);
 
@@ -86,10 +107,17 @@ const SmartSearchForm = () => {
     genre: filters.genre,
   }))
     if (value) params.set(key, value);
-  if (formatDismissed) params.set('inferMediaType', 'false');
-  const descriptionKey = query
-    ? `/api/v1/search/smart?${serializeSmartSearchParams(params)}`
-    : null;
+  if (ignoredKeys.length) params.set('ignoreInferred', ignoredKeys.join(','));
+  const validYears =
+    validYear(filters.yearFrom) &&
+    validYear(filters.yearTo) &&
+    (!filters.yearFrom ||
+      !filters.yearTo ||
+      filters.yearFrom <= filters.yearTo);
+  const descriptionKey =
+    query && validYears
+      ? `/api/v1/search/smart?${serializeSmartSearchParams(params)}`
+      : null;
   const response = useSearchResponse<SmartSearchResponse>(
     descriptionKey,
     attempt
@@ -97,17 +125,27 @@ const SmartSearchForm = () => {
   const results = response?.data;
   const isSearching = !!descriptionKey && !response;
   useEffect(() => {
-    if (!results?.ready || filters.type || formatDismissed) return;
-    setInferredFormat({ query, type: results.inferredFormat });
-  }, [filters.type, formatDismissed, query, results]);
+    if (results?.ready) setInferred({ query, values: results.inferredFilters });
+  }, [query, results]);
 
-  const inferredType =
-    !formatDismissed && inferredFormat?.query === query
-      ? inferredFormat.type
-      : undefined;
-  const updateFilters = (next: SearchFilters, typeChanged = false) => {
-    if (typeChanged) setDismissedFormat(next.type ? undefined : query);
-    setFilters(next);
+  const inferredValues =
+    inferred?.query === query ? inferred.values : undefined;
+  const displayFilters = { ...filters };
+  for (const [field, key] of inferredFields) {
+    if (!filters[field] && !ignoredKeys.includes(key))
+      displayFilters[field] = String(inferredValues?.[key] ?? '');
+  }
+
+  const updateFilters = (changes: Partial<SearchFilters>) => {
+    setFilters((previous) => ({ ...previous, ...changes }));
+    setIgnored((previous) => {
+      const keys = new Set(previous?.query === query ? previous.keys : []);
+      for (const [field, key] of inferredFields) {
+        if (changes[field] === '') keys.add(key);
+        else if (changes[field]) keys.delete(key);
+      }
+      return { query, keys: [...keys].sort() };
+    });
   };
   const { input, submit } = useDebouncedSearchInput(
     query,
@@ -174,9 +212,8 @@ const SmartSearchForm = () => {
           </Button>
         </form>
         <SearchFilterControl
-          filters={filters}
-          setFilters={updateFilters}
-          inferredType={inferredType}
+          filters={displayFilters}
+          onChange={updateFilters}
           showPeople={false}
           showShorts
         />

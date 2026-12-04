@@ -14,7 +14,6 @@ import {
 } from './catalogRecommendations';
 import {
   catalogSearchQuery,
-  exactCatalogTitle,
   rankCatalogMatches,
   type SearchInferenceOptions,
 } from './catalogSearch';
@@ -54,8 +53,8 @@ import {
 import { TmdbMetadataSource } from './tmdb';
 import {
   smartMediaTypes,
+  type InferredSearchFilters,
   type MetadataSource,
-  type QueryFormat,
   type RelatedDocument,
   type SmartDocument,
   type SmartFilters,
@@ -181,7 +180,7 @@ const matchesFilters = (doc: SmartDocument, f: SmartFilters): boolean =>
 
 interface CatalogSearchResults {
   matches: SmartMatch[];
-  inferredFormat?: QueryFormat;
+  inferredFilters?: InferredSearchFilters;
 }
 
 export class SmartSearchService {
@@ -1422,24 +1421,6 @@ export class SmartSearchService {
       }
     };
     try {
-      if (store && !options?.shortFilmsOnly) {
-        const document = await store
-          .findExactTitle?.(query, filters, signal)
-          .catch(() => undefined);
-        signal?.throwIfAborted();
-        if (document) {
-          this.retrievalWarning = undefined;
-          return {
-            matches: [
-              {
-                document,
-                score: 1,
-                methods: ['lexical'] as SmartMatch['methods'],
-              },
-            ],
-          };
-        }
-      }
       const decisions = this.decisions;
       const warming =
         store &&
@@ -1453,7 +1434,7 @@ export class SmartSearchService {
       const analysis =
         store && decisions
           ? await optional(
-              (stage) => decisions.describe(query, stage),
+              (stage) => decisions.describe(query, stage, language),
               undefined,
               700
             )
@@ -1493,6 +1474,9 @@ export class SmartSearchService {
         return optional(work, undefined, 850, reserve).catch(() => undefined);
       };
       const constraints = intent.filters;
+      // Apply inferred genre to the vector shortlist before ranking. Keeping
+      // the initial vector scan broader preserves useful tag and tone matches.
+      const denseFilters = { ...constraints, genre: filters.genre };
       const localText = Promise.all([
         store
           ? retrieve((stage) =>
@@ -1515,8 +1499,10 @@ export class SmartSearchService {
         .then(async ([vector]) => {
           if (!store || !vector) return { vector, dense: [], tagNeighbors: [] };
           const [dense, tagNeighbors] = await Promise.all([
-            retrieve((stage) =>
-              this.searchDense(vector, constraints, 700, stage)
+            retrieve(async (stage) =>
+              (await this.searchDense(vector, denseFilters, 700, stage)).filter(
+                ({ document }) => matchesFilters(document, constraints)
+              )
             ),
             tagIndex
               ? retrieve((stage) =>
@@ -1579,7 +1565,6 @@ export class SmartSearchService {
           ? 'Some search sources are unavailable; showing available results.'
           : undefined;
       const ordered = await rankCatalogMatches(
-        query,
         intent,
         {
           vector,
@@ -1598,9 +1583,7 @@ export class SmartSearchService {
         signal
       );
       const ranked =
-        decisions &&
-        ordered.length &&
-        !exactCatalogTitle(query, ordered[0].document)
+        decisions && ordered.length
           ? await optional(
               (stage, milliseconds) =>
                 decisions.rerank(topic, ordered, stage, milliseconds),
@@ -1611,7 +1594,7 @@ export class SmartSearchService {
       signal?.throwIfAborted();
       return {
         matches: ranked.slice(0, searchShortlistSize),
-        inferredFormat: intent.inferredFormat,
+        inferredFilters: intent.inferredFilters,
       };
     } finally {
       this.unloadWhenIdle();

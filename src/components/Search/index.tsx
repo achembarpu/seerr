@@ -217,7 +217,12 @@ const Search = () => {
         <Header>{intl.formatMessage(messages.searchresults)}</Header>
       </div>
       <div className="mb-6 flex flex-wrap items-center gap-3">
-        <SearchFilterControl filters={filters} setFilters={setFilters} />
+        <SearchFilterControl
+          filters={filters}
+          onChange={(changes) =>
+            setFilters((previous) => ({ ...previous, ...changes }))
+          }
+        />
       </div>
       {query && <SearchResults key={query} query={query} filters={filters} />}
     </>

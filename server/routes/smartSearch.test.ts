@@ -67,7 +67,13 @@ const searchResult = {
       },
     },
   ],
-  inferredFormat: 'movie' as const,
+  inferredFilters: {
+    mediaType: 'movie' as const,
+    originalLanguage: 'ja',
+    yearFrom: 1990,
+    yearTo: 1999,
+    genre: 16,
+  },
 };
 const search = mock.method(smartSearch, 'search', async () => searchResult);
 const similar = mock.method(
@@ -124,23 +130,21 @@ it('passes explicit filters and controls for inferred filters to local search', 
     .get('/api/v1/search/smart')
     .query({ query: 'cozy animated movie' })
     .expect(200);
-  assert.equal(response.body.inferredFormat, 'movie');
+  assert.deepEqual(response.body.inferredFilters, searchResult.inferredFilters);
   await request(app)
     .get('/api/v1/search/smart')
     .query({
       query: 'cozy animated movie',
       mediaType: 'tv',
       genre: 18,
-      inferMediaType: 'false',
-      inferGenre: 'false',
+      ignoreInferred: 'mediaType,genre,yearTo',
     })
     .expect(200);
   const arguments_ = search.mock.calls.at(-1)?.arguments;
   assert.equal(arguments_?.[1]?.mediaType, 'tv');
   assert.equal(arguments_?.[1]?.genre, 18);
   assert.deepEqual(arguments_?.[4], {
-    inferMediaType: false,
-    inferGenre: false,
+    ignoreInferred: ['mediaType', 'genre', 'yearTo'],
   });
 });
 

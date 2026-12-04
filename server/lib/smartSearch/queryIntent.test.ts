@@ -14,6 +14,11 @@ function mockMetadata(
     formatWordConfidence = 0.9,
     missingGenreText = false,
     genreConfidence = 0.9,
+    language,
+    languageScope = 'none',
+    year,
+    yearKind = 'none',
+    yearScope = 'none',
   }: {
     genre?: string;
     genreWording?: string;
@@ -22,6 +27,11 @@ function mockMetadata(
     formatWordConfidence?: number;
     missingGenreText?: boolean;
     genreConfidence?: number;
+    language?: string;
+    languageScope?: string;
+    year?: string;
+    yearKind?: string;
+    yearScope?: string;
   } = {}
 ): Pick<DecisionEngine, 'decideWithText'> {
   const probabilities = (
@@ -50,7 +60,13 @@ function mockMetadata(
       const rawChoices = Object.fromEntries(
         Object.entries(questions).map(([field, question]) => {
           if (question.type === 'text') {
-            const text = field === 'shortWords' ? shortWording : genreWording;
+            const textByField: Record<string, string | undefined> = {
+              shortWords: shortWording,
+              genreWords: genreWording,
+              originalLanguage: language,
+              releasePeriod: year,
+            };
+            const text = textByField[field];
             const start = text ? state.indexOf(text) : -1;
             return [
               field,
@@ -72,14 +88,19 @@ function mockMetadata(
                   },
             ];
           }
+          const choices: Record<string, string> = {
+            format,
+            genre,
+            languageScope,
+            releaseScope: yearScope,
+            releaseKind: yearKind,
+          };
           const pick =
-            field === 'format'
-              ? format
-              : field === 'genre'
-                ? genre
-                : (Object.keys(question.criteria).find(
-                    (key) => question.criteria[key] === wording
-                  ) ?? 'none');
+            choices[field] ??
+            Object.keys(question.criteria).find(
+              (key) => question.criteria[key] === wording
+            ) ??
+            'none';
           return [
             field,
             {
@@ -207,5 +228,45 @@ it('preserves genre wording within a format when the genre classification is unc
       })
     ),
     { topic: '心温まる アニメ', format: 'movie' }
+  );
+});
+
+it('grounds genre, language, and a decade in the same decision', async () => {
+  const request = await understandSearchQuery(
+    '90s Japanese animated movies',
+    mockMetadata('movie', 'animated movies', {
+      genre: '16',
+      genreWording: 'Japanese animated',
+      language: 'Japanese',
+      languageScope: 'required',
+      year: '90s',
+      yearKind: 'decade',
+      yearScope: 'release',
+    })
+  );
+  assert.deepEqual(request, {
+    topic: '90s Japanese animated',
+    format: 'movie',
+    genreHint: 16,
+    originalLanguage: 'ja',
+    yearFrom: 1990,
+    yearTo: 1999,
+  });
+});
+
+it('does not turn a story setting or language alternatives into filters', async () => {
+  const query = 'either Spanish or Korean stories set in 1950';
+  assert.deepEqual(
+    await understandSearchQuery(
+      query,
+      mockMetadata('any', '', {
+        language: 'Spanish or Korean',
+        languageScope: 'alternatives',
+        year: '1950',
+        yearScope: 'setting',
+        yearKind: 'exact',
+      })
+    ),
+    { topic: query }
   );
 });

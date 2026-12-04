@@ -53,14 +53,12 @@ export const emptySearchFilters: SearchFilters = {
 
 const SearchFilterControl = ({
   filters,
-  setFilters,
-  inferredType,
+  onChange,
   showPeople = true,
   showShorts = false,
 }: {
   filters: SearchFilters;
-  setFilters: (filters: SearchFilters, typeChanged?: boolean) => void;
-  inferredType?: string;
+  onChange: (changes: Partial<SearchFilters>) => void;
   showPeople?: boolean;
   showShorts?: boolean;
 }) => {
@@ -68,18 +66,8 @@ const SearchFilterControl = ({
   const [showFilters, setShowFilters] = useState(false);
   const [hasOpenedFilters, setHasOpenedFilters] = useState(false);
   const { type, language, yearFrom, yearTo, rating, votes, genre } = filters;
-  const activeType = type || inferredType || '';
-  const setType = (type: string) => setFilters({ ...filters, type }, true);
-  const setLanguage = (language: string) =>
-    setFilters({ ...filters, language });
-  const setYearFrom = (yearFrom: string) =>
-    setFilters({ ...filters, yearFrom });
-  const setYearTo = (yearTo: string) => setFilters({ ...filters, yearTo });
-  const setRating = (rating: string) => setFilters({ ...filters, rating });
-  const setVotes = (votes: string) => setFilters({ ...filters, votes });
-  const setGenre = (genre: string) => setFilters({ ...filters, genre });
   const activeFilters = [
-    activeType,
+    type,
     language,
     yearFrom,
     yearTo,
@@ -119,8 +107,8 @@ const SearchFilterControl = ({
             </label>
             <select
               id="smart-media-type"
-              value={activeType}
-              onChange={(event) => setType(event.target.value)}
+              value={type}
+              onChange={(event) => onChange({ type: event.target.value })}
             >
               <option value="">
                 {intl.formatMessage(messages.allResults)}
@@ -151,7 +139,7 @@ const SearchFilterControl = ({
             <select
               id="smart-genre"
               value={genre}
-              onChange={(event) => setGenre(event.target.value)}
+              onChange={(event) => onChange({ genre: event.target.value })}
             >
               <option value="">{intl.formatMessage(messages.anyGenre)}</option>
               {genres.map(([id, name]) => (
@@ -169,7 +157,9 @@ const SearchFilterControl = ({
               <LanguageSelector
                 value={language}
                 setFieldValue={(_field, value) =>
-                  setLanguage(value.split('|').filter(Boolean).at(-1) ?? '')
+                  onChange({
+                    language: value.split('|').filter(Boolean).at(-1) ?? '',
+                  })
                 }
               />
             )}
@@ -187,7 +177,9 @@ const SearchFilterControl = ({
                   min="1870"
                   max="2200"
                   value={yearFrom}
-                  onChange={(event) => setYearFrom(event.target.value)}
+                  onChange={(event) =>
+                    onChange({ yearFrom: event.target.value })
+                  }
                 />
               </label>
               <label className="text-sm text-gray-300">
@@ -198,7 +190,7 @@ const SearchFilterControl = ({
                   min="1870"
                   max="2200"
                   value={yearTo}
-                  onChange={(event) => setYearTo(event.target.value)}
+                  onChange={(event) => onChange({ yearTo: event.target.value })}
                 />
               </label>
             </div>
@@ -218,7 +210,7 @@ const SearchFilterControl = ({
               max="10"
               step="0.1"
               value={rating}
-              onChange={(event) => setRating(event.target.value)}
+              onChange={(event) => onChange({ rating: event.target.value })}
             />
           </div>
           <div>
@@ -234,14 +226,11 @@ const SearchFilterControl = ({
               type="number"
               min="0"
               value={votes}
-              onChange={(event) => setVotes(event.target.value)}
+              onChange={(event) => onChange({ votes: event.target.value })}
             />
           </div>
           {activeFilters > 0 && (
-            <Button
-              type="button"
-              onClick={() => setFilters(emptySearchFilters, !!activeType)}
-            >
+            <Button type="button" onClick={() => onChange(emptySearchFilters)}>
               <XCircleIcon />
               <span>{intl.formatMessage(messages.clearFilters)}</span>
             </Button>

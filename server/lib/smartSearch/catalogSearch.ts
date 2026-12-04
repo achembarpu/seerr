@@ -1,4 +1,3 @@
-import { normalizeTitle } from '@server/lib/searchIndex/ranking';
 import { directTagBoost } from './catalogTagIndex';
 import type { SearchQuery } from './queryIntent';
 import { externalRatingEvidence } from './ratingSnapshot';
@@ -9,12 +8,17 @@ import {
   type SmartMatch,
   type SmartStore,
 } from './store';
-import { formatGenres, type SmartDocument, type SmartFilters } from './types';
+import {
+  formatGenres,
+  type InferredFilterKey,
+  type InferredSearchFilters,
+  type SmartDocument,
+  type SmartFilters,
+} from './types';
 import { prepareCosine } from './vectors';
 
 export interface SearchInferenceOptions {
-  inferMediaType?: boolean;
-  inferGenre?: boolean;
+  ignoreInferred?: readonly InferredFilterKey[];
   shortFilmsOnly?: boolean;
 }
 
@@ -25,30 +29,61 @@ export function catalogSearchQuery(
 ) {
   const format = request.format;
   const shortFilmsOnly = options.shortFilmsOnly === true;
+  const ignored = new Set(options.ignoreInferred);
   const useFormat =
     !!format &&
-    options.inferMediaType !== false &&
+    !ignored.has('mediaType') &&
     (shortFilmsOnly
       ? format === 'short'
       : !filters.mediaType || filters.mediaType === format);
-  const inferredFormat =
-    useFormat && !shortFilmsOnly && format !== filters.mediaType
-      ? format
-      : undefined;
-  const wantsShorts = shortFilmsOnly || inferredFormat === 'short';
+  const inferredType =
+    useFormat && !shortFilmsOnly && !filters.mediaType ? format : undefined;
+  const inferredFilters: InferredSearchFilters = {
+    mediaType: inferredType,
+    genre:
+      filters.genre === undefined && !ignored.has('genre')
+        ? request.genreHint
+        : undefined,
+    originalLanguage:
+      !filters.language && !ignored.has('originalLanguage')
+        ? request.originalLanguage
+        : undefined,
+    yearFrom:
+      filters.yearFrom === undefined && !ignored.has('yearFrom')
+        ? request.yearFrom
+        : undefined,
+    yearTo:
+      filters.yearTo === undefined && !ignored.has('yearTo')
+        ? request.yearTo
+        : undefined,
+  };
+  if (
+    filters.yearTo !== undefined &&
+    inferredFilters.yearFrom !== undefined &&
+    filters.yearTo < inferredFilters.yearFrom
+  )
+    inferredFilters.yearFrom = undefined;
+  if (
+    filters.yearFrom !== undefined &&
+    inferredFilters.yearTo !== undefined &&
+    filters.yearFrom > inferredFilters.yearTo
+  )
+    inferredFilters.yearTo = undefined;
+
+  const wantsShorts = shortFilmsOnly || inferredType === 'short';
   return {
     filters: {
       ...filters,
-      mediaType: wantsShorts ? 'movie' : (filters.mediaType ?? inferredFormat),
+      mediaType: wantsShorts ? 'movie' : (filters.mediaType ?? inferredType),
+      genre: filters.genre ?? inferredFilters.genre,
+      language: filters.language ?? inferredFilters.originalLanguage,
+      yearFrom: filters.yearFrom ?? inferredFilters.yearFrom,
+      yearTo: filters.yearTo ?? inferredFilters.yearTo,
     },
     useFormat,
-    inferredFormat,
+    inferredFilters,
     wantsShorts,
-    shortFilmsOnly,
-    genreHint:
-      filters.genre === undefined && options.inferGenre !== false
-        ? request.genreHint
-        : undefined,
+    genreHint: inferredFilters.genre,
   };
 }
 
@@ -69,24 +104,6 @@ function isShort(
   );
 }
 
-export function exactCatalogTitle(
-  query: string,
-  document: SmartDocument
-): boolean {
-  const normalized = normalizeTitle(query);
-  return (
-    !!normalized &&
-    [
-      document.title,
-      document.card.originalTitle,
-      document.card.originalName,
-    ].some(
-      (title) =>
-        typeof title === 'string' && normalizeTitle(title) === normalized
-    )
-  );
-}
-
 const key = (d: SmartDocument) =>
   JSON.stringify([d.source, d.mediaType, d.sourceId]);
 
@@ -99,7 +116,6 @@ type Candidate = {
 };
 
 export async function rankCatalogMatches(
-  query: string,
   intent: ReturnType<typeof catalogSearchQuery>,
   {
     vector,
@@ -191,13 +207,11 @@ export async function rankCatalogMatches(
 
   return items
     .flatMap(({ document, methods, similarity, text, tags }) => {
-      const exact = exactCatalogTitle(query, document);
       const short = isShort(
         document,
         new Map(document.keywords?.map((tag) => [catalogTagKey(tag), tag]))
       );
-      if (intent.wantsShorts && !short && (intent.shortFilmsOnly || !exact))
-        return [];
+      if (intent.wantsShorts && !short) return [];
       const genre = intent.genreHint;
       const genreFit =
         genre !== undefined &&
@@ -208,6 +222,7 @@ export async function rankCatalogMatches(
       const tagScore =
         directTagBoost(tagStrength) +
         (genreFit ? 0.3 * Math.max(0, tagStrength - 0.69) : 0);
+      const audience = searchAudienceBonus(document.voteCount);
       const score =
         (similarity ?? 0) +
         0.055 * (text ?? 0) +
@@ -217,14 +232,9 @@ export async function rankCatalogMatches(
         0.065 *
           (ratingEvidence(document) +
             2 * externalRatingEvidence(document.catalogRating)) +
-        searchAudienceBonus(document.voteCount) -
-        (short && !intent.wantsShorts && !exact ? 0.1 : 0);
-      return [{ document, methods, score, exact }];
+        audience -
+        (short && !intent.wantsShorts ? 0.1 : 0);
+      return [{ document, methods, score }];
     })
-    .sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score)
-    .map(({ document, methods, score }) => ({
-      document,
-      methods,
-      score,
-    }));
+    .sort((a, b) => b.score - a.score);
 }

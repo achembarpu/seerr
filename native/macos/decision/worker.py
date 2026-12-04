@@ -47,6 +47,22 @@ def serve(model):
 
     model.engine.max_batch_size = 1
     model.d1_hidden_batch = bounded_hidden
+    # Initialize the Metal kernels and both decision heads before advertising
+    # readiness, so the first catalog query does not pay the compilation cost.
+    model.system_one(
+        "ready",
+        {
+            "choice": {
+                "type": "choice",
+                "instructions": "Check the decision head.",
+                "criteria": {"ready": "Ready", "wait": "Wait"},
+            },
+            "text": {
+                "type": "text",
+                "instructions": "Read the readiness word.",
+            },
+        },
+    )
     write_message({"ready": True})
     while line := sys.stdin.buffer.readline(MAX_FRAME + 1):
         if len(line) > MAX_FRAME or not line.endswith(b"\n"):

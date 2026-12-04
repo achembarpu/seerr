@@ -25,6 +25,7 @@ import {
 import smartSearch from '@server/lib/smartSearch/service';
 import type { SmartMatch } from '@server/lib/smartSearch/store';
 import type {
+  InferredFilterKey,
   SmartFilters,
   SmartMediaType,
 } from '@server/lib/smartSearch/types';
@@ -205,14 +206,15 @@ searchRoutes.get(
         enabled: status.enabled,
         ready: status.count > 0,
       });
-    const { matches, inferredFormat } = await smartSearch.search(
+    const { matches, inferredFilters } = await smartSearch.search(
       query.slice(0, 500),
       smartFilters(req.query),
       (req.query.language as string) ?? req.locale,
       signal,
       {
-        inferMediaType: req.query.inferMediaType !== 'false',
-        inferGenre: req.query.inferGenre !== 'false',
+        ignoreInferred: (typeof req.query.ignoreInferred === 'string'
+          ? req.query.ignoreInferred.split(',')
+          : req.query.ignoreInferred) as InferredFilterKey[] | undefined,
         ...(req.query.mediaType === 'short' && { shortFilmsOnly: true }),
       },
       deadline
@@ -228,7 +230,7 @@ searchRoutes.get(
     signal.throwIfAborted();
     return res.status(200).json({
       results,
-      inferredFormat,
+      inferredFilters,
       enabled: true,
       ready: smartSearch.status().count > 0,
     });

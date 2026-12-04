@@ -1,7 +1,15 @@
 import type { DecisionEngine, DecisionQuestion } from './decisionEngine';
-import type { QueryFormat } from './types';
+import {
+  releaseYears,
+  requestedLanguage,
+  requestedYears,
+} from './queryMetadata';
+import type { InferredSearchFilters, QueryFormat } from './types';
 
-export interface SearchQuery {
+export interface SearchQuery extends Pick<
+  InferredSearchFilters,
+  'originalLanguage' | 'yearFrom' | 'yearTo'
+> {
   topic: string;
   format?: Exclude<QueryFormat, 'any'>;
   genreHint?: number;
@@ -119,7 +127,14 @@ function topicalWording(
     return query;
   // Preserve a compound that the separate genre read cannot safely split.
   if (genreText === wording.text) return query;
-  const genre = genreText && wording.text.includes(genreText) ? genreText : '';
+  const genreStart = genreText ? query.indexOf(genreText) : -1;
+  const genre =
+    genreStart < 0 || !genreText
+      ? ''
+      : query.slice(
+          Math.max(genreStart, wording.start),
+          Math.min(genreStart + genreText.length, wording.end)
+        );
   return (
     searchTopic(
       [query.slice(0, wording.start), genre, query.slice(wording.end)].join(' ')
@@ -130,33 +145,90 @@ function topicalWording(
 export async function understandSearchQuery(
   query: string,
   model: Pick<DecisionEngine, 'decideWithText'>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  locale = 'en'
 ): Promise<SearchQuery> {
   const topic = searchTopic(query);
   const options = possibleWording(topic);
   if (!options.size) return { topic };
-  const { format, formatWord, genre, genreWords, shortWords } =
-    await model.decideWithText(
-      topic,
-      {
-        format: viewingFormat,
-        genre: catalogGenre,
-        genreWords: genreWording,
-        formatWord: {
-          type: 'choice',
-          instructions:
-            'Which exact option names the viewing format the user requests? Choose the smallest wording that expresses the format. Exclude genre and mood. Choose none if no listed wording limits what they want to watch.',
-          criteria: {
-            none: 'No exact requested format in the query',
-            ...Object.fromEntries(
-              [...options].map(([key, { text }]) => [key, text])
-            ),
-          },
-        },
-        shortWords: shortWording,
+  const questions = {
+    format: viewingFormat,
+    genre: catalogGenre,
+    genreWords: genreWording,
+    formatWord: {
+      type: 'choice',
+      instructions:
+        'Which exact option names the viewing format the user requests? Choose the smallest wording that expresses the format. Exclude genre and mood. Choose none if no listed wording limits what they want to watch.',
+      criteria: {
+        none: 'No exact requested format in the query',
+        ...Object.fromEntries(
+          [...options].map(([key, { text }]) => [key, text])
+        ),
       },
-      signal
-    );
+    },
+    shortWords: shortWording,
+    originalLanguage: {
+      type: 'text',
+      instructions:
+        "Extract the exact word or shortest phrase naming one required original language of the works. A language or national adjective describing the requested works counts. Return nothing for optional languages, a location in the story, the viewer's own language, or dubbing or subtitles.",
+    },
+    languageScope: {
+      type: 'choice',
+      instructions:
+        'Does the query require one original language for the media itself?',
+      criteria: {
+        required:
+          'Yes, one language or national adjective modifies the requested movies or shows.',
+        alternatives:
+          'Two or more alternative languages or national origins are allowed.',
+        story:
+          'The language or nationality describes characters, where the story takes place, or subtitles or dubbing.',
+        none: 'No original language constraint.',
+      },
+    },
+  } as const;
+  const yearQuestions = {
+    releasePeriod: {
+      type: 'text',
+      instructions:
+        'Extract the exact year, decade or range when it limits when the requested works were released. Do not select years mentioned only in the title, plot, setting or subject.',
+    },
+    releaseScope: {
+      type: 'choice',
+      instructions:
+        'Does the date constrain the release date of the media requested?',
+      criteria: {
+        release: 'The date limits when the requested movies or shows came out.',
+        setting:
+          'The date concerns when the story takes place or describes an event in the subject. It does not limit when a film was released.',
+        none: 'No unambiguous date constraint or a number from the title.',
+      },
+    },
+    releaseKind: {
+      type: 'choice',
+      instructions:
+        'What kind of release period is requested? Distinguish inclusive boundaries (from a year onward, since a year, through a year) from strictly before or after a year.',
+      criteria: releaseYears,
+    },
+  } as const;
+  const dates = /[0-9]/u.test(topic.normalize('NFKC'))
+    ? await model.decideWithText(
+        topic,
+        { ...questions, ...yearQuestions },
+        signal
+      )
+    : undefined;
+  const answers =
+    dates ?? (await model.decideWithText(topic, questions, signal));
+  const {
+    format,
+    formatWord,
+    genre,
+    genreWords,
+    shortWords,
+    originalLanguage,
+    languageScope,
+  } = answers;
   signal?.throwIfAborted();
   // It takes stronger evidence to boost a genre than to leave its words intact.
   const genreText =
@@ -166,8 +238,17 @@ export async function understandSearchQuery(
     genre.choice !== 'none'
       ? genreWords.text
       : null;
+  const language =
+    languageScope.choice === 'required' && languageScope.confidence >= 0.52
+      ? requestedLanguage(originalLanguage, locale)
+      : undefined;
   const base: SearchQuery = {
     topic,
+    ...(language && { originalLanguage: language }),
+    ...(dates &&
+      dates.releaseScope.choice === 'release' &&
+      dates.releaseScope.confidence >= 0.58 &&
+      requestedYears(dates.releasePeriod, dates.releaseKind)),
     ...(genreText && genre.confidence >= 0.78
       ? { genreHint: Number(genre.choice) }
       : {}),

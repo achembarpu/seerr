@@ -64,7 +64,10 @@ it('honors user format choices when preparing and ranking natural-language queri
           vector: quantize([0.75, 0.25]),
         },
         {
-          document: movie(2, { card: { id: 2, originalTitle: '遠い島' } }),
+          document: movie(2, {
+            voteCount: 1500,
+            card: { id: 2, originalTitle: '遠い島' },
+          }),
           vector: quantize([1, 0]),
         },
         {
@@ -75,27 +78,27 @@ it('honors user format choices when preparing and ranking natural-language queri
       const query = 'Une série un peu onirique dans une librairie';
       const topic = 'un peu onirique dans une librairie';
       const result = await service.search(query, {});
-      assert.equal(result.inferredFormat, 'tv');
+      assert.equal(result.inferredFilters?.mediaType, 'tv');
       assert.equal(topics.at(-1), topic);
       assert.ok(
         result.matches.every(({ document }) => document.mediaType === 'tv')
       );
 
       const explicit = await service.search(query, { mediaType: 'movie' });
-      assert.equal(explicit.inferredFormat, undefined);
+      assert.equal(explicit.inferredFilters?.mediaType, undefined);
       assert.equal(topics.at(-1), query);
       assert.ok(
         explicit.matches.every(({ document }) => document.mediaType === 'movie')
       );
 
       const matching = await service.search(query, { mediaType: 'tv' });
-      assert.equal(matching.inferredFormat, undefined);
+      assert.equal(matching.inferredFilters?.mediaType, undefined);
       assert.equal(topics.at(-1), topic);
 
       const allFormats = await service.search(query, {}, undefined, undefined, {
-        inferMediaType: false,
+        ignoreInferred: ['mediaType'],
       });
-      assert.equal(allFormats.inferredFormat, undefined);
+      assert.equal(allFormats.inferredFilters?.mediaType, undefined);
       assert.equal(topics.at(-1), query);
       assert.ok(
         allFormats.matches.some(
@@ -104,19 +107,16 @@ it('honors user format choices when preparing and ranking natural-language queri
       );
 
       calls = 0;
-      assert.equal(
-        (await service.search('Film 2', {})).matches[0].document.sourceId,
-        '2'
-      );
-      assert.equal(
-        (await service.search('遠い島', {})).matches[0].document.sourceId,
-        '2'
-      );
-      assert.equal(calls, 0);
+      for (const topic of ['Film 2', '遠い島']) {
+        const { matches } = await service.search(topic, {});
+        assert.ok(matches.some(({ document }) => document.sourceId === '2'));
+      }
+      assert.equal(calls, 2);
     },
     {
-      async describe() {
+      async describe(topic) {
         calls++;
+        if (topic === 'Film 2' || topic === '遠い島') return { topic };
         return { topic: 'un peu onirique dans une librairie', format: 'tv' };
       },
       async rerank(topic, matches) {
@@ -127,7 +127,7 @@ it('honors user format choices when preparing and ranking natural-language queri
   );
 });
 
-it('uses a genre inferred from the query as evidence and honors an explicit genre', async () => {
+it('applies an inferred genre as a filter and honors explicit overrides', async () => {
   await withCatalog(
     async (service, store) => {
       await store.upsertBatch([
@@ -138,8 +138,15 @@ it('uses a genre inferred from the query as evidence and honors an explicit genr
       const ranked = await service.search(query, {});
       assert.deepEqual(
         ranked.matches.map(({ document }) => document.sourceId),
-        ['2', '1']
+        ['2']
       );
+      assert.deepEqual(ranked.inferredFilters, {
+        mediaType: undefined,
+        genre: 16,
+        originalLanguage: undefined,
+        yearFrom: undefined,
+        yearTo: undefined,
+      });
 
       const filtered = await service.search(query, { genre: 28 });
       assert.deepEqual(
@@ -184,13 +191,13 @@ it('filters inferred and explicit shorts and honors an explicit movie type', asy
           result.matches.map(({ document }) => document.sourceId).sort(),
           ['2', '4']
         );
-      assert.equal(inferred.inferredFormat, 'short');
-      assert.equal(explicit.inferredFormat, undefined);
+      assert.equal(inferred.inferredFilters?.mediaType, 'short');
+      assert.equal(explicit.inferredFilters?.mediaType, undefined);
 
       const movies = await service.search('cozy animated short films', {
         mediaType: 'movie',
       });
-      assert.equal(movies.inferredFormat, undefined);
+      assert.equal(movies.inferredFilters?.mediaType, undefined);
       assert.ok(
         movies.matches.some(({ document }) => document.sourceId === '1')
       );
@@ -238,11 +245,15 @@ it('uses ratings for comparably relevant results without burying a stronger plot
   });
 });
 
-it('pins exact catalog titles and keeps a strong obscure plot match eligible', async () => {
+it('includes title matches alongside semantic plot matches', async () => {
   await withCatalog(async (service, store) => {
     await store.upsertBatch([
       {
-        document: movie(1, { title: 'Scary Movie', runtime: 95 }),
+        document: movie(1, {
+          title: 'Scary Movie',
+          runtime: 95,
+          voteCount: 1200,
+        }),
         vector: quantize([0, 1]),
       },
       {
@@ -256,18 +267,23 @@ it('pins exact catalog titles and keeps a strong obscure plot match eligible', a
       {
         document: movie(4, {
           title: 'A distant island',
+          voteCount: 1500,
           card: { id: 4, originalTitle: '遠い島' },
         }),
         vector: quantize([0.65, 1]),
       },
     ]);
-    assert.equal(
-      (await service.search('Scary Movie', {})).matches[0].document.sourceId,
-      '1'
+    const named = await service.search('Scary Movie', {});
+    assert.ok(
+      named.matches.some(
+        ({ document, methods }) =>
+          document.sourceId === '1' && methods?.includes('lexical')
+      )
     );
-    assert.equal(
-      (await service.search('遠い島', {})).matches[0].document.sourceId,
-      '4'
+    assert.ok(named.matches.length > 1);
+    const original = await service.search('遠い島', {});
+    assert.ok(
+      original.matches.some(({ document }) => document.sourceId === '4')
     );
     assert.equal(
       (await service.search('a woman seeks an antidote', {})).matches[0]
@@ -275,6 +291,102 @@ it('pins exact catalog titles and keeps a strong obscure plot match eligible', a
       '2'
     );
   });
+});
+
+it('runs topic retrieval when a low-evidence title exactly matches a broad query', async () => {
+  await withCatalog(async (service, store) => {
+    await store.upsertBatch([
+      {
+        document: movie(1, { title: 'Superhero', voteCount: 5 }),
+        vector: quantize([0.3, 0.7]),
+      },
+      {
+        document: movie(2, {
+          title: 'Masked Defender',
+          voteCount: 800,
+          overview: 'A superhero saves a city.',
+        }),
+        vector: quantize([1, 0]),
+      },
+    ]);
+    const result = await service.search('superhero', {});
+    assert.equal(result.matches[0]?.document.sourceId, '2');
+    assert.ok(result.matches.some(({ document }) => document.sourceId === '1'));
+  });
+});
+
+it('uses language and release-year constraints and honors manual edits and clears', async () => {
+  const query = '90s Japanese animated movies';
+  await withCatalog(
+    async (service, store) => {
+      await store.upsertBatch([
+        {
+          document: movie(1, { originalLanguage: 'ja', year: 1998 }),
+          vector: quantize([1, 0]),
+        },
+        {
+          document: movie(2, { originalLanguage: 'ja', year: 2001 }),
+          vector: quantize([1, 0]),
+        },
+        {
+          document: movie(3, { originalLanguage: 'en', year: 1999 }),
+          vector: quantize([1, 0]),
+        },
+        {
+          document: movie(4, {
+            originalLanguage: 'ja',
+            year: 1997,
+            genreIds: [28],
+          }),
+          vector: quantize([1, 0]),
+        },
+      ]);
+      const original = await service.search(query, {});
+      assert.deepEqual(
+        original.matches.map(({ document }) => document.sourceId),
+        ['1']
+      );
+      assert.deepEqual(original.inferredFilters, {
+        mediaType: 'movie',
+        genre: 16,
+        originalLanguage: 'ja',
+        yearFrom: 1990,
+        yearTo: 1999,
+      });
+
+      const edited = await service.search(query, {
+        yearFrom: 2000,
+        language: 'ja',
+      });
+      assert.deepEqual(
+        edited.matches.map(({ document }) => document.sourceId),
+        ['2']
+      );
+      assert.equal(edited.inferredFilters?.yearTo, undefined);
+      assert.equal(edited.inferredFilters?.originalLanguage, undefined);
+
+      const cleared = await service.search(query, {}, undefined, undefined, {
+        ignoreInferred: ['originalLanguage'],
+      });
+      assert.deepEqual(
+        cleared.matches.map(({ document }) => document.sourceId).sort(),
+        ['1', '3']
+      );
+      assert.equal(cleared.inferredFilters?.originalLanguage, undefined);
+    },
+    {
+      async describe() {
+        return {
+          topic: 'animated',
+          format: 'movie',
+          genreHint: 16,
+          originalLanguage: 'ja',
+          yearFrom: 1990,
+          yearTo: 1999,
+        };
+      },
+    }
+  );
 });
 
 it('passes equivalent requested formats to search and reranking as filters', async () => {
@@ -290,13 +402,15 @@ it('passes equivalent requested formats to search and reranking as filters', asy
       const many = await service.search('cozy animated movies', {});
       await store.upsertBatch([
         {
-          document: movie(4, { title: 'Scary Movie' }),
+          document: movie(4, { title: 'Scary Movie', voteCount: 1200 }),
           vector: quantize([0.3, 0.7]),
         },
       ]);
       const exact = await service.search('Scary Movie', {});
-      assert.equal(exact.matches[0].document.sourceId, '4');
-      assert.equal(single.inferredFormat, 'movie');
+      assert.ok(
+        exact.matches.some(({ document }) => document.sourceId === '4')
+      );
+      assert.equal(single.inferredFilters?.mediaType, 'movie');
       assert.deepEqual(many, single);
       assert.ok(
         single.matches.every(({ document }) => document.mediaType === 'movie')
@@ -304,12 +418,19 @@ it('passes equivalent requested formats to search and reranking as filters', asy
       assert.deepEqual(traces.embedding, [
         'task: search result | query: cozy animated',
         'task: search result | query: cozy animated',
+        'task: search result | query: Scary Movie',
       ]);
-      assert.deepEqual(traces.rerank, ['cozy animated', 'cozy animated']);
+      assert.deepEqual(traces.rerank, [
+        'cozy animated',
+        'cozy animated',
+        'Scary Movie',
+      ]);
     },
     {
-      async describe() {
-        return { topic: 'cozy animated', format: 'movie', genreHint: 16 };
+      async describe(topic) {
+        return topic === 'Scary Movie'
+          ? { topic }
+          : { topic: 'cozy animated', format: 'movie', genreHint: 16 };
       },
     },
     traces

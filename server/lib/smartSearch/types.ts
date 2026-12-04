@@ -4,6 +4,16 @@ export const smartMediaTypes = ['movie', 'tv'] as const;
 export type SmartMediaType = (typeof smartMediaTypes)[number];
 export type QueryFormat = 'any' | SmartMediaType | 'short';
 
+export interface InferredSearchFilters {
+  mediaType?: Exclude<QueryFormat, 'any'>;
+  genre?: number;
+  originalLanguage?: string;
+  yearFrom?: number;
+  yearTo?: number;
+}
+
+export type InferredFilterKey = keyof InferredSearchFilters;
+
 export const formatGenres = new Map([
   [10759, [28, 12]], // Action & Adventure
   [10765, [878, 14]], // Sci-Fi & Fantasy

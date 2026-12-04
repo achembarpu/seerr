@@ -128,23 +128,19 @@ const LanguageSelector = ({
                 }),
                 isFixed: true,
               }
-            : (value
-                ?.split('|')
-                .map((code) => {
-                  const matchedLanguage = sortedLanguages?.find(
-                    (lang) => lang.iso_639_1 === code
-                  );
+            : (value?.split('|').map((code) => {
+                const matchedLanguage = sortedLanguages?.find(
+                  (lang) => lang.iso_639_1 === code
+                );
 
-                  if (!matchedLanguage) {
-                    return undefined;
-                  }
-
-                  return {
-                    label: matchedLanguage.name,
-                    value: matchedLanguage.iso_639_1,
-                  };
-                })
-                .filter((option) => option !== undefined) as OptionType[])
+                return {
+                  label:
+                    matchedLanguage?.name ??
+                    intl.formatDisplayName(code, { type: 'language' }) ??
+                    code,
+                  value: code,
+                };
+              }) as OptionType[])
       }
       onChange={(value, options) => {
         if (

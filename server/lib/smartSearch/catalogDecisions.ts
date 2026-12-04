@@ -93,16 +93,23 @@ export class CatalogDecisions {
 
   async describe(
     query: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    locale = 'en'
   ): Promise<SearchQuery | undefined> {
     if (!this.available || signal?.aborted) return undefined;
     const topic = searchTopic(query);
-    const cached = this.requests.get(topic);
+    const key = JSON.stringify([locale, topic]);
+    const cached = this.requests.get(key);
     if (cached) return cached;
     try {
-      const result = await understandSearchQuery(topic, this.engine, signal);
+      const result = await understandSearchQuery(
+        topic,
+        this.engine,
+        signal,
+        locale
+      );
       signal?.throwIfAborted();
-      this.requests.set(topic, result);
+      this.requests.set(key, result);
       return result;
     } catch {
       return undefined;

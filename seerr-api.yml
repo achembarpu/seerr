@@ -5761,13 +5761,16 @@ paths:
           name: mediaType
           schema: { type: string, enum: [movie, tv, short] }
         - in: query
-          name: inferMediaType
-          description: Set to false to suppress the format inferred from the query.
-          schema: { type: string, enum: ['false'] }
-        - in: query
-          name: inferGenre
-          description: Set to false to skip ranking adjustments for the genre inferred from the query.
-          schema: { type: string, enum: ['false'] }
+          name: ignoreInferred
+          description: Ignore these inferred filters for this query. Explicit values still apply.
+          style: form
+          explode: false
+          schema:
+            type: array
+            uniqueItems: true
+            items:
+              type: string
+              enum: [mediaType, genre, originalLanguage, yearFrom, yearTo]
         - in: query
           name: originalLanguage
           schema: { type: string, maxLength: 20 }
@@ -5795,7 +5798,14 @@ paths:
                 type: object
                 additionalProperties: true
                 properties:
-                  inferredFormat: { type: string, enum: [movie, tv, short] }
+                  inferredFilters:
+                    type: object
+                    properties:
+                      mediaType: { type: string, enum: [movie, tv, short] }
+                      genre: { type: integer, minimum: 0 }
+                      originalLanguage: { type: string }
+                      yearFrom: { type: integer, minimum: 1870, maximum: 2200 }
+                      yearTo: { type: integer, minimum: 1870, maximum: 2200 }
         '503':
           $ref: '#/components/responses/SmartReadTimeout'
   /search/smart/warmup:

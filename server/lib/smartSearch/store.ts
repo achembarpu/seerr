@@ -1,4 +1,3 @@
-import { normalizeTitle } from '@server/lib/searchIndex/ranking';
 import type { MatchExplanation } from '@server/models/Search';
 import { createHash, randomUUID } from 'crypto';
 import { LRUCache } from 'lru-cache';
@@ -251,11 +250,6 @@ const plotTriggers = `
       OR ${plotOverview('old.')} IS NOT ${plotOverview('new.')}
     BEGIN ${deletePlot} ${insertPlot} END;
 `;
-
-const originalTitleKey = `NULLIF(COALESCE(
-  json_extract(document, '$.card.originalTitle'),
-  json_extract(document, '$.card.originalName')
-), json_extract(document, '$.title'))`;
 
 const metadataConditions = (filters: SmartFilters) => {
   const clauses = [];
@@ -521,11 +515,6 @@ export class SmartStore {
     );
     await this.run(
       'CREATE INDEX IF NOT EXISTS smart_original_language ON smart_documents(language)'
-    );
-    await this.run(
-      `CREATE INDEX IF NOT EXISTS smart_original_titles ON smart_documents
-        (${originalTitleKey} COLLATE NOCASE, voteCount DESC)
-        WHERE ${originalTitleKey} IS NOT NULL`
     );
     await this.installVectorTable();
     await this.compactDatabase();
@@ -997,37 +986,6 @@ export class SmartStore {
       complete: this.lexicalComplete,
       error: this.lexicalError,
     };
-  }
-
-  /** Resolve a proposed title against the catalog, with no fuzzy substitution. */
-  async findExactTitle(
-    title: string,
-    filters: SmartFilters,
-    signal?: AbortSignal
-  ): Promise<SmartDocument | undefined> {
-    const normalized = normalizeTitle(title);
-    if (!normalized) return;
-    const { clauses, values } = metadataConditions(filters);
-    const rows = await this.readSearchRows<{ document: string }>(
-      `SELECT d.document FROM smart_fts
-      CROSS JOIN smart_documents d ON d.id = smart_fts.rowid
-      WHERE ${['smart_fts MATCH ?', ...clauses].join(' AND ')}
-      ORDER BY smart_fts.title = ? COLLATE NOCASE DESC, d.voteCount DESC, d.id LIMIT 40`,
-      [`title : "${normalized}"`, ...values, title],
-      signal
-    );
-    const display = rows
-      .map(({ document }) => JSON.parse(document) as SmartDocument)
-      .find((document) => normalizeTitle(document.title) === normalized);
-    if (display) return display;
-    const [alias] = await this.readSearchRows<{ document: string }>(
-      `SELECT d.document FROM smart_documents d
-      WHERE ${[`${originalTitleKey} = ? COLLATE NOCASE`, ...clauses].join(' AND ')}
-      ORDER BY d.voteCount DESC, d.id LIMIT 1`,
-      [title.trim().normalize('NFC'), ...values],
-      signal
-    );
-    return alias ? (JSON.parse(alias.document) as SmartDocument) : undefined;
   }
 
   async searchLexical(

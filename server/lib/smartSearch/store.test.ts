@@ -1786,7 +1786,7 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
   };
   try {
     await existing.upsert(original, vector);
-    await existing.upsert(doc('23'), vector);
+    await existing.upsert(doc('23', { title: 'Glass Lighthouse' }), vector);
     const old = existing as unknown as VersionTestInternals;
     for (const sql of [
       'DROP TRIGGER smart_fts_insert',
@@ -1818,7 +1818,7 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
     assert.equal(store.lexicalStatus().indexed, 1);
     assert.equal(store.lexicalStatus().total, 2);
     assert.equal(
-      (await store.findExactTitle('Moonlit Bakery', {}))?.sourceId,
+      (await store.searchLexical('Moonlit Bakery'))[0]?.document.sourceId,
       '22'
     );
     assert.equal(
@@ -1837,10 +1837,13 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
     assert.match(await plotDefinition(), /smart_plot_content/);
     assert.equal(store.lexicalStatus().complete, true);
     assert.equal(store.lexicalStatus().indexed, 2);
-    assert.equal((await store.findExactTitle('Film 23', {}))?.sourceId, '23');
+    assert.equal(
+      (await store.searchLexical('Glass Lighthouse'))[0]?.document.sourceId,
+      '23'
+    );
     assert.deepEqual((await store.find('tmdb', 'movie', '22'))?.vector, vector);
     assert.equal(
-      (await store.findExactTitle('Moonlit Bakery', {}))?.sourceId,
+      (await store.searchLexical('Moonlit Bakery'))[0]?.document.sourceId,
       '22'
     );
     assert.equal(
@@ -1856,9 +1859,9 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
       },
       vector
     );
-    assert.equal(await store.findExactTitle('Moonlit Bakery', {}), undefined);
+    assert.equal((await store.searchLexical('Moonlit Bakery')).length, 0);
     assert.equal(
-      (await store.findExactTitle('The Observatory', {}))?.sourceId,
+      (await store.searchLexical('The Observatory'))[0]?.document.sourceId,
       '22'
     );
     assert.equal((await store.searchLexical('village')).length, 0);

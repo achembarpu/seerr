@@ -134,10 +134,12 @@ describe('Search results', () => {
       req.reply({
         enabled: true,
         ready: true,
-        inferredFormat:
-          req.query.inferMediaType === 'false' || req.query.mediaType
-            ? undefined
-            : 'short',
+        inferredFilters:
+          String(req.query.ignoreInferred ?? '')
+            .split(',')
+            .includes('mediaType') || req.query.mediaType
+            ? {}
+            : { mediaType: 'short' },
         results: [searchPage(1).results[0]],
       });
     }).as('smartSearch');
@@ -188,8 +190,8 @@ describe('Search results', () => {
       .should('eq', 'short');
     cy.contains('button', 'Clear Active Filters').click();
     cy.wait('@smartSearch')
-      .its('request.query.inferMediaType')
-      .should('eq', 'false');
+      .its('request.query.ignoreInferred')
+      .should('contain', 'mediaType');
     cy.get('#smart-media-type').should('have.value', '');
     cy.get('button[aria-label="Close panel"]').click();
     cy.contains('button', '0 Active Filters').should('be.visible');
@@ -216,5 +218,64 @@ describe('Search results', () => {
     cy.wait(['@titleSearch', '@titleSuggestions']);
     cy.get('@smartSearch.all').should('have.length', 6);
     cy.get('@warmup.all').should('have.length', 1);
+  });
+
+  it('fills editable genre, language, release years and media type without a second search', () => {
+    cy.viewport(1280, 900);
+    cy.loginAsAdmin();
+    cy.intercept('GET', '/api/v1/settings/public', (req) => {
+      delete req.headers['if-none-match'];
+      delete req.headers['if-modified-since'];
+      req.continue((res) => {
+        res.body.smartSearch = true;
+      });
+    });
+    cy.intercept('POST', '/api/v1/search/smart/warmup', { statusCode: 202 });
+    cy.intercept('GET', '/api/v1/languages', [
+      { iso_639_1: 'en', english_name: 'English' },
+      { iso_639_1: 'ja', english_name: 'Japanese' },
+    ]);
+    cy.intercept({ method: 'GET', pathname: '/api/v1/search/smart' }, (req) => {
+      const expected = {
+        mediaType: 'movie',
+        genre: 16,
+        originalLanguage: 'ja',
+        yearFrom: 1990,
+        yearTo: 1999,
+      };
+      const ignored = String(req.query.ignoreInferred ?? '').split(',');
+      if (req.query.yearFrom === '1994') req.alias = 'editedYear';
+      req.reply({
+        enabled: true,
+        ready: true,
+        inferredFilters: Object.fromEntries(
+          Object.entries(expected).filter(
+            ([key]) => !req.query[key] && !ignored.includes(key)
+          )
+        ),
+        results: [],
+      });
+    }).as('smartSearch');
+
+    cy.visit('/discover/smart-search?query=90s%20Japanese%20animated%20movies');
+    cy.wait('@smartSearch');
+    cy.contains('button', '5 Active Filters').click();
+    cy.get('#smart-media-type').should('have.value', 'movie');
+    cy.get('#smart-genre').should('have.value', '16');
+    cy.contains('.react-select__multi-value', 'Japanese').should('be.visible');
+    cy.contains('label', 'From').find('input').should('have.value', '1990');
+    cy.contains('label', 'To').find('input').should('have.value', '1999');
+    cy.get('@smartSearch.all').should('have.length', 1);
+
+    cy.get('#smart-genre').select('');
+    cy.wait('@smartSearch').then(({ request }) => {
+      expect(request.query.ignoreInferred).to.equal('genre');
+      expect(request.query).not.to.have.property('originalLanguage');
+    });
+    cy.get('#smart-genre').should('have.value', '');
+    cy.contains('label', 'From').find('input').clear().type('1994');
+    cy.wait('@editedYear').its('request.query.yearFrom').should('eq', '1994');
+    cy.contains('label', 'To').find('input').should('have.value', '1999');
+    cy.contains('.react-select__multi-value', 'Japanese').should('be.visible');
   });
 });
