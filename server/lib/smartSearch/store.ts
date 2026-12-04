@@ -233,6 +233,24 @@ const storedKeywords = (document: string): string =>
   `COALESCE((SELECT group_concat(substr(value, 1, ${maxKeywordLength}), char(10))
     FROM json_each(${document}, '$.keywords') WHERE type = 'text' AND key < ${maxKeywords}), '')`;
 
+const plotTitle = (row = '') => `json_extract(${row}document, '$.title')`;
+const plotOverview = (row = '') => `json_extract(${row}document, '$.overview')`;
+const plotContent = "content='smart_plot_content'";
+const insertPlot = `INSERT INTO smart_fts(rowid, title, overview)
+  VALUES (new.id, ${plotTitle('new.')}, ${plotOverview('new.')});`;
+const deletePlot = `INSERT INTO smart_fts(smart_fts, rowid, title, overview)
+  VALUES ('delete', old.id, ${plotTitle('old.')}, ${plotOverview('old.')});`;
+const plotTriggers = `
+  CREATE TRIGGER smart_fts_insert AFTER INSERT ON smart_documents
+    BEGIN ${insertPlot} END;
+  CREATE TRIGGER smart_fts_delete AFTER DELETE ON smart_documents
+    BEGIN ${deletePlot} END;
+  CREATE TRIGGER smart_fts_update AFTER UPDATE OF id, document ON smart_documents
+    WHEN old.id != new.id OR ${plotTitle('old.')} IS NOT ${plotTitle('new.')}
+      OR ${plotOverview('old.')} IS NOT ${plotOverview('new.')}
+    BEGIN ${deletePlot} ${insertPlot} END;
+`;
+
 const originalTitleKey = `NULLIF(COALESCE(
   json_extract(document, '$.card.originalTitle'),
   json_extract(document, '$.card.originalName')
@@ -281,6 +299,7 @@ const isTransientDatabase = (filename: string) =>
 export class SmartStore {
   private db: sqlite3.Database;
   private lexicalTask?: Promise<void>;
+  private lexicalController?: AbortController;
   private lexicalPaused = false;
   private lexicalComplete = false;
   private closing = false;
@@ -304,7 +323,6 @@ export class SmartStore {
   >();
   private readonly documentVersionId = randomUUID();
   private documentRevision = 0;
-  private keywordRevision = 0;
   private documentWriteEpoch = 0;
   private activeDocumentWrites = 0;
   private canLoadVectorExtension = true;
@@ -548,20 +566,9 @@ export class SmartStore {
     await this.installNeighborUpdateTrigger();
     await this.installNeighborLineage();
     await this.installVectorIngest();
-    await this.run(
-      `CREATE VIRTUAL TABLE IF NOT EXISTS smart_fts USING fts5(title, overview, columnsize=1, tokenize='unicode61 remove_diacritics 2')`
-    );
-    await this.run(
-      'CREATE VIRTUAL TABLE IF NOT EXISTS smart_plot_terms USING fts5vocab(smart_fts, col)'
-    );
-    await this
-      .run(`CREATE TRIGGER IF NOT EXISTS smart_fts_insert AFTER INSERT ON smart_documents BEGIN
-      INSERT OR REPLACE INTO smart_fts(rowid, title, overview) VALUES (new.id, json_extract(new.document, '$.title'), json_extract(new.document, '$.overview'));
-    END`);
-    await this
-      .run(`CREATE TRIGGER IF NOT EXISTS smart_fts_delete AFTER DELETE ON smart_documents BEGIN
-      DELETE FROM smart_fts WHERE rowid = old.id;
-    END`);
+    const plotIndex = await this.plotDefinition();
+    if (!plotIndex) await this.installPlotIndex(this.db);
+    this.lexicalComplete = !plotIndex || plotIndex.includes(plotContent);
     await this
       .run(`CREATE VIRTUAL TABLE IF NOT EXISTS smart_keywords USING fts5(
       keywords, detail=none, tokenize='porter unicode61 remove_diacritics 2'
@@ -569,8 +576,7 @@ export class SmartStore {
     await this.run(
       'CREATE VIRTUAL TABLE IF NOT EXISTS smart_keyword_terms USING fts5vocab(smart_keywords, row)'
     );
-    // Cache embeddings of labels from the current Bekko model. The title
-    // vectors and the keyword index remain the source of truth.
+    // Reuse label embeddings across tag snapshots for this catalog model.
     await this.run(`CREATE TABLE IF NOT EXISTS smart_tag_embeddings_v1 (
       label TEXT PRIMARY KEY, vector BLOB NOT NULL
     )`);
@@ -583,11 +589,12 @@ export class SmartStore {
       INSERT INTO smart_keywords(rowid, keywords)
       VALUES (new.id, ${storedKeywords('new.document')});
     END`);
-    await this.installTextUpdateTriggers();
+    await this.installKeywordUpdateTrigger();
     await this.run(`CREATE TRIGGER IF NOT EXISTS smart_keywords_delete
       AFTER DELETE ON smart_documents BEGIN
       DELETE FROM smart_keywords WHERE rowid = old.id;
     END`);
+    await this.installCatalogTagSnapshot();
     // Default FTS5 column sizes have one small row per indexed document.
     // COUNT on the virtual table reads the much larger synopsis content.
     [this.lexicalCount, this.lexicalTotal] = await Promise.all([
@@ -830,25 +837,8 @@ export class SmartStore {
     }
   }
 
-  private async installTextUpdateTriggers(): Promise<void> {
-    // Replace the definitions together. Existing FTS rows and vectors stay in
-    // place, and another connection never sees only half the trigger update.
-    const definitions = [
-      [
-        'smart_fts_update',
-        `CREATE TRIGGER smart_fts_update AFTER UPDATE OF id, document ON smart_documents
-        WHEN old.id != new.id
-          OR json_extract(old.document, '$.title') IS NOT json_extract(new.document, '$.title')
-          OR json_extract(old.document, '$.overview') IS NOT json_extract(new.document, '$.overview')
-        BEGIN
-          DELETE FROM smart_fts WHERE rowid = old.id;
-          INSERT OR REPLACE INTO smart_fts(rowid, title, overview)
-          VALUES (new.id, json_extract(new.document, '$.title'), json_extract(new.document, '$.overview'));
-        END`,
-      ],
-      [
-        'smart_keywords_update',
-        `CREATE TRIGGER smart_keywords_update AFTER UPDATE OF id, document ON smart_documents
+  private async installKeywordUpdateTrigger(): Promise<void> {
+    const sql = `CREATE TRIGGER smart_keywords_update AFTER UPDATE OF id, document ON smart_documents
         WHEN old.id != new.id OR (json_type(new.document, '$.keywords') = 'array'
           AND (SELECT keywords FROM smart_keywords WHERE rowid = new.id)
             IS NOT ${storedKeywords('new.document')})
@@ -861,58 +851,139 @@ export class SmartStore {
           SELECT new.id, keywords FROM smart_keywords
           WHERE rowid = old.id AND json_type(new.document, '$.keywords') IS NOT 'array';
           DELETE FROM smart_keywords WHERE rowid = old.id AND old.id != new.id;
-        END`,
-      ],
-    ];
-    const existing = new Map(
-      (
-        await this.all<{ name: string; sql: string }>(
-          "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name IN ('smart_fts_update', 'smart_keywords_update')"
-        )
-      ).map(({ name, sql }) => [name, sql])
+        END`;
+    const [existing] = await this.all<{ sql: string }>(
+      "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'smart_keywords_update'"
     );
-    const needed = definitions.filter(
-      ([name, sql]) => existing.get(name) !== sql
+    if (existing?.sql === sql) return;
+    await this.execTransaction(
+      this.db,
+      `DROP TRIGGER IF EXISTS smart_keywords_update;
+      ${sql};`
     );
-    if (!needed.length) return;
+  }
+
+  private async execTransaction(
+    writer: sqlite3.Database,
+    sql: string
+  ): Promise<void> {
     try {
       await new Promise<void>((resolve, reject) => {
-        this.db.exec(
-          `BEGIN IMMEDIATE;
-          ${needed.map(([name, sql]) => `DROP TRIGGER IF EXISTS ${name};\n${sql};`).join('\n')}
-          COMMIT;`,
-          (error) => (error ? reject(error) : resolve())
+        writer.exec(`BEGIN IMMEDIATE; ${sql} COMMIT;`, (error) =>
+          error ? reject(error) : resolve()
         );
       });
     } catch (error) {
-      await this.run('ROLLBACK').catch(() => undefined);
+      await this.run('ROLLBACK', [], writer).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async plotDefinition(writer = this.db): Promise<string | undefined> {
+    const [table] = await this.all<{ sql: string }>(
+      "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'smart_fts'",
+      [],
+      writer
+    );
+    return table?.sql;
+  }
+
+  private async installPlotIndex(
+    writer: sqlite3.Database,
+    signal?: AbortSignal
+  ): Promise<void> {
+    signal?.throwIfAborted();
+    await this.run('BEGIN IMMEDIATE', [], writer);
+    try {
+      const current = await this.plotDefinition(writer);
+      signal?.throwIfAborted();
+      if (!current?.includes(plotContent)) {
+        // Readers see the full old index until the new postings, content view
+        // and write triggers commit together on this separate WAL connection.
+        await new Promise<void>((resolve, reject) => {
+          writer.exec(
+            `DROP TRIGGER IF EXISTS smart_fts_insert;
+             DROP TRIGGER IF EXISTS smart_fts_update;
+             DROP TRIGGER IF EXISTS smart_fts_delete;
+             DROP TABLE IF EXISTS smart_plot_terms;
+             DROP TABLE IF EXISTS smart_fts;
+             CREATE VIEW smart_plot_content AS SELECT id,
+               ${plotTitle()} AS title, ${plotOverview()} AS overview FROM smart_documents;
+             CREATE VIRTUAL TABLE smart_fts USING fts5(title, overview, ${plotContent},
+               content_rowid='id', columnsize=1, tokenize='unicode61 remove_diacritics 2');
+             CREATE VIRTUAL TABLE smart_plot_terms USING fts5vocab(smart_fts, col);
+             ${plotTriggers}`,
+            (error) => (error ? reject(error) : resolve())
+          );
+        });
+        signal?.throwIfAborted();
+        await this.run(
+          "INSERT INTO smart_fts(smart_fts) VALUES ('rebuild')",
+          [],
+          writer
+        );
+        signal?.throwIfAborted();
+        await this.run(
+          "DELETE FROM smart_state WHERE key = 'lexicalCursor'",
+          [],
+          writer
+        );
+      }
+      signal?.throwIfAborted();
+      await this.run('COMMIT', [], writer);
+    } catch (error) {
+      await this.run('ROLLBACK', [], writer).catch(() => undefined);
       throw error;
     }
   }
 
   pauseLexical(): void {
     this.lexicalPaused = true;
+    this.lexicalController?.abort();
   }
 
   resumeLexical(): void {
     this.lexicalPaused = false;
     if (this.closing || this.lexicalTask || this.lexicalComplete) return;
     this.lexicalError = undefined;
-    this.lexicalTask = this.backfillLexical()
+    const controller = new AbortController();
+    this.lexicalController = controller;
+    this.lexicalTask = this.upgradePlotIndex(controller.signal)
       .catch((error) => {
-        this.lexicalError =
-          error instanceof Error ? error.message : String(error);
+        if (!controller.signal.aborted)
+          this.lexicalError =
+            error instanceof Error ? error.message : String(error);
       })
       .finally(() => {
+        this.lexicalController = undefined;
         this.lexicalTask = undefined;
-        if (
-          !this.lexicalPaused &&
-          !this.closing &&
-          !this.lexicalComplete &&
-          !this.lexicalError
-        )
+        if (controller.signal.aborted && !this.lexicalPaused)
           this.resumeLexical();
       });
+  }
+
+  private async upgradePlotIndex(signal: AbortSignal): Promise<void> {
+    const separate = !isTransientDatabase(this.filename);
+    const writer = separate
+      ? await new Promise<sqlite3.Database>((resolve, reject) => {
+          const connection: sqlite3.Database = new sqlite3.Database(
+            this.filename,
+            sqlite3.OPEN_READWRITE,
+            (error) => (error ? reject(error) : resolve(connection))
+          );
+        })
+      : this.db;
+    const interrupt = () => writer.interrupt();
+    signal.addEventListener('abort', interrupt, { once: true });
+    try {
+      await this.installPlotIndex(writer, signal);
+      this.lexicalComplete = true;
+      this.lexicalTotal = await this.count();
+      this.lexicalCount = this.lexicalTotal;
+    } finally {
+      signal.removeEventListener('abort', interrupt);
+      if (separate) await this.closeConnection(writer);
+    }
   }
 
   lexicalStatus() {
@@ -923,38 +994,6 @@ export class SmartStore {
       complete: this.lexicalComplete,
       error: this.lexicalError,
     };
-  }
-
-  private async backfillLexical(): Promise<void> {
-    let cursor = Number((await this.getState('lexicalCursor')) || 0);
-    const start = cursor;
-    let reachedEnd = false;
-    while (!this.closing && !this.lexicalPaused) {
-      const rows = await this.all<{ id: number }>(
-        'SELECT id FROM smart_documents WHERE id > ? ORDER BY id LIMIT 512',
-        [cursor]
-      );
-      if (!rows.length) {
-        reachedEnd = true;
-        break;
-      }
-      const last = rows[rows.length - 1].id;
-      this.lexicalCount += await this.run(
-        `INSERT INTO smart_fts(rowid, title, overview)
-        SELECT d.id, json_extract(d.document, '$.title'), json_extract(d.document, '$.overview')
-        FROM smart_documents d WHERE d.id > ? AND d.id <= ?
-          AND NOT EXISTS (SELECT 1 FROM smart_fts f WHERE f.rowid = d.id)`,
-        [cursor, last]
-      );
-      cursor = last;
-      await this.setState('lexicalCursor', String(cursor));
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
-    if (cursor > start) {
-      this.lexicalCount = await this.countLexical();
-      this.lexicalTotal = await this.count();
-    }
-    this.lexicalComplete = reachedEnd;
   }
 
   /** Resolve a proposed title against the catalog, with no fuzzy substitution. */
@@ -1819,18 +1858,131 @@ export class SmartStore {
       .slice(0, maxKeywords)
       .map((keyword) => Array.from(keyword).slice(0, maxKeywordLength).join(''))
       .join('\n');
-    const changed = await this.run(
-      `INSERT OR REPLACE INTO smart_keywords(rowid, keywords)
+    await this.run(
+      `INSERT INTO smart_keyword_inputs(id, keywords)
       SELECT d.id, ? FROM smart_documents d
       WHERE d.source = ? AND d.mediaType = ? AND d.sourceId = ?
         AND (SELECT keywords FROM smart_keywords WHERE rowid = d.id) IS NOT ?`,
       [text, source, mediaType, sourceId, text]
     );
-    if (changed) this.keywordRevision++;
   }
 
-  get catalogTagRevision() {
-    return `${this.documentRevision}:${this.keywordRevision}`;
+  private async installCatalogTagSnapshot(): Promise<void> {
+    const installed = await this.all(
+      "SELECT 1 FROM sqlite_schema WHERE name = 'smart_tag_vector_delete'"
+    );
+    if (installed.length) return;
+    const advance = `UPDATE smart_state SET value = lower(hex(randomblob(16)))
+      WHERE key = 'catalogTagRevision';`;
+    const tagged = (row: string) =>
+      `EXISTS (SELECT 1 FROM smart_keywords WHERE rowid = ${row}.id AND keywords != '')`;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.db.exec(
+          `BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS smart_tag_snapshot (
+          id INTEGER PRIMARY KEY CHECK(id = 1), format TEXT NOT NULL,
+          revision TEXT NOT NULL, data BLOB NOT NULL
+        );
+        INSERT OR IGNORE INTO smart_state(key, value)
+          VALUES ('catalogTagRevision', lower(hex(randomblob(16))));
+        CREATE TABLE IF NOT EXISTS smart_keyword_inputs (
+          id INTEGER PRIMARY KEY, keywords TEXT NOT NULL
+        );
+        -- FTS virtual tables cannot have triggers of their own. Use a single
+        -- statement to publish changes from keyword enrichment and advance the revision.
+        CREATE TRIGGER IF NOT EXISTS smart_keyword_inputs_insert
+        AFTER INSERT ON smart_keyword_inputs BEGIN
+          UPDATE smart_state SET value = lower(hex(randomblob(16)))
+          WHERE key = 'catalogTagRevision' AND (new.keywords != '' OR ${tagged('new')});
+          INSERT OR REPLACE INTO smart_keywords(rowid, keywords) VALUES (new.id, new.keywords);
+          DELETE FROM smart_keyword_inputs WHERE id = new.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS smart_tag_document_insert
+        AFTER INSERT ON smart_documents
+        WHEN json_type(new.document, '$.keywords') = 'array'
+          AND ${storedKeywords('new.document')} != ''
+        BEGIN ${advance} END;
+        CREATE TRIGGER IF NOT EXISTS smart_tag_document_delete
+        BEFORE DELETE ON smart_documents WHEN ${tagged('old')}
+        BEGIN ${advance} END;
+        CREATE TRIGGER IF NOT EXISTS smart_tag_document_update
+        BEFORE UPDATE ON smart_documents
+        WHEN (
+          json_type(new.document, '$.keywords') = 'array'
+          AND COALESCE((SELECT keywords FROM smart_keywords WHERE rowid = old.id), '')
+            IS NOT ${storedKeywords('new.document')}
+        ) OR (
+          ${tagged('old')} AND (
+            old.id IS NOT new.id OR old.source IS NOT new.source
+            OR old.sourceId IS NOT new.sourceId OR old.mediaType IS NOT new.mediaType
+            OR old.language IS NOT new.language OR old.year IS NOT new.year
+            OR old.voteAverage IS NOT new.voteAverage OR old.voteCount IS NOT new.voteCount
+            OR old.genres IS NOT new.genres
+          )
+        )
+        BEGIN ${advance} END;
+        CREATE TRIGGER IF NOT EXISTS smart_tag_vector_insert
+        AFTER INSERT ON smart_vectors WHEN ${tagged('new')}
+        BEGIN ${advance} END;
+        CREATE TRIGGER IF NOT EXISTS smart_tag_vector_update
+        AFTER UPDATE OF vector ON smart_vectors
+        WHEN old.vector IS NOT new.vector AND ${tagged('new')}
+        BEGIN ${advance} END;
+        CREATE TRIGGER IF NOT EXISTS smart_tag_vector_delete
+        AFTER DELETE ON smart_vectors WHEN ${tagged('old')}
+        BEGIN ${advance} END;
+        COMMIT;`,
+          (error) => (error ? reject(error) : resolve())
+        );
+      });
+    } catch (error) {
+      await this.run('ROLLBACK').catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async catalogTagRevision(signal?: AbortSignal): Promise<string> {
+    const [row] = await this.readSearchRows<{ value: string }>(
+      "SELECT value FROM smart_state WHERE key = 'catalogTagRevision'",
+      [],
+      signal
+    );
+    return row.value;
+  }
+
+  async readCatalogTagSnapshot(format: string, signal: AbortSignal) {
+    const [row] = await this.readSearch(
+      (connection) =>
+        this.all<{ revision: string; data: Buffer }>(
+          'SELECT revision, data FROM smart_tag_snapshot WHERE id = 1 AND format = ?',
+          [format],
+          connection
+        ),
+      signal,
+      false,
+      false
+    );
+    return row;
+  }
+
+  async publishCatalogTagSnapshot(
+    format: string,
+    revision: string,
+    data: Buffer,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    signal.throwIfAborted();
+    return (
+      (await this.run(
+        `INSERT INTO smart_tag_snapshot(id, format, revision, data)
+        SELECT 1, ?, value, ? FROM smart_state
+        WHERE key = 'catalogTagRevision' AND value = ?
+        ON CONFLICT(id) DO UPDATE SET
+          format = excluded.format, revision = excluded.revision, data = excluded.data`,
+        [format, data, revision]
+      )) !== 0
+    );
   }
 
   async catalogTagRows(signal: AbortSignal) {
@@ -1852,8 +2004,13 @@ export class SmartStore {
     // The global tag refresh scatters reads over synopsis vectors. Use an
     // unmapped one-shot reader so these pages do not stay mapped on request readers.
     return this.readSearch(
-      (connection) =>
-        this.all<CatalogTagRow>(
+      async (connection) => {
+        const [revision] = await this.all<{ value: string }>(
+          "SELECT value FROM smart_state WHERE key = 'catalogTagRevision'",
+          [],
+          connection
+        );
+        const rows = await this.all<CatalogTagRow>(
           `SELECT d.id, d.source, d.sourceId, d.mediaType, d.language AS originalLanguage,
         d.year, d.voteCount, d.voteAverage, d.genres, k.keywords, v.vector AS synopsis
       FROM smart_keywords k CROSS JOIN smart_documents d ON d.id = k.rowid
@@ -1861,9 +2018,11 @@ export class SmartStore {
       WHERE k.keywords != '' ORDER BY d.voteCount DESC, d.id LIMIT ?`,
           [maxCatalogTagDocuments],
           connection
-        ),
+        );
+        return { rows, revision: revision.value };
+      },
       signal,
-      false,
+      true,
       false
     );
   }
@@ -2281,6 +2440,10 @@ export class SmartStore {
         connection
       )
     )[0].n;
+    if (connection === this.db) {
+      this.lexicalTotal = count;
+      if (this.lexicalComplete) this.lexicalCount = count;
+    }
     return count;
   }
   async find(
@@ -3241,6 +3404,7 @@ export class SmartStore {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.pauseLexical();
     await this.lexicalTask;
     await this.relatedMetadataTask;
     await Promise.all(this.activeSearches);

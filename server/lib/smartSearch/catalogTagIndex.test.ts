@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { it } from 'node:test';
 import { CatalogTagIndex } from './catalogTagIndex';
 import { SmartStore } from './store';
@@ -39,12 +42,12 @@ it('uses actual sidecar tags for both a query and a seed, independently of plot'
       vector: synopsis,
     }))
   );
-  const before = store.catalogTagRevision;
+  const before = await store.catalogTagRevision();
   await store.setKeywords('tmdb', 'movie', '2', ['gentle']);
-  const updated = store.catalogTagRevision;
+  const updated = await store.catalogTagRevision();
   assert.notEqual(updated, before);
   await store.setKeywords('tmdb', 'movie', '2', ['gentle']);
-  assert.equal(store.catalogTagRevision, updated);
+  assert.equal(await store.catalogTagRevision(), updated);
   const embeddings = new Map([
     ['whimsical', [1, 0.1, 0]],
     ['gentle', [1, 0, 0]],
@@ -127,6 +130,139 @@ it('keeps new labels from a canceled build invisible until refresh resumes', asy
   assert.deepEqual(await store.catalogTagEmbeddings(signal), new Map());
   assert.equal(await index.refresh(store, async () => [[1, 0]], signal), true);
   assert.equal(index.ready, true);
+});
+
+it('restores the same query and seed ranking after reopening the catalog', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'seerr-tag-snapshot-'));
+  const filename = join(directory, 'catalog.sqlite3');
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const signal = new AbortController().signal;
+  const seed = film('1', { keywords: ['rainy'] });
+  const candidate = film('2', { keywords: ['gentle', 'animation'] });
+  const vector = quantize([1, 0, 0]);
+  const store = new SmartStore(filename);
+  let original;
+  try {
+    await store.initialize();
+    await store.upsertBatch(
+      [seed, candidate].map((document) => ({ document, vector }))
+    );
+    const index = new CatalogTagIndex();
+    const embed = async (labels: string[]) =>
+      labels.map((label) => (label === 'animation' ? [0, 1, 0] : [1, 0, 0]));
+    assert.equal(await index.refresh(store, embed, signal), true);
+    original = await index.searchMany(
+      store,
+      [{ vector, genreHint: 16 }, { seed }],
+      { genre: 16 },
+      64,
+      signal
+    );
+    assert.ok(original.every((matches) => matches.length > 0));
+  } finally {
+    await store.close();
+  }
+  const restarted = new SmartStore(filename);
+  try {
+    await restarted.initialize();
+    const index = new CatalogTagIndex();
+    assert.equal(await index.restore(restarted, signal), true);
+    assert.deepEqual(
+      await index.searchMany(
+        restarted,
+        [{ vector, genreHint: 16 }, { seed }],
+        { genre: 16 },
+        64,
+        signal
+      ),
+      original
+    );
+    assert.equal(
+      await index.refresh(
+        restarted,
+        async () => assert.fail('restored tags should not be re-encoded'),
+        signal
+      ),
+      false
+    );
+    const revision = await restarted.catalogTagRevision(signal);
+    await restarted.upsert(
+      { ...candidate, card: { ...candidate.card, posterPath: '/poster.jpg' } },
+      vector
+    );
+    assert.equal(await restarted.catalogTagRevision(signal), revision);
+    await restarted.upsert(
+      { ...candidate, overview: 'A new overview for the indexed film.' },
+      quantize([0, 0, 1])
+    );
+    const changed = await restarted.catalogTagRevision(signal);
+    assert.notEqual(changed, revision);
+    await restarted.remove(
+      candidate.source,
+      candidate.mediaType,
+      candidate.sourceId
+    );
+    assert.notEqual(await restarted.catalogTagRevision(signal), changed);
+  } finally {
+    await restarted.close();
+  }
+});
+
+it('keeps the previous complete snapshot when another SQLite connection changes the source during refresh', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'seerr-tag-generation-'));
+  const filename = join(directory, 'catalog.sqlite3');
+  const store = new SmartStore(filename);
+  await store.initialize();
+  const writer = new SmartStore(filename);
+  t.after(async () => {
+    await Promise.all([store.close(), writer.close()]);
+    await rm(directory, { recursive: true, force: true });
+  });
+  await writer.initialize();
+  const signal = new AbortController().signal;
+  const filmWith = (keyword: string) => film('1', { keywords: [keyword] });
+  const vector = quantize([1, 0, 0]);
+  const embed = async (labels: string[]) => labels.map(() => [1, 0, 0]);
+  await store.upsert(filmWith('rainy'), vector);
+  const first = new CatalogTagIndex();
+  assert.equal(await first.refresh(store, embed, signal), true);
+  const revision = await store.catalogTagRevision(signal);
+  await writer.setKeywords('tmdb', 'movie', '1', ['gentle']);
+  assert.notEqual(await store.catalogTagRevision(signal), revision);
+
+  const canceled = new AbortController();
+  const refreshing = new CatalogTagIndex();
+  assert.equal(await refreshing.restore(store, signal), true);
+  await assert.rejects(
+    refreshing.refresh(
+      store,
+      async () => {
+        canceled.abort();
+        return [[1, 0, 0]];
+      },
+      canceled.signal
+    ),
+    { name: 'AbortError' }
+  );
+  assert.equal(
+    await refreshing.refresh(
+      store,
+      async () => {
+        await writer.setKeywords('tmdb', 'movie', '1', ['boisterous']);
+        return [[1, 0, 0]];
+      },
+      signal
+    ),
+    false
+  );
+  const restarted = new CatalogTagIndex();
+  assert.equal(await restarted.restore(writer, signal), true);
+  const oldScores = restarted.scoring(vector)!;
+  assert.equal(oldScores(filmWith('rainy')), 1);
+  assert.equal(oldScores(filmWith('gentle')), 0);
+  assert.equal(oldScores(filmWith('boisterous')), 0);
+  assert.equal(await restarted.refresh(writer, embed, signal), true);
+  assert.equal(restarted.scoring(vector)?.(filmWith('boisterous')), 1);
 });
 
 it('preserves one strong catalog tag through unrelated tags in search and similar titles', async (t) => {

@@ -1,5 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { setImmediate } from 'node:timers/promises';
+import { deserialize, serialize } from 'node:v8';
+import { embeddingModel } from './embeddingModel';
 import {
   catalogTagKey,
   ratingEvidence,
@@ -62,16 +64,37 @@ type Snapshot = {
   genreAdjustments: Map<number, Float64Array>;
 };
 
+type StoredSnapshot = Pick<
+  Snapshot,
+  'labels' | 'documents' | 'genreAdjustments'
+>;
+
 export const directTagBoost = (similarity: number): number =>
   0.315 * Math.max(0, similarity - 0.38);
 
 const vocabularySize = 20_000;
 const embedBatchSize = 16;
 const refreshInterval = 2 * 60 * 1000;
+const snapshotFormat = `tag-snapshot-1:${embeddingModel.hash}:${embeddingModel.retained}`;
 
 const titleKey = (
   document: Pick<SmartDocument, 'source' | 'sourceId' | 'mediaType'>
 ) => JSON.stringify([document.source, document.mediaType, document.sourceId]);
+
+function restoreSnapshot(data: Buffer): Snapshot {
+  const { labels, documents, genreAdjustments } = deserialize(
+    data
+  ) as StoredSnapshot;
+  return {
+    labels,
+    documents,
+    genreAdjustments,
+    labelsById: [...labels.values()],
+    tagsByTitle: new Map(
+      documents.map((document) => [titleKey(document), document.tagIds])
+    ),
+  };
+}
 
 const signed = (vector: Buffer) =>
   new Int8Array(vector.buffer, vector.byteOffset, vector.byteLength);
@@ -175,6 +198,7 @@ export class CatalogTagIndex {
   private revision?: string;
   private nextRefreshAt = 0;
   private pending?: Promise<boolean>;
+  private restoring?: Promise<boolean>;
   private readonly queryScores = new WeakMap<
     Buffer,
     { snapshot: Snapshot; scores: Float64Array }
@@ -184,6 +208,44 @@ export class CatalogTagIndex {
     return !!this.snapshot?.labels.size;
   }
 
+  /** Load an already complete generation without running the encoder. */
+  restore(store: SmartStore, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    this.useStore(store);
+    if (this.snapshot) return Promise.resolve(false);
+    if (this.restoring) return this.restoring;
+    const restoring = store
+      .readCatalogTagSnapshot(snapshotFormat, signal)
+      .then((saved) => {
+        signal.throwIfAborted();
+        if (!saved || this.restoring !== restoring || this.snapshot)
+          return false;
+        try {
+          this.snapshot = restoreSnapshot(saved.data);
+          this.revision = saved.revision;
+          return true;
+        } catch {
+          // A snapshot from an incompatible runtime can be rebuilt from the catalog.
+          return false;
+        }
+      })
+      .finally(() => {
+        if (this.restoring === restoring) this.restoring = undefined;
+      });
+    this.restoring = restoring;
+    return restoring;
+  }
+
+  private useStore(store: SmartStore): void {
+    if (this.store === store) return;
+    this.store = store;
+    this.snapshot = undefined;
+    this.revision = undefined;
+    this.nextRefreshAt = 0;
+    this.pending = undefined;
+    this.restoring = undefined;
+  }
+
   /** Resolve true when a changed snapshot has been published. */
   refresh(
     store: SmartStore,
@@ -191,31 +253,42 @@ export class CatalogTagIndex {
     signal: AbortSignal
   ): Promise<boolean> {
     if (signal.aborted) return Promise.resolve(false);
-    if (this.store !== store) {
-      this.store = store;
-      this.snapshot = undefined;
-      this.revision = undefined;
-      this.nextRefreshAt = 0;
-      this.pending = undefined;
-    }
+    this.useStore(store);
     if (this.pending) return this.pending;
-    const revision = store.catalogTagRevision;
-    if (this.revision === revision || performance.now() < this.nextRefreshAt)
-      return Promise.resolve(false);
-    const pending = this.build(store, embed, signal)
-      .then((snapshot) => {
+    if (performance.now() < this.nextRefreshAt) return Promise.resolve(false);
+    let upToDate = false;
+    const pending = this.restore(store, signal)
+      .then(async (restored) => {
+        const revision = await store.catalogTagRevision(signal);
+        if (this.pending !== pending) return false;
+        if (this.revision === revision) {
+          upToDate = true;
+          return restored;
+        }
+        const { rows, revision: source } = await store.catalogTagRows(signal);
+        const snapshot = await this.build(store, rows, embed, signal);
         signal.throwIfAborted();
         if (this.pending !== pending) return false;
+        const { labels, documents, genreAdjustments } = snapshot;
+        const published = await store.publishCatalogTagSnapshot(
+          snapshotFormat,
+          source,
+          serialize({ labels, documents, genreAdjustments }),
+          signal
+        );
+        if (!published || signal.aborted || this.pending !== pending)
+          return restored;
         this.snapshot = snapshot;
-        this.revision = revision;
+        this.revision = source;
+        upToDate = true;
         return true;
       })
       .finally(() => {
         if (this.pending === pending) {
           this.pending = undefined;
-          this.nextRefreshAt = signal.aborted
-            ? 0
-            : performance.now() + refreshInterval;
+          this.nextRefreshAt = upToDate
+            ? performance.now() + refreshInterval
+            : 0;
         }
       });
     this.pending = pending;
@@ -224,13 +297,11 @@ export class CatalogTagIndex {
 
   private async build(
     store: SmartStore,
+    rows: Awaited<ReturnType<SmartStore['catalogTagRows']>>['rows'],
     embed: EmbedLabels,
     signal: AbortSignal
   ): Promise<Snapshot> {
-    const [rows, vectors] = await Promise.all([
-      store.catalogTagRows(signal),
-      store.catalogTagEmbeddings(signal),
-    ]);
+    const vectors = await store.catalogTagEmbeddings(signal);
     const terms = new Map<string, { name: string; frequency: number }>();
     for (const { keywords } of rows) {
       const actual = new Map(

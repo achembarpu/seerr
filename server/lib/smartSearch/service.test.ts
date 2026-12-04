@@ -13,7 +13,7 @@ import {
 } from './service';
 import type { SmartMatch } from './store';
 import { SmartStore, documentHash, ratingEvidence } from './store';
-import type { MetadataSource, SmartDocument } from './types';
+import type { MetadataSource, SmartDocument, SmartFilters } from './types';
 import { quantize } from './vectors';
 
 const document: SmartDocument = {
@@ -131,6 +131,96 @@ it('starts required fallback before the vector scan finishes', async () => {
   } finally {
     finishDense();
     await search.catch(() => undefined);
+    await service.close();
+  }
+});
+
+it('returns catalog tags when the dense scan runs out of time', async () => {
+  const match = { document, score: 0.8 };
+  const engine = {
+    phase: 'ready' as const,
+    downloadBytes: 0,
+    downloadTotal: 1,
+    async start() {},
+    stop() {},
+    async embed() {
+      return [[1, 0]];
+    },
+  };
+  const source: MetadataSource = {
+    id: 'tmdb',
+    async fetchOne() {
+      return undefined;
+    },
+    async fetchPage() {
+      return { documents: [], totalPages: 0 };
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    engine,
+    source,
+    undefined,
+    undefined,
+    {
+      ready: true,
+      async search() {
+        return [match];
+      },
+      async searchMany() {
+        return [[match]];
+      },
+      async refresh() {
+        return false;
+      },
+    }
+  );
+  const internal = service as unknown as {
+    open: () => Promise<{
+      searchLexical: () => Promise<SmartMatch[]>;
+      searchKeywords: () => Promise<SmartMatch[]>;
+    }>;
+    searchDense: (
+      vector: Buffer,
+      filters: SmartFilters,
+      limit: number,
+      stage?: AbortSignal
+    ) => Promise<SmartMatch[]>;
+  };
+  internal.open = async () => ({
+    searchLexical: async () => [],
+    searchKeywords: async () => [],
+  });
+  let interrupted = false;
+  internal.searchDense = async (_vector, _filters, _limit, stage) =>
+    new Promise((resolve) => {
+      assert.ok(stage);
+      stage.addEventListener(
+        'abort',
+        () => {
+          interrupted = true;
+          resolve([]);
+        },
+        { once: true }
+      );
+    });
+  const deadline = performance.now() + 320;
+  try {
+    const { matches } = await service.search(
+      'a quiet story about close friends',
+      {},
+      undefined,
+      undefined,
+      undefined,
+      deadline
+    );
+    assert.equal(matches[0]?.document.sourceId, document.sourceId);
+    assert.equal(interrupted, true);
+    assert.match(
+      service.status().retrievalWarning ?? '',
+      /Some search sources/
+    );
+  } finally {
     await service.close();
   }
 });

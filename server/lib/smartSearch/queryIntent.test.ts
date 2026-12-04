@@ -6,13 +6,24 @@ import { understandSearchQuery } from './queryIntent';
 function mockMetadata(
   format: string,
   wording: string,
-  verified: string,
-  genre = 'none',
-  genreWording?: string,
-  uncertain = false,
-  missingGenreText = false,
-  genreConfidence = 0.9
-): Pick<DecisionEngine, 'decide' | 'decideWithText'> {
+  {
+    genre = 'none',
+    genreWording,
+    shortWording,
+    formatConfidence = 0.9,
+    formatWordConfidence = 0.9,
+    missingGenreText = false,
+    genreConfidence = 0.9,
+  }: {
+    genre?: string;
+    genreWording?: string;
+    shortWording?: string;
+    formatConfidence?: number;
+    formatWordConfidence?: number;
+    missingGenreText?: boolean;
+    genreConfidence?: number;
+  } = {}
+): Pick<DecisionEngine, 'decideWithText'> {
   const probabilities = (
     criteria: Readonly<Record<string, string>>,
     pick: string
@@ -29,35 +40,28 @@ function mockMetadata(
     confidence: 0.9,
     probabilities: probabilities(criteria, pick),
   });
+  let calls = 0;
   return {
-    async decide(state, questions) {
-      assert.equal(state, wording);
-      return readDecisionAnswers(
-        {
-          answers: { format: choice(questions.format.criteria, verified) },
-        },
-        questions,
-        state
-      );
-    },
     async decideWithText(state, questions) {
+      assert.equal(++calls, 1, 'Intent must be interpreted in one decision');
       assert.equal(typeof state, 'string');
       if (typeof state !== 'string')
         throw new Error('Expected the literal query');
       const rawChoices = Object.fromEntries(
         Object.entries(questions).map(([field, question]) => {
           if (question.type === 'text') {
-            const start = genreWording ? state.indexOf(genreWording) : -1;
+            const text = field === 'shortWords' ? shortWording : genreWording;
+            const start = text ? state.indexOf(text) : -1;
             return [
               field,
-              start >= 0 && genreWording
+              start >= 0 && text
                 ? {
                     type: 'text',
-                    text: genreWording,
+                    text,
                     found: 0.94,
                     span: [
                       Array.from(state.slice(0, start)).length,
-                      Array.from(state.slice(0, start) + genreWording).length,
+                      Array.from(state.slice(0, start) + text).length,
                     ],
                   }
                 : {
@@ -76,22 +80,15 @@ function mockMetadata(
                 : (Object.keys(question.criteria).find(
                     (key) => question.criteria[key] === wording
                   ) ?? 'none');
-          if (field === 'format' && uncertain) {
-            return [
-              field,
-              {
-                type: 'choice',
-                choice: 'short',
-                confidence: 0.46,
-                probabilities: { any: 0.21, movie: 0.3, tv: 0.03, short: 0.46 },
-              },
-            ];
-          }
           return [
             field,
             {
               ...choice(question.criteria, pick),
               ...(field === 'genre' ? { confidence: genreConfidence } : {}),
+              ...(field === 'format' ? { confidence: formatConfidence } : {}),
+              ...(field === 'formatWord'
+                ? { confidence: formatWordConfidence }
+                : {}),
             },
           ];
         })
@@ -106,14 +103,7 @@ it('uses the same topic for grounded singular and plural format wording', async 
     const phrase = `animated ${word}`;
     const result = await understandSearchQuery(
       `cozy ${phrase}`,
-      mockMetadata(
-        'movie',
-        phrase,
-        'movie',
-        '16',
-        'animated',
-        word.endsWith('s')
-      )
+      mockMetadata('movie', phrase, { genre: '16', genreWording: 'animated' })
     );
     assert.deepEqual(result, {
       topic: 'cozy animated',
@@ -127,27 +117,59 @@ it('can ground format and genre in a query in another language', async () => {
   assert.deepEqual(
     await understandSearchQuery(
       '心温まるアニメ映画',
-      mockMetadata('movie', 'アニメ映画', 'movie', '16', 'アニメ')
+      mockMetadata('movie', 'アニメ映画', {
+        genre: '16',
+        genreWording: 'アニメ',
+      })
     ),
     { topic: '心温まる アニメ', format: 'movie', genreHint: 16 }
   );
 });
 
-it('keeps the query intact when the selected wording contradicts the request', async () => {
+it('keeps the query intact when the format answer has no grounded wording', async () => {
   const query = 'Filme über Menschen, die eine Serie drehen';
+  assert.deepEqual(
+    await understandSearchQuery(query, mockMetadata('movie', 'not in query')),
+    { topic: query }
+  );
+});
+
+it('preserves plot details when the wording read is uncertain', async () => {
+  const query = 'films about someone making a TV series';
   assert.deepEqual(
     await understandSearchQuery(
       query,
-      mockMetadata('movie', 'eine Serie', 'tv')
+      mockMetadata('movie', 'a TV series', { formatWordConfidence: 0.23 })
     ),
     { topic: query }
+  );
+});
+
+it('requires stronger evidence before treating a request as a short film', async () => {
+  const query = 'animated movies about snow';
+  assert.deepEqual(
+    await understandSearchQuery(
+      query,
+      mockMetadata('short', 'animated movies', { formatConfidence: 0.75 })
+    ),
+    { topic: query }
+  );
+});
+
+it('allows shorts when a literal duration reading supports the chosen phrase', async () => {
+  assert.deepEqual(
+    await understandSearchQuery(
+      'short films about unusual friendships',
+      mockMetadata('short', 'short films', { shortWording: 'short films' })
+    ),
+    { topic: 'about unusual friendships', format: 'short' }
   );
 });
 
 it('leaves both formats eligible when the model finds an alternative', async () => {
   const query = 'Either a movie or a series about chefs';
   assert.deepEqual(
-    await understandSearchQuery(query, mockMetadata('any', 'series', 'tv')),
+    await understandSearchQuery(query, mockMetadata('any', 'series')),
     { topic: query }
   );
 });
@@ -156,19 +178,19 @@ it('does not boost an inferred genre without a matching span in the query', asyn
   assert.deepEqual(
     await understandSearchQuery(
       'a story about a village',
-      mockMetadata('any', '', 'any', '16', undefined, false, true)
+      mockMetadata('any', '', { genre: '16', missingGenreText: true })
     ),
     { topic: 'a story about a village' }
   );
 });
 
-it('can verify a viewing format at the end of a long description', async () => {
+it('can ground a viewing format at the end of a long description', async () => {
   const topic =
     'a ' + Array.from({ length: 50 }, (_, i) => `detail${i}`).join(' ');
   assert.deepEqual(
     await understandSearchQuery(
       topic + ' series',
-      mockMetadata('tv', 'series', 'tv')
+      mockMetadata('tv', 'series')
     ),
     { topic, format: 'tv' }
   );
@@ -178,16 +200,11 @@ it('preserves genre wording within a format when the genre classification is unc
   assert.deepEqual(
     await understandSearchQuery(
       '心温まるアニメ映画',
-      mockMetadata(
-        'movie',
-        'アニメ映画',
-        'movie',
-        '16',
-        'アニメ',
-        false,
-        false,
-        0.64
-      )
+      mockMetadata('movie', 'アニメ映画', {
+        genre: '16',
+        genreWording: 'アニメ',
+        genreConfidence: 0.64,
+      })
     ),
     { topic: '心温まる アニメ', format: 'movie' }
   );

@@ -1728,122 +1728,120 @@ it('interrupts an aborted lexical read on its own connection', async () => {
   }
 });
 
-it('pauses lexical backfill at its checkpoint and resumes without changing vectors', async () => {
-  const directory = await mkdtemp(
-    path.join(os.tmpdir(), 'smart-lexical-pause-')
-  );
-  const store = new SmartStore(path.join(directory, 'store.sqlite3'));
-  const methods = store as unknown as {
-    lexicalTask?: Promise<void>;
-    run: (sql: string, params?: (string | number | null)[]) => Promise<void>;
-  };
-  try {
-    await store.initialize();
-    store.pauseLexical();
-    await methods.lexicalTask;
-    const vector = quantize([1, 0]);
-    await store.upsertBatch(
-      Array.from({ length: 600 }, (_, index) => ({
-        document: doc(String(index), { overview: `unique story ${index}` }),
-        vector,
-      }))
-    );
-    await methods.run('DELETE FROM smart_fts');
-    await store.setState('lexicalCursor', '0');
-    const setState = store.setState.bind(store);
-    store.setState = async (key, value) => {
-      await setState(key, value);
-      if (key === 'lexicalCursor' && Number(value) > 0) store.pauseLexical();
-    };
-    store.resumeLexical();
-    await methods.lexicalTask;
-    const cursor = Number(await store.getState('lexicalCursor'));
-    assert.ok(cursor > 0 && cursor < 600);
-    assert.equal(store.lexicalStatus().complete, false);
-    store.setState = setState;
-    store.resumeLexical();
-    await methods.lexicalTask;
-    assert.equal(store.lexicalStatus().complete, true);
-    assert.equal(store.lexicalStatus().indexed, 600);
-    assert.deepEqual(
-      (await store.find('tmdb', 'movie', '599'))?.vector,
-      vector
-    );
-  } finally {
-    await store.close();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-it('resumes if lexical indexing is re-enabled while a paused batch is finalizing', async () => {
-  const directory = await mkdtemp(
-    path.join(os.tmpdir(), 'smart-lexical-race-')
-  );
-  const store = new SmartStore(path.join(directory, 'store.sqlite3'));
-  const methods = store as unknown as {
-    lexicalTask?: Promise<void>;
-    run: (sql: string, params?: (string | number | null)[]) => Promise<void>;
-  };
-  let release: () => void = () => undefined;
-  let entered: () => void = () => undefined;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
+it('serves the old plot index through a cancelled upgrade and atomically publishes the replacement', async () => {
+  const { directory, filename, store: existing } = await versionTestStore();
+  const vector = quantize([1, 0]);
+  const original = doc('22', {
+    title: 'Moonlit Bakery',
+    overview: 'A baker discovers a mystery in the village',
+    keywords: ['baking'],
   });
-  const finalizing = new Promise<void>((resolve) => {
+  const reader = new SmartStore(filename);
+  let store: SmartStore | undefined;
+  let entered: () => void = () => undefined;
+  let release: () => void = () => undefined;
+  const rebuilding = new Promise<void>((resolve) => {
     entered = resolve;
   });
+  const beforeRebuild = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const plotDefinition = async () => {
+    const [row] = (await (reader as unknown as VersionTestInternals).all(
+      "SELECT sql FROM sqlite_schema WHERE name='smart_fts'"
+    )) as {
+      sql: string;
+    }[];
+    return row.sql;
+  };
   try {
-    await store.initialize();
-    store.pauseLexical();
-    await methods.lexicalTask;
-    const vector = quantize([1, 0]);
-    await store.upsertBatch(
-      Array.from({ length: 600 }, (_, index) => ({
-        document: doc(String(index)),
-        vector,
-      }))
-    );
-    await methods.run('DELETE FROM smart_fts');
-    await store.setState('lexicalCursor', '0');
-    const setState = store.setState.bind(store);
-    const count = store.count.bind(store);
-    let paused = false;
-    let blocked = false;
-    store.setState = async (key, value) => {
-      await setState(key, value);
-      if (!paused && key === 'lexicalCursor' && Number(value) > 0) {
-        paused = true;
-        store.pauseLexical();
-      }
-    };
-    store.count = async () => {
-      const result = await count();
-      if (paused && !blocked) {
-        blocked = true;
+    await existing.upsert(original, vector);
+    const old = existing as unknown as VersionTestInternals;
+    for (const sql of [
+      'DROP TRIGGER smart_fts_insert',
+      'DROP TRIGGER smart_fts_update',
+      'DROP TRIGGER smart_fts_delete',
+      'DROP TABLE smart_plot_terms',
+      'DROP TABLE smart_fts',
+      'DROP VIEW smart_plot_content',
+      "CREATE VIRTUAL TABLE smart_fts USING fts5(title, overview, columnsize=1, tokenize='unicode61 remove_diacritics 2')",
+      'CREATE VIRTUAL TABLE smart_plot_terms USING fts5vocab(smart_fts, col)',
+      "INSERT INTO smart_fts(rowid,title,overview) SELECT id, json_extract(document, '$.title'), json_extract(document, '$.overview') FROM smart_documents",
+    ])
+      await old.run(sql);
+    await existing.close();
+
+    store = new SmartStore(filename);
+    const internals = store as unknown as VersionTestInternals;
+    const run = internals.run.bind(store);
+    internals.run = async (sql, params, db) => {
+      if (sql.includes("VALUES ('rebuild')")) {
         entered();
-        await gate;
+        await beforeRebuild;
       }
-      return result;
+      return run(sql, params, db);
     };
-    store.resumeLexical();
-    const first = methods.lexicalTask;
-    await finalizing;
-    store.resumeLexical();
+    await store.initialize();
+    await rebuilding;
+    assert.doesNotMatch(await plotDefinition(), /smart_plot_content/);
+    assert.equal(
+      (await store.findExactTitle('Moonlit Bakery', {}))?.sourceId,
+      '22'
+    );
+    assert.equal(
+      (await store.searchLexical('village'))[0]?.document.sourceId,
+      '22'
+    );
+
+    store.pauseLexical();
     release();
-    await first;
-    for (let i = 0; i < 100 && !store.lexicalStatus().complete; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
+    await internals.lexicalTask;
+    assert.doesNotMatch(await plotDefinition(), /smart_plot_content/);
+    assert.equal(store.lexicalStatus().complete, false);
+
+    store.resumeLexical();
+    await internals.lexicalTask;
+    assert.match(await plotDefinition(), /smart_plot_content/);
     assert.equal(store.lexicalStatus().complete, true);
-    assert.equal(store.lexicalStatus().indexed, 600);
-    assert.equal(Number(await store.getState('lexicalCursor')), 600);
-    assert.deepEqual(
-      (await store.find('tmdb', 'movie', '599'))?.vector,
+    assert.equal(store.lexicalStatus().indexed, 1);
+    assert.deepEqual((await store.find('tmdb', 'movie', '22'))?.vector, vector);
+    assert.equal(
+      (await store.findExactTitle('Moonlit Bakery', {}))?.sourceId,
+      '22'
+    );
+    assert.equal(
+      (await store.searchLexical('village'))[0]?.document.sourceId,
+      '22'
+    );
+
+    await reader.upsert(
+      {
+        ...original,
+        title: 'The Observatory',
+        overview: 'An inventor watches a comet',
+      },
       vector
+    );
+    assert.equal(await store.findExactTitle('Moonlit Bakery', {}), undefined);
+    assert.equal(
+      (await store.findExactTitle('The Observatory', {}))?.sourceId,
+      '22'
+    );
+    assert.equal((await store.searchLexical('village')).length, 0);
+    assert.equal(
+      (await store.searchLexical('comet'))[0]?.document.sourceId,
+      '22'
+    );
+    await reader.remove('tmdb', 'movie', '22');
+    assert.equal((await store.searchLexical('comet')).length, 0);
+    await run(
+      "INSERT INTO smart_fts(smart_fts, rank) VALUES ('integrity-check', 1)"
     );
   } finally {
     release();
-    await store.close();
+    await store?.close();
+    await reader.close();
+    if (!store) await existing.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

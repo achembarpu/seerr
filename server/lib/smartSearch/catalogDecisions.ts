@@ -10,6 +10,8 @@ import type { SmartDocument } from './types';
 
 function titleEvidence(
   document: SmartDocument,
+  synopsisLength: number,
+  tagCount: number,
   topics: readonly string[] = []
 ) {
   const tags = new Set(document.keywords);
@@ -22,9 +24,43 @@ function titleEvidence(
       document.runtime <= 40
         ? 'short film'
         : document.mediaType,
-    summary: Array.from(documentText(document)).slice(0, 180).join(''),
-    tags: [...new Set([...matching, ...tags])].slice(0, 8),
+    summary: Array.from(documentText(document))
+      .slice(0, synopsisLength)
+      .join(''),
+    tags: [...new Set([...matching, ...tags])].slice(0, tagCount),
   };
+}
+
+// Estimate the input size that fits the remaining time. Leave time for the
+// worker and template overhead, then trim evidence before dropping titles.
+const evidenceSizes = [
+  { synopsisLength: 110, tagCount: 5 },
+  { synopsisLength: 88, tagCount: 4 },
+  { synopsisLength: 64, tagCount: 3 },
+  { synopsisLength: 45, tagCount: 2 },
+];
+
+function rankingPrompt(
+  query: string,
+  matches: SmartMatch[],
+  milliseconds: number
+) {
+  const maximumBytes = (milliseconds - 195) * 4.1;
+  for (const { synopsisLength, tagCount } of evidenceSizes) {
+    const state = [
+      `Request: ${query}`,
+      ...matches.map(({ document, topics }, index) => {
+        const { title, format, summary, tags } = titleEvidence(
+          document,
+          synopsisLength,
+          tagCount,
+          topics
+        );
+        return `r${index}: ${title} (${format}) | ${summary} | ${tags.join(', ')}`;
+      }),
+    ].join('\n');
+    if (Buffer.byteLength(state) <= maximumBytes) return state;
+  }
 }
 
 /** Query interpretation and reranking share one local decision worker. */
@@ -71,7 +107,8 @@ export class CatalogDecisions {
   async rerank(
     query: string,
     matches: SmartMatch[],
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    milliseconds = 1_100
   ): Promise<SmartMatch[]> {
     // When the leading match already has a clear catalog advantage, the
     // extra decision tends to add latency without changing useful results.
@@ -82,26 +119,13 @@ export class CatalogDecisions {
     )
       return matches;
     const shortlist = matches.slice(0, 16);
-    const titles = Object.fromEntries(
-      shortlist.map(({ document, topics }, index) => [
-        `r${index}`,
-        titleEvidence(document, topics),
-      ])
-    );
-    const criteria = Object.fromEntries(
-      Object.keys(titles).map((id) => [id, ''])
-    );
     try {
       signal?.throwIfAborted();
-      const state = [
-        `Request: ${query}`,
-        ...Object.entries(titles).map(
-          ([id, { title, format, summary, tags }]) =>
-            `${id}: ${title} (${format}) | ${summary} | ${tags.join(', ')}`
-        ),
-      ].join('\n');
+      const state = rankingPrompt(query, shortlist, milliseconds);
+      if (!state) return matches;
       let adjustments = this.fits.get(state);
       if (!adjustments) {
+        const ids = shortlist.map((_, index) => `r${index}`);
         const { fit } = await this.engine.decide(
           state,
           {
@@ -109,13 +133,13 @@ export class CatalogDecisions {
               type: 'choice',
               instructions:
                 "Which listed title best fits the viewer's whole request? Use its synopsis and actual tags. Consider tone, plot, genre and format. A single shared word is weak evidence.",
-              criteria,
+              criteria: Object.fromEntries(ids.map((id) => [id, ''])),
             },
           },
           signal
         );
         signal?.throwIfAborted();
-        const scores = Object.keys(titles).map((id) => fit?.probabilities[id]);
+        const scores = ids.map((id) => fit?.probabilities[id]);
         if (
           scores.some(
             (score) => !Number.isFinite(score) || score < 0 || score > 1

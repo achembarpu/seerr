@@ -56,17 +56,11 @@ const genreWording = {
     'Read the exact shortest words that explicitly name a requested genre. Do not select story details or infer a genre from tone, subjects or plot. If there are no explicit genre words, do not extract anything.',
 } as const;
 
-const formatScope: DecisionQuestion = {
-  type: 'choice',
+const shortWording = {
+  type: 'text',
   instructions:
-    'What viewing format do these words literally denote? Genre, medium, and mood do not establish duration. Classify as short only if short duration is explicit. Choose any when the words do not specify a format.',
-  criteria: {
-    ...formats,
-    movie: 'A movie or film, with no stated short-length requirement',
-    tv: 'A television programme or episodic series, including a miniseries',
-    short: 'A film explicitly required to be short in duration',
-  },
-};
+    "Extract the exact shortest words that explicitly require a film that is explicitly short in duration as the viewing format. Return no wording if a film that is explicitly short in duration is not directly requested, is only mentioned in the story, or alternatives are allowed. Preserve the wording in the user's language.",
+} as const;
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
 
@@ -124,7 +118,7 @@ function topicalWording(
   if (query.indexOf(wording.text) !== query.lastIndexOf(wording.text))
     return query;
   // Preserve a compound that the separate genre read cannot safely split.
-  if (genreText?.includes(wording.text)) return query;
+  if (genreText === wording.text) return query;
   const genre = genreText && wording.text.includes(genreText) ? genreText : '';
   return (
     searchTopic(
@@ -135,32 +129,35 @@ function topicalWording(
 
 export async function understandSearchQuery(
   query: string,
-  model: Pick<DecisionEngine, 'decide' | 'decideWithText'>,
+  model: Pick<DecisionEngine, 'decideWithText'>,
   signal?: AbortSignal
 ): Promise<SearchQuery> {
   const topic = searchTopic(query);
   const options = possibleWording(topic);
   if (!options.size) return { topic };
-  const { format, formatWord, genre, genreWords } = await model.decideWithText(
-    topic,
-    {
-      format: viewingFormat,
-      genre: catalogGenre,
-      genreWords: genreWording,
-      formatWord: {
-        type: 'choice',
-        instructions:
-          'Which exact option names the viewing format the user requests? Choose the smallest wording that expresses the format. Exclude genre and mood. Choose none if no listed wording limits what they want to watch.',
-        criteria: {
-          none: 'No exact requested format in the query',
-          ...Object.fromEntries(
-            [...options].map(([key, { text }]) => [key, text])
-          ),
+  const { format, formatWord, genre, genreWords, shortWords } =
+    await model.decideWithText(
+      topic,
+      {
+        format: viewingFormat,
+        genre: catalogGenre,
+        genreWords: genreWording,
+        formatWord: {
+          type: 'choice',
+          instructions:
+            'Which exact option names the viewing format the user requests? Choose the smallest wording that expresses the format. Exclude genre and mood. Choose none if no listed wording limits what they want to watch.',
+          criteria: {
+            none: 'No exact requested format in the query',
+            ...Object.fromEntries(
+              [...options].map(([key, { text }]) => [key, text])
+            ),
+          },
         },
+        shortWords: shortWording,
       },
-    },
-    signal
-  );
+      signal
+    );
+  signal?.throwIfAborted();
   // It takes stronger evidence to boost a genre than to leave its words intact.
   const genreText =
     genreWords.found >= 0.78 &&
@@ -177,32 +174,38 @@ export async function understandSearchQuery(
   };
   const evidence = options.get(formatWord.choice);
   if (
+    format.choice === 'any' ||
     !evidence ||
-    formatWord.confidence < 0.22 ||
-    formatWord.confidence <= 1.1 * formatWord.probabilities.none ||
-    format.probabilities.any > 0.65
+    formatWord.confidence < 0.25 ||
+    formatWord.confidence <= 1.1 * formatWord.probabilities.none
   )
     return base;
 
-  const verification = await model
-    .decide(evidence.text, { format: formatScope }, signal)
-    .catch(() => undefined);
-  signal?.throwIfAborted();
-  if (!verification) return base;
-  const { format: verified } = verification;
-  const kind = verified.choice;
-  if (kind !== 'movie' && kind !== 'tv' && kind !== 'short') return base;
-  const agreed =
-    format.choice === kind &&
-    format.confidence >= (kind === 'short' ? 0.8 : 0.54);
-  // A strong literal reading can resolve a near tie on the full request.
-  // An inferred short needs explicit agreement about duration in both reads.
-  const strongWording =
-    kind !== 'short' &&
-    verified.confidence >= 0.78 &&
-    format.probabilities[kind] >= 0.24 &&
-    format.probabilities.any <= 0.45;
-  if (verified.confidence < 0.4 || (!agreed && !strongWording)) return base;
+  const { any, movie, tv } = format.probabilities;
+  const kind = movie >= tv ? 'movie' : 'tv';
+  const confidence = format.probabilities[kind];
+  // The format classifier can confuse animation or tone with short duration.
+  // Use a separate literal reading in the same model call to verify shorts.
+  const duration = shortWords.found >= 0.78 ? shortWords.text : null;
+  if (duration) {
+    if (
+      format.choice !== 'short' ||
+      format.confidence < 0.6 ||
+      (!evidence.text.includes(duration) && !duration.includes(evidence.text))
+    )
+      return base;
+    return {
+      ...base,
+      format: 'short',
+      topic: topicalWording(topic, evidence, genreText),
+    };
+  }
+  if (
+    confidence < 0.28 ||
+    confidence < 1.15 * Math.max(any, Math.min(movie, tv))
+  )
+    return base;
+
   return {
     ...base,
     format: kind,

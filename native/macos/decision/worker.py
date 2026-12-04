@@ -8,7 +8,7 @@ from pathlib import Path
 
 MAX_FRAME = 128 * 1024
 MAX_TOKENS = 8192
-CACHE_BYTES = 256 * 1024 * 1024
+CACHE_BYTES = 64 * 1024 * 1024
 
 
 def write_message(message):

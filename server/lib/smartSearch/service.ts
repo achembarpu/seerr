@@ -211,7 +211,7 @@ export class SmartSearchService {
       CatalogTagIndex,
       'ready' | 'search' | 'searchMany' | 'refresh'
     > &
-      Partial<Pick<CatalogTagIndex, 'scoring'>>
+      Partial<Pick<CatalogTagIndex, 'scoring' | 'restore'>>
   ) {}
   private retrievalWarning?: string;
   private denseBusy = false;
@@ -451,9 +451,16 @@ export class SmartSearchService {
     const controller = new AbortController();
     const { signal } = controller;
     this.tagRefreshController = controller;
+    let retrySoon = false;
     this.tagRefreshWork = (async () => {
       const store = await this.open();
       signal.throwIfAborted();
+      // The one-time text upgrade holds a SQLite writer while the old
+      // index is still readable. Defer the initial snapshot publication.
+      if (!index.ready && store.lexicalStatus().indexing) {
+        retrySoon = true;
+        return;
+      }
       const changed = await index.refresh(
         store,
         async (labels, batchSignal) => {
@@ -469,6 +476,9 @@ export class SmartSearchService {
       }
     })()
       .catch((error: unknown) => {
+        retrySoon =
+          error instanceof Error &&
+          (error as NodeJS.ErrnoException).code === 'SQLITE_BUSY';
         if (!signal.aborted)
           logger.warn('Local catalog tag index refresh failed', {
             label: 'Smart Search',
@@ -479,7 +489,9 @@ export class SmartSearchService {
         this.tagRefreshWork = undefined;
         this.tagRefreshController = undefined;
         this.unloadWhenIdle();
-        this.scheduleTagRefresh(signal.aborted ? 5_000 : tagRefreshInterval);
+        this.scheduleTagRefresh(
+          signal.aborted || retrySoon ? 5_000 : tagRefreshInterval
+        );
       });
   }
 
@@ -667,6 +679,16 @@ export class SmartSearchService {
           popular && popular !== 'complete'
             ? { ...JSON.parse(popular), totalPages: 25 }
             : undefined;
+        if (this.enabled())
+          await this.tagIndex
+            ?.restore?.(store, this.runtimeController.signal)
+            .catch((error: unknown) => {
+              if (!this.runtimeController.signal.aborted)
+                logger.warn('Local catalog tag snapshot could not be loaded', {
+                  label: 'Smart Search',
+                  errorMessage: String(error),
+                });
+            });
         this.store = store;
         if (!this.enabled()) store.pauseLexical();
         return store;
@@ -1330,15 +1352,19 @@ export class SmartSearchService {
     this.prepareSearchKeywords();
     const store = await this.open().catch(() => undefined);
     const optional = async <T>(
-      work: (stageSignal?: AbortSignal) => Promise<T>,
+      work: (
+        stageSignal: AbortSignal | undefined,
+        milliseconds: number
+      ) => Promise<T>,
       fallback: T,
-      maximum: number
+      maximum: number,
+      reserve = 100
     ): Promise<T> => {
-      if (deadline === undefined) return work(signal);
+      if (deadline === undefined) return work(signal, maximum);
       // Leave room for rank materialization and the route's card hydration.
       const timeout = Math.min(
         maximum,
-        Math.floor(deadline - performance.now() - 100)
+        Math.floor(deadline - performance.now() - reserve)
       );
       signal?.throwIfAborted();
       if (timeout <= 0) return fallback;
@@ -1346,7 +1372,7 @@ export class SmartSearchService {
       const cancel = () => stage.abort(signal?.reason);
       signal?.addEventListener('abort', cancel, { once: true });
       try {
-        return await withDeadline(work(stage.signal), timeout);
+        return await withDeadline(work(stage.signal, timeout), timeout);
       } catch {
         stage.abort();
         signal?.throwIfAborted();
@@ -1389,7 +1415,7 @@ export class SmartSearchService {
           ? await optional(
               (stage) => decisions.describe(query, stage),
               undefined,
-              450
+              700
             )
           : undefined;
       const originalTopic = searchTopic(query);
@@ -1413,65 +1439,63 @@ export class SmartSearchService {
         );
         return vectors.map(quantize);
       })();
-      // Keep local lexical results available if embedding inference is cold.
-      const embeddedQuery = Promise.allSettled([embedding]).then(
-        ([result]) => result
-      );
+      // Preserve completed retrieval sources if a cold scan is slow.
+      const retrieve = (
+        work: (stage?: AbortSignal) => Promise<SmartMatch[]>
+      ) => {
+        const reserve =
+          deadline === undefined
+            ? 220
+            : Math.min(
+                220,
+                Math.max(0, Math.floor((deadline - performance.now()) / 2))
+              );
+        return optional(work, undefined, 850, reserve).catch(() => undefined);
+      };
       const constraints = intent.filters;
-      // Text retrieval can run while the encoder prepares the query.
-      const denseSearch = embedding.then(([vector]) =>
-        store && vector
-          ? this.searchDense(vector, constraints, 700, signal)
-          : []
-      );
-      const pendingDense = Promise.allSettled([denseSearch]);
-      const localText = Promise.allSettled([
-        store?.searchLexical(topic, constraints, 100, signal) ?? [],
-        store?.searchKeywords(topic, constraints, 100, signal) ?? [],
-      ]);
-      signal?.throwIfAborted();
-      const semantic = (async () => {
-        const result = await embeddedQuery;
-        if (result.status === 'rejected') throw result.reason;
-        const [vector] = result.value;
-        if (!store || !vector) return { vector, dense: [], tagNeighbors: [] };
-        const [[scan], tagNeighbors] = await Promise.all([
-          pendingDense,
-          this.tagIndex
-            ?.search(
-              store,
-              { vector, genreHint: intent.genreHint },
-              constraints,
-              64,
-              signal
+      const localText = Promise.all([
+        store
+          ? retrieve((stage) =>
+              store.searchLexical(topic, constraints, 100, stage)
             )
-            .catch(() => []) ?? [],
-        ]);
-        if (scan.status === 'rejected') throw scan.reason;
-        return { vector, dense: scan.value, tagNeighbors };
-      })();
-      const pendingSemantic = Promise.allSettled([semantic]);
-      const [[lexical, tags], [shortTags]] = await Promise.all([
-        localText,
-        Promise.allSettled([
-          intent.wantsShorts
-            ? (store?.searchCatalogTags(
-                ['short film'],
-                constraints,
-                signal,
-                250
-              ) ?? [])
-            : [],
-        ]),
+          : [],
+        store
+          ? retrieve((stage) =>
+              store.searchKeywords(topic, constraints, 100, stage)
+            )
+          : [],
+        store && intent.wantsShorts
+          ? retrieve((stage) =>
+              store.searchCatalogTags(['short film'], constraints, stage, 250)
+            )
+          : [],
       ]);
+      const tagIndex = this.tagIndex;
+      const pendingSemantic = embedding
+        .then(async ([vector]) => {
+          if (!store || !vector) return { vector, dense: [], tagNeighbors: [] };
+          const [dense, tagNeighbors] = await Promise.all([
+            retrieve((stage) =>
+              this.searchDense(vector, constraints, 700, stage)
+            ),
+            tagIndex
+              ? retrieve((stage) =>
+                  tagIndex.search(
+                    store,
+                    { vector, genreHint: intent.genreHint },
+                    constraints,
+                    64,
+                    stage
+                  )
+                )
+              : [],
+          ]);
+          return { vector, dense, tagNeighbors };
+        })
+        .catch(() => undefined);
+      const [lexical, tags, shortTags] = await localText;
       signal?.throwIfAborted();
-      const available = (result: PromiseSettledResult<SmartMatch[]>) =>
-        result.status === 'fulfilled' ? result.value : [];
-      const evidence = localSearchEvidence(
-        topic,
-        available(lexical),
-        available(tags)
-      );
+      const evidence = localSearchEvidence(topic, lexical ?? [], tags ?? []);
       const allowFallback =
         !!this.source.searchRelated &&
         getSettings().main.smartSearchLiveKeywords !== false &&
@@ -1488,12 +1512,10 @@ export class SmartSearchService {
         );
       const earlyFallback =
         allowFallback && !evidence.size ? upstream() : undefined;
-      const [embedded] = await pendingSemantic;
+      const semantic = await pendingSemantic;
       signal?.throwIfAborted();
-      const { vector, dense, tagNeighbors } =
-        embedded.status === 'fulfilled'
-          ? embedded.value
-          : { dense: [], tagNeighbors: [], vector: undefined };
+      const vector = semantic?.vector;
+      const dense = semantic?.dense ?? [];
       const fallback =
         earlyFallback ??
         (allowFallback && !hasStrongLocalResults(dense, evidence)
@@ -1507,9 +1529,13 @@ export class SmartSearchService {
       this.retrievalWarning =
         !store ||
         failed ||
-        [embedded, lexical, tags, shortTags].some(
-          (result) => result.status === 'rejected'
-        )
+        [
+          semantic?.dense,
+          semantic?.tagNeighbors,
+          lexical,
+          tags,
+          shortTags,
+        ].some((result) => result === undefined)
           ? 'Some search sources are unavailable; showing available results.'
           : undefined;
       const ordered = await rankCatalogMatches(
@@ -1518,10 +1544,10 @@ export class SmartSearchService {
         {
           vector,
           dense,
-          lexical: available(lexical),
-          tags: available(tags),
-          shortTags: available(shortTags),
-          tagNeighbors,
+          lexical: lexical ?? [],
+          tags: tags ?? [],
+          shortTags: shortTags ?? [],
+          tagNeighbors: semantic?.tagNeighbors ?? [],
           scoreCatalogTags:
             vector && this.tagIndex?.scoring?.(vector, intent.genreHint),
           remote: documents
@@ -1536,9 +1562,10 @@ export class SmartSearchService {
         ordered.length &&
         !exactCatalogTitle(query, ordered[0].document)
           ? await optional(
-              (stage) => decisions.rerank(topic, ordered, stage),
+              (stage, milliseconds) =>
+                decisions.rerank(topic, ordered, stage, milliseconds),
               ordered,
-              700
+              1_100
             )
           : ordered;
       signal?.throwIfAborted();

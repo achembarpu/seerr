@@ -105,3 +105,65 @@ it('can promote a candidate beyond the previous twelve-title cutoff', async () =
   assert.equal(ranked[0], candidates[15]);
   assert.deepEqual(ranked.slice(16), candidates.slice(16));
 });
+
+it('shortens the evidence before skipping a rerank under a tighter deadline', async () => {
+  const candidates = Array.from({ length: 16 }, (_, index) => {
+    const candidate = match(`Fishing Story ${index}`, 0.6 - index * 0.001);
+    candidate.document.overview = candidate.document.overview.repeat(12);
+    candidate.document.keywords = ['boats', 'water', 'rescue', 'fish', 'rain'];
+    candidate.topics = ['rescue'];
+    return candidate;
+  });
+  const prompts: string[] = [];
+  const decisions = new CatalogDecisions({
+    available: true,
+    stop() {},
+    async decideWithText() {
+      throw new Error('Unexpected interpretation');
+    },
+    async decide(state, questions) {
+      assert.equal(
+        Object.keys(questions.fit.criteria).length,
+        candidates.length
+      );
+      assert.match(String(state), /rescue, boats/);
+      prompts.push(String(state));
+      return {
+        fit: {
+          choice: 'r0',
+          confidence: 1,
+          probabilities: Object.fromEntries(
+            Object.keys(questions.fit.criteria).map((id) => [
+              id,
+              id === 'r0' ? 1 : 0,
+            ])
+          ),
+        },
+      };
+    },
+  });
+  await decisions.rerank(
+    'stories about rescues at sea',
+    candidates,
+    undefined,
+    1_100
+  );
+  await decisions.rerank(
+    'stories about rescues at sea',
+    candidates,
+    undefined,
+    650
+  );
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].length < prompts[0].length);
+  assert.equal(
+    await decisions.rerank(
+      'stories about rescues at sea',
+      candidates,
+      undefined,
+      200
+    ),
+    candidates
+  );
+  assert.equal(prompts.length, 2);
+});
