@@ -1,15 +1,16 @@
 import { appDataPath } from '@server/utils/appDataVolume';
 import axios from 'axios';
 import { execFile, spawn, type ChildProcess } from 'child_process';
-import { createHash, randomBytes } from 'crypto';
-import { createReadStream, createWriteStream } from 'fs';
-import { mkdir, rename, stat, unlink } from 'fs/promises';
+import { randomBytes } from 'crypto';
+import { createWriteStream } from 'fs';
+import { mkdir, rename, unlink } from 'fs/promises';
 import net from 'net';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { setTimeout as delay } from 'timers/promises';
 import { promisify } from 'util';
 import { embeddingModel, queryEmbeddingText } from './embeddingModel';
+import { modelSha256, modelVerification } from './modelVerification';
 
 const execFileAsync = promisify(execFile);
 
@@ -31,29 +32,6 @@ export function parseDevices(output: string): InferenceDevice[] {
 }
 
 const externalModelAlias = 'seerr-embeddinggemma-2-q8-2188ac1d';
-async function checksum(
-  filename: string,
-  signal: AbortSignal
-): Promise<string> {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(filename, {
-    highWaterMark: 1024 * 1024,
-    signal,
-  }))
-    hash.update(chunk);
-  return hash.digest('hex');
-}
-
-async function weightIdentity(filename: string): Promise<string | undefined> {
-  try {
-    const file = await stat(filename, { bigint: true });
-    if (!file.isFile()) throw new Error('Model weights must be a regular file');
-    return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
-}
-
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -73,7 +51,6 @@ export class EmbeddingEngine {
   private starting?: Promise<void>;
   private baseUrl = '';
   private externalKey?: string;
-  private verifiedWeights?: string;
   get externalAvailable(): boolean {
     return (
       !!process.env.SEERR_EMBEDDING_URL && !!process.env.SEERR_EMBEDDING_API_KEY
@@ -92,29 +69,17 @@ export class EmbeddingEngine {
   }
   phase: 'idle' | 'downloading' | 'starting' | 'ready' = 'idle';
 
-  private async verifyWeights(
-    filename: string,
-    expected: string,
-    signal: AbortSignal
-  ): Promise<boolean | undefined> {
-    signal.throwIfAborted();
-    const identity = await weightIdentity(filename);
-    if (!identity) return undefined;
-    const verifiedIdentity = `${expected}:${identity}`;
-    if (this.verifiedWeights === verifiedIdentity) return true;
-    const verified = (await checksum(filename, signal)) === expected;
-    if ((await weightIdentity(filename)) !== identity)
-      throw new Error('Model weights changed during SHA-256 verification');
-    if (verified) this.verifiedWeights = verifiedIdentity;
-    return verified;
-  }
-
   private async model(signal: AbortSignal): Promise<string> {
     const directory = path.join(appDataPath(), 'models');
     await mkdir(directory, { recursive: true });
     const { name, hash, repository, revision } = embeddingModel;
     const filename = path.join(directory, name);
-    const verified = await this.verifyWeights(filename, hash, signal);
+    const verified = await modelVerification.verify(
+      filename,
+      this.downloadTotal,
+      hash,
+      signal
+    );
     if (verified) {
       this.downloadBytes = this.downloadTotal;
       return filename;
@@ -137,7 +102,7 @@ export class EmbeddingEngine {
         this.downloadBytes += chunk.length;
       });
       await pipeline(response.data, createWriteStream(temporary), { signal });
-      if ((await checksum(temporary, signal)) !== hash)
+      if ((await modelSha256(temporary, signal)) !== hash)
         throw new Error('Downloaded model failed SHA-256 verification');
       await rename(temporary, filename);
       return filename;

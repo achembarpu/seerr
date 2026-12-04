@@ -2,12 +2,13 @@ import { appDataPath } from '@server/utils/appDataVolume';
 import axios from 'axios';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync } from 'node:fs';
-import { mkdir, rename, stat, unlink } from 'node:fs/promises';
+import { createWriteStream, existsSync } from 'node:fs';
+import { mkdir, rename, unlink } from 'node:fs/promises';
 import { release } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { pipeline } from 'node:stream/promises';
+import { modelVerification } from './modelVerification';
 
 export type DecisionState =
   | string
@@ -279,32 +280,10 @@ class DecisionWorker {
   }
 }
 
-async function fileIdentity(filename: string, bytes: number) {
-  const file = await stat(filename, { bigint: true }).catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    }
-  );
-  return file && file.isFile() && file.size === BigInt(bytes)
-    ? `${file.dev}:${file.ino}:${file.mtimeNs}:${file.ctimeNs}`
-    : undefined;
-}
-
-async function fileHash(filename: string, signal: AbortSignal) {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(filename, {
-    highWaterMark: 1024 * 1024,
-    signal,
-  }))
-    hash.update(chunk);
-  return hash.digest('hex');
-}
-
 /** One optional, private text-only MLX decision process. */
 export class DecisionEngine {
   private worker?: DecisionWorker;
   private running?: { signal: AbortController; ready: Promise<void> };
-  private readonly verified = new Map<string, string>();
   private idleTimer?: NodeJS.Timeout;
   private retryAfter = 0;
   readonly downloadTotal = modelFiles.reduce(
@@ -382,15 +361,8 @@ export class DecisionEngine {
     for (const [name, bytes, expected] of modelFiles) {
       signal.throwIfAborted();
       const filename = path.join(directory, name);
-      const identity = await fileIdentity(filename, bytes);
-      if (
-        identity &&
-        (this.verified.get(filename) === identity ||
-          ((await fileHash(filename, signal)) === expected &&
-            (await fileIdentity(filename, bytes)) === identity))
-      ) {
+      if (await modelVerification.verify(filename, bytes, expected, signal)) {
         signal.throwIfAborted();
-        this.verified.set(filename, identity);
         this.downloadBytes += bytes;
         continue;
       }

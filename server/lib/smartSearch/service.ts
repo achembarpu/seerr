@@ -1617,6 +1617,7 @@ export class SmartSearchService {
       const ordered = await rankCatalogMatches(
         intent,
         {
+          query,
           vector,
           dense,
           lexical: lexical ?? [],

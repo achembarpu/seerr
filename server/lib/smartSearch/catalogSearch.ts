@@ -1,3 +1,4 @@
+import { normalizeTitle } from '@server/lib/searchIndex/ranking';
 import { directTagBoost, type CatalogTagEvidence } from './catalogTagIndex';
 import type { SearchQuery } from './queryIntent';
 import { externalRatingEvidence } from './ratingSnapshot';
@@ -118,6 +119,7 @@ type Candidate = {
 export async function rankCatalogMatches(
   intent: ReturnType<typeof catalogSearchQuery>,
   {
+    query,
     vector,
     dense,
     lexical,
@@ -127,6 +129,7 @@ export async function rankCatalogMatches(
     scoreCatalogTags,
     remote,
   }: {
+    query: string;
     vector?: Buffer;
     dense: SmartMatch[];
     lexical: SmartMatch[];
@@ -205,6 +208,10 @@ export async function rankCatalogMatches(
   ]);
   signal?.throwIfAborted();
 
+  const queryTitle = normalizeTitle(query);
+  // Whole-title spelling is stronger evidence when the full-text pool is
+  // selective. A homonymous title for a common topic gets a smaller bonus.
+  const titleWeight = 0.12 / (1 + lexical.length / 20);
   return items
     .flatMap(({ document, methods, similarity, text, tags }) => {
       const short = isShort(
@@ -223,10 +230,19 @@ export async function rankCatalogMatches(
       const tagScore =
         directTagBoost(tagStrength) +
         (genreFit ? 0.3 * Math.max(0, tagStrength - 0.69) : 0);
+      const originalTitle =
+        document.card.originalTitle ?? document.card.originalName;
+      const titleFit =
+        text !== undefined &&
+        !!queryTitle &&
+        (normalizeTitle(document.title) === queryTitle ||
+          (typeof originalTitle === 'string' &&
+            normalizeTitle(originalTitle) === queryTitle));
       const audience = searchAudienceBonus(document.voteCount);
       const score =
         (similarity ?? 0) +
         0.055 * (text ?? 0) +
+        (titleFit ? titleWeight : 0) +
         0.05 * (tags ?? 0) +
         (genreFit ? 0.1 : 0) +
         tagScore +

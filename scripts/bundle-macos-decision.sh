@@ -20,6 +20,7 @@ site="$destination/python/lib/python3.12/site-packages"
 "$python" -IB -m pip --isolated install --no-index --no-deps --require-hashes \
   --only-binary=:all: --no-compile --no-cache-dir --disable-pip-version-check \
   --target "$site" -r "$root/native/macos/decision/requirements.txt"
+"$python" -IB "$root/scripts/prepare-macos-decision-imports.py" "$site"
 # These command line entry points reference the build workspace Python. Seerr
 # invokes the relocatable interpreter directly and only imports the packages.
 rm -rf "$site/bin"

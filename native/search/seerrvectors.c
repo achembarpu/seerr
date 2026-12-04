@@ -299,12 +299,13 @@ static void batch_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     }
 }
 
-static void batch_final(sqlite3_context *ctx) {
+static void finish_batch(sqlite3_context *ctx, int carry_rank) {
     Batch *batch = sqlite3_aggregate_context(ctx, 0);
     if (!batch || !batch->size) return;
     int bytes = 0;
     for (int q = 0; q < batch->size; ++q)
-        bytes += sizeof(int32_t) + batch->queries[q].count * (sizeof(sqlite3_int64) + sizeof(double));
+        bytes += sizeof(int32_t) + batch->queries[q].count *
+            (sizeof(sqlite3_int64) + (1 + carry_rank) * sizeof(double));
     char *out = sqlite3_malloc(bytes);
     if (out) {
         char *position = out;
@@ -319,6 +320,10 @@ static void batch_final(sqlite3_context *ctx) {
                 position += sizeof(sqlite3_int64);
                 memcpy(position, &search->hits[i].score, sizeof(double));
                 position += sizeof(double);
+                if (carry_rank) {
+                    memcpy(position, &search->hits[i].rank, sizeof(double));
+                    position += sizeof(double);
+                }
             }
         }
     }
@@ -326,6 +331,14 @@ static void batch_final(sqlite3_context *ctx) {
     sqlite3_free(batch->hits);
     if (out) sqlite3_result_blob(ctx, out, bytes, sqlite3_free);
     else sqlite3_result_error_nomem(ctx);
+}
+
+static void batch_final(sqlite3_context *ctx) {
+    finish_batch(ctx, 0);
+}
+
+static void ranked_batch_final(sqlite3_context *ctx) {
+    finish_batch(ctx, 1);
 }
 
 static void vote_bonus(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
@@ -384,6 +397,10 @@ int sqlite3_seerrvectors_init(sqlite3 *db, char **error,
     rc = sqlite3_create_function_v2(db, "seerr_top_batch", 7,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, NULL,
         batch_step, batch_final, NULL);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_create_function_v2(db, "seerr_top_batch_ranked", 7,
+        SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, NULL,
+        batch_step, ranked_batch_final, NULL);
     if (rc != SQLITE_OK) return rc;
     rc = sqlite3_create_function_v2(db, "seerr_read_ahead", 2,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, read_ahead, NULL, NULL, NULL);

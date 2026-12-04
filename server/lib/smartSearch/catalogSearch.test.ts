@@ -293,6 +293,34 @@ it('includes title matches alongside semantic plot matches', async () => {
   });
 });
 
+it('ranks a selective whole-title match alongside semantic candidates', async () => {
+  await withCatalog(async (service, store) => {
+    await store.upsertBatch([
+      {
+        document: movie(1, { title: 'The Quiet Observatory' }),
+        vector: quantize([0.94, 0.34]),
+      },
+      {
+        document: movie(2, {
+          title: 'Under a Thousand Stars',
+          genreIds: [28],
+          voteCount: 100,
+        }),
+        vector: quantize([1, 0]),
+      },
+    ]);
+    const query = 'the quiet observatory';
+    const { matches } = await service.search(query, {});
+    assert.deepEqual(
+      matches.map(({ document }) => document.sourceId),
+      ['1', '2']
+    );
+    assert.ok(matches[0].methods?.includes('lexical'));
+    const filtered = await service.search(query, { genre: 28 });
+    assert.equal(filtered.matches[0]?.document.sourceId, '2');
+  });
+});
+
 it('runs topic retrieval when a low-evidence title exactly matches a broad query', async () => {
   await withCatalog(async (service, store) => {
     await store.upsertBatch([

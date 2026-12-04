@@ -324,6 +324,7 @@ export class SmartStore {
   private vectorExtensionLoaded = false;
   private nativeVoteRanking?: boolean;
   private nativeBatchRanking?: boolean;
+  private nativeRankedBatch?: boolean;
   private denseReadAhead?: Promise<void>;
   private vectorPagesRead = false;
   private relatedMetadataAvailable = false;
@@ -2536,6 +2537,15 @@ export class SmartStore {
       !(await this.loadNativeReader(snapshot))
     )
       return undefined;
+    this.nativeRankedBatch ??=
+      (
+        await this.all(
+          "SELECT 1 FROM pragma_function_list WHERE name = 'seerr_top_batch_ranked'",
+          [],
+          snapshot
+        ).catch(() => [])
+      ).length > 0;
+    if (!this.nativeRankedBatch) return undefined;
     const voteColumn = catalog ? 'min(voteCount, 1000)' : 'voteCount';
     const voteTable = catalog ? searchVoteBonuses : nativeVoteBonuses;
     const headQuery = `SELECT
@@ -2608,7 +2618,7 @@ export class SmartStore {
           async (reader, index) =>
             (
               await this.all<{ hits: Buffer | null }>(
-                `SELECT seerr_top_batch(?, ?, ?, vector, ${voteColumn}, id, ?) AS hits FROM smart_vectors ${scanIndex} WHERE id > ? AND id <= ?${conditions.length ? ` AND ${conditions.join(' AND ')}` : ''}`,
+                `SELECT seerr_top_batch_ranked(?, ?, ?, vector, ${voteColumn}, id, ?) AS hits FROM smart_vectors ${scanIndex} WHERE id > ? AND id <= ?${conditions.length ? ` AND ${conditions.join(' AND ')}` : ''}`,
                 [
                   query,
                   vectors[0].length,
@@ -2623,8 +2633,7 @@ export class SmartStore {
             )[0]
         )
       );
-      const groups: DenseHit[][] = vectors.map(() => []);
-      const ids = new Set<number>();
+      const groups: (DenseHit & { rank: number })[][] = vectors.map(() => []);
       for (const { hits } of rows) {
         if (!hits) continue;
         let offset = 0;
@@ -2633,42 +2642,32 @@ export class SmartStore {
             throw new Error('Invalid vector results');
           const count = hits.readUInt32LE(offset);
           offset += 4;
-          if (count > limit || offset + count * 16 > hits.length)
+          if (count > limit || offset + count * 24 > hits.length)
             throw new Error('Invalid vector results');
           for (let i = 0; i < count; i++) {
             const id = Number(hits.readBigInt64LE(offset));
             const score = hits.readDoubleLE(offset + 8);
-            offset += 16;
-            if (!Number.isSafeInteger(id) || !Number.isFinite(score))
+            const rank = hits.readDoubleLE(offset + 16);
+            offset += 24;
+            if (
+              !Number.isSafeInteger(id) ||
+              !Number.isFinite(score) ||
+              !Number.isFinite(rank)
+            )
               throw new Error('Invalid vector results');
-            group.push({ id, score });
-            ids.add(id);
+            group.push({ id, score, rank });
           }
         }
         if (offset !== hits.length) throw new Error('Invalid vector results');
       }
-      const bonuses = new Map<number, number>();
-      const values = [...ids];
-      for (let i = 0; i < values.length; i += 500) {
-        const batch = values.slice(i, i + 500);
-        const found = await this.all<{ id: number; bonus: number }>(
-          `SELECT id, seerr_votes(?, ${voteColumn}) AS bonus FROM smart_vectors WHERE id IN (${batch.map(() => '?').join(',')})`,
-          [voteTable, ...batch],
-          readers[0]
-        );
-        found.forEach(({ id, bonus }) => bonuses.set(id, bonus));
-      }
-      if (bonuses.size !== ids.size)
-        throw new Error('Missing vector candidates');
       signal?.throwIfAborted();
+      // The partitions already computed the vote-adjusted rank. Returning it
+      // avoids fetching the same rows again just to merge the shortlists.
       return groups.map((group) =>
         group
-          .sort(
-            (a, b) =>
-              b.score + bonuses.get(b.id)! - (a.score + bonuses.get(a.id)!) ||
-              a.id - b.id
-          )
+          .sort((a, b) => b.rank - a.rank || a.id - b.id)
           .slice(0, limit)
+          .map(({ id, score }) => ({ id, score }))
       );
     } catch {
       signal?.throwIfAborted();
