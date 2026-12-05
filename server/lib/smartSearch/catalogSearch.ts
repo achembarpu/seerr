@@ -105,13 +105,11 @@ export function catalogKeywordTopic(topic: string, wording?: string): string {
   return plotSearchWords(keywords).length ? keywords : topic;
 }
 
-function isShort(
-  document: SmartDocument,
-  tags: ReadonlyMap<string, string>
-): boolean {
+function isShort(document: SmartDocument): boolean {
   if (document.mediaType !== 'movie') return false;
   if (typeof document.runtime === 'number' && document.runtime > 0)
     return document.runtime <= 40;
+  const tags = new Set(document.keywords?.map(catalogTagKey));
   if (tags.has('shortcompilation')) return false;
   return (
     tags.has('shortfilm') ||
@@ -231,10 +229,7 @@ export async function rankCatalogMatches(
   const titleWeight = 0.12 / (1 + lexical.length / 20);
   return items
     .flatMap(({ document, methods, similarity, text, tags }) => {
-      const short = isShort(
-        document,
-        new Map(document.keywords?.map((tag) => [catalogTagKey(tag), tag]))
-      );
+      const short = isShort(document);
       if (intent.wantsShorts && !short) return [];
       const genre = intent.genreHint;
       const genreFit =

@@ -450,20 +450,33 @@ export class CatalogTagIndex {
     if (!snapshot) return;
     const scores = this.genreScores(snapshot, query, genre);
     return ({ keywords }) => {
-      const ranked = (keywords ?? [])
-        .flatMap((tag) => {
-          const label = snapshot.labels.get(catalogTagKey(tag));
-          return label ? [{ tag, score: scores[label.id] }] : [];
-        })
-        .sort((a, b) => b.score - a.score);
-      return {
-        strength: Math.max(0, ranked[0]?.score ?? 0),
-        topics: ranked
-          .slice(0, 2)
-          .flatMap(({ tag, score }) =>
-            score > minimumTagSimilarity ? [tag] : []
-          ),
-      };
+      let best = 0;
+      let runnerUp = minimumTagSimilarity;
+      let firstTopic: string | undefined;
+      let secondTopic: string | undefined;
+      for (const tag of keywords ?? []) {
+        const label = snapshot.labels.get(catalogTagKey(tag));
+        if (!label) continue;
+        const score = scores[label.id];
+        if (score > best) {
+          if (best > minimumTagSimilarity) {
+            runnerUp = best;
+            secondTopic = firstTopic;
+          }
+          best = score;
+          if (score > minimumTagSimilarity) firstTopic = tag;
+        } else if (score > runnerUp) {
+          runnerUp = score;
+          secondTopic = tag;
+        }
+      }
+      const topics =
+        firstTopic === undefined
+          ? []
+          : secondTopic === undefined
+            ? [firstTopic]
+            : [firstTopic, secondTopic];
+      return { strength: best, topics };
     };
   }
 

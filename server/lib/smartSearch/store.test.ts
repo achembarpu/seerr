@@ -1728,12 +1728,15 @@ it('interrupts an aborted lexical read on its own connection', async () => {
   }
 });
 
-it('counts catalog documents once when reopening a complete plot index', async () => {
+it('keeps the catalog count across writes and reopens without a full scan', async () => {
   const { directory, filename, store } = await versionTestStore();
   const reopened = new SmartStore(filename);
   try {
     await store.upsert(doc('1'), quantize([1, 0]));
     await store.upsert(doc('2'), quantize([0, 1]));
+    await store.upsert(doc('1', { title: 'Updated title' }), quantize([1, 0]));
+    await store.upsert(doc('3'), quantize([1, 1]));
+    await store.remove('tmdb', 'movie', '3');
     const internals = reopened as unknown as VersionTestInternals;
     const all = internals.all.bind(reopened);
     const counts: string[] = [];
@@ -1743,7 +1746,7 @@ it('counts catalog documents once when reopening a complete plot index', async (
     };
 
     assert.equal(await reopened.initialize(), 2);
-    assert.deepEqual(counts, ['SELECT count(*) AS n FROM smart_documents']);
+    assert.deepEqual(counts, []);
     assert.deepEqual(reopened.lexicalStatus(), {
       indexed: 2,
       total: 2,

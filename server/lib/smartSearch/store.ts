@@ -533,6 +533,7 @@ export class SmartStore {
     await this.run(
       'CREATE TABLE IF NOT EXISTS smart_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)'
     );
+    await this.installDocumentCount();
     await this.run(
       'CREATE TABLE IF NOT EXISTS smart_neighbor_changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id INTEGER NOT NULL)'
     );
@@ -619,6 +620,28 @@ export class SmartStore {
       }).catch(() => undefined);
     }
     return this.lexicalTotal;
+  }
+
+  /** Keep the exact catalog size in the same transaction as document writes. */
+  private async installDocumentCount(): Promise<void> {
+    const [existing] = await this.all(
+      "SELECT 1 FROM smart_state WHERE key = 'catalogDocumentCount'"
+    );
+    if (existing) return;
+    await this.execTransaction(
+      this.db,
+      `INSERT INTO smart_state(key, value)
+      SELECT 'catalogDocumentCount', (SELECT count(*) FROM smart_documents)
+      WHERE NOT EXISTS (SELECT 1 FROM smart_state WHERE key = 'catalogDocumentCount');
+      CREATE TRIGGER IF NOT EXISTS smart_document_count_insert
+      AFTER INSERT ON smart_documents BEGIN
+        UPDATE smart_state SET value = value + 1 WHERE key = 'catalogDocumentCount';
+      END;
+      CREATE TRIGGER IF NOT EXISTS smart_document_count_delete
+      AFTER DELETE ON smart_documents BEGIN
+        UPDATE smart_state SET value = value - 1 WHERE key = 'catalogDocumentCount';
+      END;`
+    );
   }
 
   private async buildRelatedMetadata(): Promise<void> {
@@ -2395,13 +2418,20 @@ export class SmartStore {
   }
 
   async count(connection = this.db): Promise<number> {
-    const count = (
-      await this.all<{ n: number }>(
-        'SELECT count(*) AS n FROM smart_documents',
-        [],
-        connection
-      )
-    )[0].n;
+    const [stored] = await this.all<{ n: number }>(
+      "SELECT CAST(value AS INTEGER) AS n FROM smart_state WHERE key = 'catalogDocumentCount'",
+      [],
+      connection
+    );
+    const count =
+      stored?.n ??
+      (
+        await this.all<{ n: number }>(
+          'SELECT count(*) AS n FROM smart_documents',
+          [],
+          connection
+        )
+      )[0].n;
     if (connection === this.db) {
       this.lexicalTotal = count;
       if (this.lexicalComplete) this.lexicalCount = count;
