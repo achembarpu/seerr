@@ -26,9 +26,9 @@ def decision_runtime():
 
     import mlx.core as mx
     from mlx_vlm.utils import load_model
-    from transformers import AutoTokenizer
+    from transformers import TokenizersBackend
 
-    return mx, load_model, AutoTokenizer
+    return mx, load_model, TokenizersBackend
 
 
 def load_verified_model():
@@ -43,8 +43,15 @@ def load_verified_model():
     mx.set_default_device(mx.gpu)
     mx.set_cache_limit(CACHE_BYTES)
     model = load_model(directory, lazy=True, trust_remote_code=False)
-    tokenizer = tokenizer_type.from_pretrained(
-        directory, trust_remote_code=False, local_files_only=True
+    # The pinned d1 tokenizer already ships the complete tokenizers backend.
+    # Use its local files directly, including the checkpoint's special tokens.
+    config = json.loads((directory / "tokenizer_config.json").read_bytes())
+    if config.pop("tokenizer_class") != "TokenizersBackend":
+        raise ValueError("The d1 tokenizer backend has changed")
+    tokenizer = tokenizer_type(
+        tokenizer_file=str(directory / "tokenizer.json"),
+        chat_template=(directory / "chat_template.jinja").read_text(encoding="utf-8"),
+        **config,
     )
     model.attach_processor(SimpleNamespace(tokenizer=tokenizer))
     del model.vision_tower
@@ -86,7 +93,7 @@ def main():
         mx, load_model, tokenizer = decision_runtime()
         from mlx_vlm.models.d1_lfm3_vl import Model
 
-        assert callable(load_model) and callable(tokenizer.from_pretrained)
+        assert callable(load_model) and callable(tokenizer)
         assert hasattr(Model, "system_one")
         available = mx.metal.is_available()
         if available:

@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { CatalogDecisions } from './catalogDecisions';
 import { SmartSearchService } from './service';
 import { SmartStore } from './store';
@@ -462,6 +463,36 @@ it('passes equivalent requested formats to search and reranking as filters', asy
       },
     },
     traces
+  );
+});
+
+it('uses a slow format decision before filling a short-film result list', async () => {
+  await withCatalog(
+    async (service, store) => {
+      await store.upsertBatch([
+        { document: movie(1, { runtime: 15 }), vector: quantize([1, 0]) },
+        { document: movie(2, { runtime: 90 }), vector: quantize([1, 0]) },
+      ]);
+      const { inferredFilters, matches } = await service.search(
+        'short films about a hidden village',
+        {},
+        undefined,
+        undefined,
+        undefined,
+        performance.now() + 1_900
+      );
+      assert.equal(inferredFilters?.mediaType, 'short');
+      assert.deepEqual(
+        matches.map(({ document }) => document.sourceId),
+        ['1']
+      );
+    },
+    {
+      async describe() {
+        await delay(750);
+        return { topic: 'hidden village', format: 'short' };
+      },
+    }
   );
 });
 

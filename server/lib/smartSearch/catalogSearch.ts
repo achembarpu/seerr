@@ -1,9 +1,10 @@
 import { normalizeTitle } from '@server/lib/searchIndex/ranking';
 import { directTagBoost, type CatalogTagEvidence } from './catalogTagIndex';
-import type { SearchQuery } from './queryIntent';
+import { searchTopic, type SearchQuery } from './queryIntent';
 import { externalRatingEvidence } from './ratingSnapshot';
 import {
   catalogTagKey,
+  plotSearchWords,
   ratingEvidence,
   searchAudienceBonus,
   type SmartMatch,
@@ -85,7 +86,23 @@ export function catalogSearchQuery(
     inferredFilters,
     wantsShorts,
     genreHint: inferredFilters.genre,
+    keywordGenreWording:
+      !ignored.has('genre') &&
+      (filters.genre ?? inferredFilters.genre) === request.genreHint
+        ? request.genreWording
+        : undefined,
   };
+}
+
+/** Leave out genre wording when the same genre already filters the catalog. */
+export function catalogKeywordTopic(topic: string, wording?: string): string {
+  if (!wording) return topic;
+  const start = topic.indexOf(wording);
+  if (start < 0 || start !== topic.lastIndexOf(wording)) return topic;
+  const keywords = searchTopic(
+    `${topic.slice(0, start)} ${topic.slice(start + wording.length)}`
+  );
+  return plotSearchWords(keywords).length ? keywords : topic;
 }
 
 function isShort(

@@ -13,6 +13,7 @@ import {
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
 import {
+  catalogKeywordTopic,
   catalogSearchQuery,
   rankCatalogMatches,
   type SearchInferenceOptions,
@@ -1490,13 +1491,17 @@ export class SmartSearchService {
           ? await optional(
               (stage) => decisions.describe(query, stage, language),
               undefined,
-              700
+              850
             )
           : undefined;
       const originalTopic = searchTopic(query);
       const request = analysis ?? { topic: originalTopic };
       const intent = catalogSearchQuery(request, filters, options);
       const topic = intent.useFormat ? request.topic : originalTopic;
+      const keywordTopic = catalogKeywordTopic(
+        topic,
+        intent.keywordGenreWording
+      );
       const embedding = (async () => {
         if (!store) return [];
         if (!(await warming))
@@ -1536,7 +1541,7 @@ export class SmartSearchService {
           : [],
         store
           ? retrieve((stage) =>
-              store.searchKeywords(topic, constraints, 100, stage)
+              store.searchKeywords(keywordTopic, constraints, 100, stage)
             )
           : [],
         store && intent.wantsShorts
@@ -1551,7 +1556,7 @@ export class SmartSearchService {
           if (!store || !vector) return { vector, dense: [], tagNeighbors: [] };
           const [dense, tagNeighbors] = await Promise.all([
             retrieve((stage) =>
-              this.searchDense(vector, constraints, 700, stage)
+              this.searchDense(vector, constraints, 1024, stage)
             ),
             tagIndex
               ? retrieve(async (stage) => {
@@ -1560,7 +1565,7 @@ export class SmartSearchService {
                     store,
                     { vector, genreHint: intent.genreHint },
                     constraints,
-                    64,
+                    96,
                     stage
                   );
                 })

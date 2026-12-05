@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
+import { catalogKeywordTopic, catalogSearchQuery } from './catalogSearch';
 import { readDecisionAnswers, type DecisionEngine } from './decisionEngine';
 import { understandSearchQuery } from './queryIntent';
 
@@ -130,6 +131,7 @@ it('uses the same topic for grounded singular and plural format wording', async 
       topic: 'cozy animated',
       format: 'movie',
       genreHint: 16,
+      genreWording: 'animated',
     });
   }
 });
@@ -143,7 +145,12 @@ it('can ground format and genre in a query in another language', async () => {
         genreWording: 'アニメ',
       })
     ),
-    { topic: '心温まる アニメ', format: 'movie', genreHint: 16 }
+    {
+      topic: '心温まる アニメ',
+      format: 'movie',
+      genreHint: 16,
+      genreWording: 'アニメ',
+    }
   );
 });
 
@@ -248,6 +255,7 @@ it('grounds genre, language, and a decade in the same decision', async () => {
     topic: '90s Japanese animated',
     format: 'movie',
     genreHint: 16,
+    genreWording: 'Japanese animated',
     originalLanguage: 'ja',
     yearFrom: 1990,
     yearTo: 1999,
@@ -268,5 +276,40 @@ it('does not turn a story setting or language alternatives into filters', async 
       })
     ),
     { topic: query }
+  );
+});
+
+it('drops only an applied, unambiguous genre from the keyword lookup', async () => {
+  const request = await understandSearchQuery(
+    'cozy animated movies',
+    mockMetadata('movie', 'animated movies', {
+      genre: '16',
+      genreWording: 'animated',
+    })
+  );
+  for (const filters of [{}, { genre: 16 }]) {
+    const intent = catalogSearchQuery(request, filters);
+    assert.equal(
+      catalogKeywordTopic(request.topic, intent.keywordGenreWording),
+      'cozy'
+    );
+  }
+  for (const intent of [
+    catalogSearchQuery(request, { genre: 18 }),
+    catalogSearchQuery(request, {}, { ignoreInferred: ['genre'] }),
+  ]) {
+    assert.equal(
+      catalogKeywordTopic(request.topic, intent.keywordGenreWording),
+      'cozy animated'
+    );
+  }
+  assert.equal(catalogKeywordTopic('animated', 'animated'), 'animated');
+  assert.equal(
+    catalogKeywordTopic('animated cats animated', 'animated'),
+    'animated cats animated'
+  );
+  assert.equal(
+    catalogKeywordTopic('quiet dramas without violent endings', 'dramas'),
+    'quiet without violent endings'
   );
 });

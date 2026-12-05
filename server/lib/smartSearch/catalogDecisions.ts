@@ -34,8 +34,7 @@ function titleEvidence(
 // Estimate the input size that fits the remaining time. Leave time for the
 // worker and template overhead, then trim evidence before dropping titles.
 const evidenceSizes = [
-  { synopsisLength: 80, tagCount: 4 },
-  { synopsisLength: 64, tagCount: 4 },
+  { synopsisLength: 64, tagCount: 3 },
   { synopsisLength: 52, tagCount: 3 },
   { synopsisLength: 40, tagCount: 2 },
 ];

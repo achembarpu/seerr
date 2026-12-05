@@ -13,6 +13,7 @@ export interface SearchQuery extends Pick<
   topic: string;
   format?: Exclude<QueryFormat, 'any'>;
   genreHint?: number;
+  genreWording?: string;
 }
 
 const formats = {
@@ -250,7 +251,13 @@ export async function understandSearchQuery(
       dates.releaseScope.confidence >= 0.58 &&
       requestedYears(dates.releasePeriod, dates.releaseKind)),
     ...(genreText && genre.confidence >= 0.78
-      ? { genreHint: Number(genre.choice) }
+      ? {
+          genreHint: Number(genre.choice),
+          // Only a complete phrase can be removed from keyword lookup.
+          genreWording: [...options.values()].find(
+            ({ text }) => text === genreText
+          )?.text,
+        }
       : {}),
   };
   const evidence = options.get(formatWord.choice);
