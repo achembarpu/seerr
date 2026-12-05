@@ -34,11 +34,12 @@ it('holds eligibility and scores constant when the decision model reorders a lis
     async decide(state, questions) {
       calls++;
       assert.equal(typeof state, 'string');
+      assert.match(String(state), /Format of every title: movie/);
       assert.match(
         String(state),
-        /r0: A \(movie\) \| Fishing boats head through rough waters\. \| fishing/
+        /r0: A \| Fishing boats head through rough waters\. \|/
       );
-      assert.match(String(state), /r1: B \(movie\).*\| fishing/);
+      assert.match(String(state), /r1: B .*\| fishing/);
       assert.deepEqual(Object.keys(questions.fit.criteria), ['r0', 'r1']);
       return {
         fit: {
@@ -152,7 +153,7 @@ it('shortens the evidence before skipping a rerank under a tighter deadline', as
     'stories about rescues at sea',
     candidates,
     undefined,
-    650
+    550
   );
   assert.equal(prompts.length, 2);
   assert.ok(prompts[1].length < prompts[0].length);

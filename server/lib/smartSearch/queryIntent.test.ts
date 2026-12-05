@@ -238,6 +238,18 @@ it('preserves genre wording within a format when the genre classification is unc
   );
 });
 
+it('omits language questions when no catalog language can match the request', async () => {
+  const mock = mockMetadata('movie', 'movies');
+  const result = await understandSearchQuery('stormy detective movies', {
+    async decideWithText(state, questions, signal) {
+      assert.equal(Object.hasOwn(questions, 'originalLanguage'), false);
+      assert.equal(Object.hasOwn(questions, 'languageScope'), false);
+      return mock.decideWithText(state, questions, signal);
+    },
+  });
+  assert.deepEqual(result, { topic: 'stormy detective', format: 'movie' });
+});
+
 it('grounds genre, language, and a decade in the same decision', async () => {
   const request = await understandSearchQuery(
     '90s Japanese animated movies',

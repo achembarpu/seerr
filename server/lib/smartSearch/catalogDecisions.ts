@@ -46,17 +46,20 @@ function rankingPrompt(
 ) {
   const maximumBytes = (milliseconds - 195) * 4.1;
   for (const { synopsisLength, tagCount } of evidenceSizes) {
+    const cards = matches.map(({ document, topics }) =>
+      titleEvidence(document, synopsisLength, tagCount, topics)
+    );
+    const firstFormat = cards[0]?.format;
+    const commonFormat = cards.every(({ format }) => format === firstFormat)
+      ? firstFormat
+      : undefined;
     const state = [
       `Request: ${query}`,
-      ...matches.map(({ document, topics }, index) => {
-        const { title, format, summary, tags } = titleEvidence(
-          document,
-          synopsisLength,
-          tagCount,
-          topics
-        );
-        return `r${index}: ${title} (${format}) | ${summary} | ${tags.join(', ')}`;
-      }),
+      ...(commonFormat ? [`Format of every title: ${commonFormat}`] : []),
+      ...cards.map(
+        ({ title, format, summary, tags }, index) =>
+          `r${index}: ${title}${commonFormat ? '' : ` (${format})`} | ${summary} | ${tags.join(', ')}`
+      ),
     ].join('\n');
     if (Buffer.byteLength(state) <= maximumBytes) return state;
   }

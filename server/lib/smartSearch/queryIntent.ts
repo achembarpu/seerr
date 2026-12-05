@@ -1,5 +1,10 @@
-import type { DecisionEngine, DecisionQuestion } from './decisionEngine';
+import type {
+  DecisionEngine,
+  DecisionQuestion,
+  DecisionTextQuestion,
+} from './decisionEngine';
 import {
+  hasLanguageWording,
   releaseYears,
   requestedLanguage,
   requestedYears,
@@ -168,6 +173,8 @@ export async function understandSearchQuery(
       },
     },
     shortWords: shortWording,
+  } as const;
+  const languageQuestions = {
     originalLanguage: {
       type: 'text',
       instructions:
@@ -212,15 +219,23 @@ export async function understandSearchQuery(
       criteria: releaseYears,
     },
   } as const;
+  const includeLanguage = hasLanguageWording(topic, locale);
+  const decide = <
+    Q extends Readonly<Record<string, DecisionQuestion | DecisionTextQuestion>>,
+  >(
+    base: Q
+  ) =>
+    includeLanguage
+      ? model.decideWithText(topic, { ...base, ...languageQuestions }, signal)
+      : model.decideWithText(topic, base, signal).then((answers) => ({
+          ...answers,
+          originalLanguage: undefined,
+          languageScope: undefined,
+        }));
   const dates = /[0-9]/u.test(topic.normalize('NFKC'))
-    ? await model.decideWithText(
-        topic,
-        { ...questions, ...yearQuestions },
-        signal
-      )
+    ? await decide({ ...questions, ...yearQuestions })
     : undefined;
-  const answers =
-    dates ?? (await model.decideWithText(topic, questions, signal));
+  const answers = dates ?? (await decide(questions));
   const {
     format,
     formatWord,
@@ -240,7 +255,9 @@ export async function understandSearchQuery(
       ? genreWords.text
       : null;
   const language =
-    languageScope.choice === 'required' && languageScope.confidence >= 0.52
+    originalLanguage &&
+    languageScope?.choice === 'required' &&
+    languageScope.confidence >= 0.52
       ? requestedLanguage(originalLanguage, locale)
       : undefined;
   const base: SearchQuery = {

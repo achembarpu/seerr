@@ -1,3 +1,4 @@
+import { LRUCache } from 'lru-cache';
 import type { DecisionAnswer, DecisionTextAnswer } from './decisionEngine';
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
@@ -28,22 +29,56 @@ const languages = [...alphabet]
       : [];
   });
 
+const languageAliases = new LRUCache<
+  string,
+  { code: string; names: string[] }[]
+>({
+  max: 16,
+});
+
+function aliasesFor(locale: string) {
+  const cached = languageAliases.get(locale);
+  if (cached) return cached;
+  const local = displayLanguages(locale);
+  const aliases = languages.map(({ code, name, endonym }) => ({
+    code,
+    names: [
+      ...new Set(
+        [name, endonym, local?.of(code)].flatMap((label) =>
+          label ? [normalized(label)] : []
+        )
+      ),
+    ],
+  }));
+  languageAliases.set(locale, aliases);
+  return aliases;
+}
+
+const wordParts = (text: string) =>
+  [...segmenter.segment(text)]
+    .filter((token) => token.isWordLike)
+    .map((token) => token.segment);
+
+/** An extracted span can only resolve to a language name present in the request. */
+export function hasLanguageWording(text: string, locale: string): boolean {
+  const raw = normalized(text);
+  const phrase = wordParts(raw).join(' ');
+  return aliasesFor(locale).some(({ names }) =>
+    names.some((name) => raw.includes(name) || phrase.includes(name))
+  );
+}
+
 export function requestedLanguage(
   { found, text }: DecisionTextAnswer,
   locale: string
 ): string | undefined {
   if (!text || found < 0.55) return;
-  const local = displayLanguages(locale);
-  const words = [...segmenter.segment(normalized(text))]
-    .filter((token) => token.isWordLike)
-    .map((token) => token.segment);
+  const words = wordParts(normalized(text));
   const phrase = words.join(' ');
   const matches = new Set<string>();
   const inflected = new Set<string>();
-  for (const { code, name, endonym } of languages) {
-    for (const label of [name, endonym, local?.of(code)]) {
-      if (!label) continue;
-      const term = normalized(label);
+  for (const { code, names } of aliasesFor(locale)) {
+    for (const term of names) {
       if (phrase === term || words.includes(term)) matches.add(code);
       // ICU generally names a language in the singular. Allow a short
       // inflection only inside a phrase the model identified as a filter.
