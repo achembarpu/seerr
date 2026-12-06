@@ -1034,13 +1034,34 @@ export class SmartStore {
     // index. Prefix expansion of common words can stall SQLite for minutes.
     const { clauses, values } = metadataConditions(filters);
     const match = "smart_fts MATCH ? AND smart_fts.rank MATCH 'bm25(3.0, 1.0)'";
-    // With a meaningful vote floor, preselect the small eligible ID set
-    // from the covering index. Broad FTS matches then avoid random lookups
-    // into full document rows just to reject them on metadata.
-    const useCover =
-      !filters.language &&
-      this.relatedMetadataAvailable &&
-      (filters.minVotes ?? 0) >= 100;
+    const shortReleaseRange =
+      !!filters.language &&
+      filters.yearFrom !== undefined &&
+      filters.yearTo !== undefined &&
+      filters.yearTo - filters.yearFrom < 10;
+    // Preselect a small eligible set through a metadata index. With a short
+    // release range, score only the eligible FTS matches instead of asking
+    // FTS5 to sort every posting before it applies the date filter.
+    const eligibleIndex = shortReleaseRange
+      ? 'smart_filters'
+      : !filters.language &&
+          this.relatedMetadataAvailable &&
+          (filters.minVotes ?? 0) >= 100
+        ? 'smart_related_metadata'
+        : undefined;
+    const eligibility = [
+      ...(shortReleaseRange && !filters.mediaType
+        ? [
+            // Constrain the first column of smart_filters so SQLite can seek
+            // to the requested language and years for each catalog format.
+            'd.mediaType IN (SELECT DISTINCT mediaType FROM smart_documents INDEXED BY smart_filters)',
+          ]
+        : []),
+      ...(eligibleIndex === 'smart_related_metadata'
+        ? [`d.voteCount >= ${minRelatedKeywordVotes}`]
+        : []),
+      ...clauses,
+    ];
     // Test language and vote eligibility using a small covering index before
     // reading document bodies. Unlike the vector table, this also includes
     // titles whose embeddings have not been generated yet.
@@ -1062,14 +1083,16 @@ export class SmartStore {
     // FTS ranking can be expensive for broad terms. Isolate it so it cannot
     // delay indexing or the dense search's document-version checks.
     const rows = await this.readSearchRows<{ document: string; rank: number }>(
-      useCover
+      eligibleIndex
         ? `WITH allowed AS MATERIALIZED (
-            SELECT d.id FROM smart_documents d INDEXED BY smart_related_metadata
-            WHERE d.voteCount >= ${minRelatedKeywordVotes} AND ${clauses.join(' AND ')}
+            SELECT d.id FROM smart_documents d INDEXED BY ${eligibleIndex}
+            WHERE ${eligibility.join(' AND ')}
           ), ranked AS MATERIALIZED (
-            SELECT smart_fts.rowid AS id, smart_fts.rank AS rank
+            SELECT smart_fts.rowid AS id,
+              ${shortReleaseRange ? 'bm25(smart_fts, 3.0, 1.0)' : 'smart_fts.rank'} AS rank
             FROM smart_fts CROSS JOIN allowed a ON a.id = smart_fts.rowid
-            WHERE ${match} ORDER BY smart_fts.rank LIMIT ?
+            WHERE ${shortReleaseRange ? 'smart_fts MATCH ?' : match}
+            ORDER BY ${shortReleaseRange ? 'rank, smart_fts.rowid' : 'smart_fts.rank'} LIMIT ?
           )
           SELECT d.document, r.rank FROM ranked r
           CROSS JOIN smart_documents d ON d.id = r.id
@@ -1086,7 +1109,7 @@ export class SmartStore {
             SELECT d.document, r.score AS rank FROM ranked r
             CROSS JOIN smart_documents d ON d.id = r.id
             ORDER BY r.score, r.id`,
-      useCover
+      eligibleIndex
         ? [...values, expression, limit]
         : [...languageValues, expression, ...values, limit],
       signal

@@ -1542,7 +1542,7 @@ export class SmartSearchService {
           ? await optional(
               (stage) => decisions.describe(query, stage, language),
               undefined,
-              850
+              firstQuery ? 950 : 850
             )
           : undefined;
       const originalTopic = searchTopic(query);
@@ -1698,12 +1698,13 @@ export class SmartSearchService {
       // visible time. Keep real tags and fit as much plot as it can process.
       const fitBudget =
         firstQuery && deadline !== undefined
-          ? semantic?.vector && semantic.dense === undefined
-            ? 510
-            : Math.max(
-                510,
-                Math.min(630, prepared.expiresAt - performance.now())
+          ? Math.max(
+              340,
+              Math.min(
+                semantic?.vector && semantic.dense === undefined ? 510 : 630,
+                prepared.expiresAt - performance.now()
               )
+            )
           : 1100;
       const ranked =
         decisions && ordered.length

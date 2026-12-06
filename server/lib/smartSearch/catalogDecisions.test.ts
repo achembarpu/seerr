@@ -107,15 +107,16 @@ it('can promote the seventeenth candidate without reranking the whole list', asy
   assert.deepEqual(ranked.slice(18), candidates.slice(18));
 });
 
-it('shortens the evidence before skipping a rerank under a tighter deadline', async () => {
+it('shortens evidence and then candidate count as the rerank budget shrinks', async () => {
   const candidates = Array.from({ length: 16 }, (_, index) => {
     const candidate = match(`Fishing Story ${index}`, 0.6 - index * 0.001);
     candidate.document.overview = candidate.document.overview.repeat(12);
-    candidate.document.keywords = ['boats', 'water', 'rescue', 'fish', 'rain'];
+    candidate.document.keywords = ['boats', 'water', 'rescue', 'short film'];
+    if (index % 2 === 0) candidate.document.runtime = 20;
     candidate.topics = ['rescue'];
     return candidate;
   });
-  const prompts: string[] = [];
+  const prompts: { text: string; titles: number }[] = [];
   const decisions = new CatalogDecisions({
     available: true,
     stop() {},
@@ -123,12 +124,12 @@ it('shortens the evidence before skipping a rerank under a tighter deadline', as
       throw new Error('Unexpected interpretation');
     },
     async decide(state, questions) {
-      assert.equal(
-        Object.keys(questions.fit.criteria).length,
-        candidates.length
-      );
       assert.match(String(state), /rescue, boats/);
-      prompts.push(String(state));
+      assert.match(String(state), /Format of every title: short film/);
+      prompts.push({
+        text: String(state),
+        titles: Object.keys(questions.fit.criteria).length,
+      });
       return {
         fit: {
           choice: 'r0',
@@ -153,10 +154,20 @@ it('shortens the evidence before skipping a rerank under a tighter deadline', as
     'stories about rescues at sea',
     candidates,
     undefined,
-    550
+    500
   );
   assert.equal(prompts.length, 2);
-  assert.ok(prompts[1].length < prompts[0].length);
+  assert.equal(prompts[0].titles, candidates.length);
+  assert.equal(prompts[1].titles, candidates.length);
+  assert.ok(prompts[1].text.length < prompts[0].text.length);
+  await decisions.rerank(
+    'stories about rescues at sea',
+    candidates,
+    undefined,
+    360
+  );
+  assert.equal(prompts.length, 3);
+  assert.ok(prompts[2].titles < candidates.length);
   assert.equal(
     await decisions.rerank(
       'stories about rescues at sea',
@@ -166,5 +177,5 @@ it('shortens the evidence before skipping a rerank under a tighter deadline', as
     ),
     candidates
   );
-  assert.equal(prompts.length, 2);
+  assert.equal(prompts.length, 3);
 });

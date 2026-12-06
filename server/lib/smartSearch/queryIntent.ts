@@ -5,6 +5,7 @@ import type {
 } from './decisionEngine';
 import {
   hasLanguageWording,
+  hasYearWording,
   releaseYears,
   requestedLanguage,
   requestedYears,
@@ -232,7 +233,7 @@ export async function understandSearchQuery(
           originalLanguage: undefined,
           languageScope: undefined,
         }));
-  const dates = /[0-9]/u.test(topic.normalize('NFKC'))
+  const dates = hasYearWording(topic)
     ? await decide({ ...questions, ...yearQuestions })
     : undefined;
   const answers = dates ?? (await decide(questions));
@@ -265,7 +266,12 @@ export async function understandSearchQuery(
     ...(language && { originalLanguage: language }),
     ...(dates &&
       dates.releaseScope.choice === 'release' &&
-      dates.releaseScope.confidence >= 0.58 &&
+      // A clear span and release period can corroborate an otherwise
+      // borderline scope. Setting and title answers still abstain.
+      (dates.releaseScope.confidence >= 0.58 ||
+        (dates.releaseScope.confidence >= 0.5 &&
+          dates.releasePeriod.found >= 0.9 &&
+          dates.releaseKind.confidence >= 0.8)) &&
       requestedYears(dates.releasePeriod, dates.releaseKind)),
     ...(genreText && genre.confidence >= 0.78
       ? {

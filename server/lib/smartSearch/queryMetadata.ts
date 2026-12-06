@@ -106,16 +106,27 @@ export const releaseYears = {
   since: 'Released in a year or later.',
 };
 
+const releaseNumbers = (text: string) =>
+  text.normalize('NFKC').match(/[0-9]+/g) ?? [];
+
+const isYear = (year: number) =>
+  Number.isInteger(year) && year >= 1870 && year <= 2200;
+
+export function hasYearWording(text: string): boolean {
+  return releaseNumbers(text).some((number) => {
+    const year = Number(number);
+    return isYear(year) || (number.length === 2 && year % 10 === 0);
+  });
+}
+
 export function requestedYears(
   { found, text }: DecisionTextAnswer,
   { choice, confidence }: DecisionAnswer,
   currentYear = new Date().getUTCFullYear()
 ): { yearFrom?: number; yearTo?: number } {
   if (!text || found < 0.78 || confidence < 0.45) return {};
-  const numbers = text.normalize('NFKC').match(/[0-9]+/g) ?? [];
+  const numbers = releaseNumbers(text);
   const [first, second] = numbers.map(Number);
-  const isYear = (year: number) =>
-    Number.isInteger(year) && year >= 1870 && year <= 2200;
 
   if (choice === 'range' && numbers.length === 2) {
     return isYear(first) && isYear(second) && first <= second

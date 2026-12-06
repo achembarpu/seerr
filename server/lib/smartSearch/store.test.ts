@@ -958,6 +958,7 @@ it('finds language-filtered text matches even when a title has no embedding', as
           originalLanguage: 'ko',
           overview: 'A murder mystery',
           voteCount: 5,
+          year: 2010,
         }),
         vector,
       },
@@ -973,6 +974,15 @@ it('finds language-filtered text matches even when a title has no embedding', as
           originalLanguage: 'ko',
           overview: 'A murder mystery',
           genreIds: [35],
+        }),
+        vector,
+      },
+      {
+        document: doc('5', {
+          mediaType: 'tv',
+          originalLanguage: 'ko',
+          overview: 'A murder mystery',
+          year: 2019,
         }),
         vector,
       },
@@ -1001,7 +1011,7 @@ it('finds language-filtered text matches even when a title has no embedding', as
       results.map(({ document }) => document.sourceId);
     assert.deepEqual(
       ids(await store.searchLexical('murder', { language: 'ko' })),
-      ['1', '2', '4']
+      ['1', '2', '4', '5']
     );
     assert.deepEqual(
       ids(
@@ -1011,7 +1021,7 @@ it('finds language-filtered text matches even when a title has no embedding', as
           genre: 12,
         })
       ),
-      ['1']
+      ['1', '5']
     );
     const eligible = plan.findIndex((detail) =>
       detail.includes('SEARCH eligible')
@@ -1028,6 +1038,31 @@ it('finds language-filtered text matches even when a title has no embedding', as
       ),
       ['3']
     );
+    assert.deepEqual(
+      ids(
+        await store.searchLexical('murder', {
+          language: 'ko',
+          mediaType: 'movie',
+          yearFrom: 2018,
+          yearTo: 2022,
+          genre: 12,
+        })
+      ),
+      ['1']
+    );
+    assert.ok(plan.some((detail) => detail.includes('smart_filters')));
+    assert.deepEqual(
+      ids(
+        await store.searchLexical('murder', {
+          language: 'ko',
+          yearFrom: 2018,
+          yearTo: 2022,
+          genre: 12,
+        })
+      ),
+      ['1', '5']
+    );
+    assert.ok(plan.some((detail) => detail.includes('smart_filters')));
   } finally {
     await store.close();
   }

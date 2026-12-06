@@ -20,6 +20,7 @@ function mockMetadata(
     year,
     yearKind = 'none',
     yearScope = 'none',
+    yearScopeConfidence = 0.9,
   }: {
     genre?: string;
     genreWording?: string;
@@ -33,6 +34,7 @@ function mockMetadata(
     year?: string;
     yearKind?: string;
     yearScope?: string;
+    yearScopeConfidence?: number;
   } = {}
 ): Pick<DecisionEngine, 'decideWithText'> {
   const probabilities = (
@@ -108,6 +110,9 @@ function mockMetadata(
               ...choice(question.criteria, pick),
               ...(field === 'genre' ? { confidence: genreConfidence } : {}),
               ...(field === 'format' ? { confidence: formatConfidence } : {}),
+              ...(field === 'releaseScope'
+                ? { confidence: yearScopeConfidence }
+                : {}),
               ...(field === 'formatWord'
                 ? { confidence: formatWordConfidence }
                 : {}),
@@ -250,6 +255,17 @@ it('omits language questions when no catalog language can match the request', as
   assert.deepEqual(result, { topic: 'stormy detective', format: 'movie' });
 });
 
+it('omits release questions for a number outside supported release periods', async () => {
+  const mock = mockMetadata('any', '');
+  const result = await understandSearchQuery('3 Body Problem', {
+    async decideWithText(state, questions, signal) {
+      assert.equal(Object.hasOwn(questions, 'releaseScope'), false);
+      return mock.decideWithText(state, questions, signal);
+    },
+  });
+  assert.deepEqual(result, { topic: '3 Body Problem' });
+});
+
 it('grounds genre, language, and a decade in the same decision', async () => {
   const request = await understandSearchQuery(
     '90s Japanese animated movies',
@@ -261,6 +277,7 @@ it('grounds genre, language, and a decade in the same decision', async () => {
       year: '90s',
       yearKind: 'decade',
       yearScope: 'release',
+      yearScopeConfidence: 0.545,
     })
   );
   assert.deepEqual(request, {

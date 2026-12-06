@@ -1,4 +1,5 @@
 import { LRUCache } from 'lru-cache';
+import { isShortFilm } from './catalogSearch';
 import type { DecisionEngine } from './decisionEngine';
 import {
   searchTopic,
@@ -19,12 +20,7 @@ function titleEvidence(
   const matching = topics.filter((topic) => tags.has(topic));
   return {
     title: document.title,
-    format:
-      document.mediaType === 'movie' &&
-      document.runtime &&
-      document.runtime <= 40
-        ? 'short film'
-        : document.mediaType,
+    format: isShortFilm(document) ? 'short film' : document.mediaType,
     summary: Array.from(
       plotOnly
         ? document.overview.replace(/\s+/gu, ' ').trim()
@@ -39,8 +35,6 @@ function titleEvidence(
 // Estimate the input size that fits the remaining time. Leave time for the
 // worker and template overhead, then trim evidence before dropping titles.
 const evidenceSizes = [
-  { synopsisLength: 64, tagCount: 3 },
-  { synopsisLength: 52, tagCount: 3 },
   { synopsisLength: 40, tagCount: 2 },
   { synopsisLength: 28, tagCount: 2, plotOnly: true },
 ];
@@ -144,14 +138,16 @@ export class CatalogDecisions {
       return matches;
     try {
       signal?.throwIfAborted();
-      const base = matches.slice(0, 16);
-      const wider = matches.slice(0, 18);
-      const widerPrompt =
-        wider.length > base.length
-          ? rankingPrompt(query, wider, milliseconds)
-          : undefined;
-      const shortlist = widerPrompt ? wider : base;
-      const state = widerPrompt ?? rankingPrompt(query, base, milliseconds);
+      const sizes = new Set(
+        [18, 16, 12, 10, 8, 6].map((size) => Math.min(size, matches.length))
+      );
+      let shortlist: SmartMatch[] = [];
+      let state: string | undefined;
+      for (const size of sizes) {
+        shortlist = matches.slice(0, size);
+        state = rankingPrompt(query, shortlist, milliseconds);
+        if (state) break;
+      }
       if (!state) return matches;
       let adjustments = this.fits.get(state);
       if (!adjustments) {
