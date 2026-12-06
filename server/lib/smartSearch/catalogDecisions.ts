@@ -12,7 +12,8 @@ function titleEvidence(
   document: SmartDocument,
   synopsisLength: number,
   tagCount: number,
-  topics: readonly string[] = []
+  topics: readonly string[] = [],
+  plotOnly = false
 ) {
   const tags = new Set(document.keywords);
   const matching = topics.filter((topic) => tags.has(topic));
@@ -24,7 +25,11 @@ function titleEvidence(
       document.runtime <= 40
         ? 'short film'
         : document.mediaType,
-    summary: Array.from(documentText(document))
+    summary: Array.from(
+      plotOnly
+        ? document.overview.replace(/\s+/gu, ' ').trim()
+        : documentText(document)
+    )
       .slice(0, synopsisLength)
       .join(''),
     tags: [...new Set([...matching, ...tags])].slice(0, tagCount),
@@ -37,6 +42,7 @@ const evidenceSizes = [
   { synopsisLength: 64, tagCount: 3 },
   { synopsisLength: 52, tagCount: 3 },
   { synopsisLength: 40, tagCount: 2 },
+  { synopsisLength: 28, tagCount: 2, plotOnly: true },
 ];
 
 function rankingPrompt(
@@ -45,9 +51,9 @@ function rankingPrompt(
   milliseconds: number
 ) {
   const maximumBytes = (milliseconds - 195) * 4.1;
-  for (const { synopsisLength, tagCount } of evidenceSizes) {
+  for (const { synopsisLength, tagCount, plotOnly } of evidenceSizes) {
     const cards = matches.map(({ document, topics }) =>
-      titleEvidence(document, synopsisLength, tagCount, topics)
+      titleEvidence(document, synopsisLength, tagCount, topics, plotOnly)
     );
     const firstFormat = cards[0]?.format;
     const commonFormat = cards.every(({ format }) => format === firstFormat)

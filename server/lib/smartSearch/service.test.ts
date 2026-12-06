@@ -290,6 +290,7 @@ it('signals readiness once both models have started even while pages are warming
   let finishEmbedding!: () => void;
   let finishDecision!: () => void;
   let decisionReady = false;
+  const interpreted: [string, string | undefined][] = [];
   let pageRead: AbortSignal | undefined;
   const embedding = new Promise<void>((resolve) => (finishEmbedding = resolve));
   const decision = new Promise<void>((resolve) => (finishDecision = resolve));
@@ -335,7 +336,8 @@ it('signals readiness once both models have started even while pages are warming
         await decision;
         decisionReady = true;
       },
-      async describe() {
+      async describe(query, _signal, language) {
+        interpreted.push([query, language]);
         return undefined;
       },
       async rerank(_query, matches) {
@@ -347,8 +349,10 @@ it('signals readiness once both models have started even while pages are warming
   try {
     assert.equal(service.searchNeedsWarmup(), true);
     const pending = service.warmUp();
-    assert.equal(service.warmUp(), pending);
-    await waitFor(() => pageRead !== undefined);
+    assert.equal(service.warmUp(document.title, 'fr'), pending);
+    assert.equal(service.warmUp(document.title, 'fr'), pending);
+    await waitFor(() => pageRead !== undefined && interpreted.length > 0);
+    assert.deepEqual(interpreted, [[document.title, 'fr']]);
     finishEmbedding();
     await embedding;
     assert.equal(service.searchNeedsWarmup(), true);

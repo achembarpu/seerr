@@ -220,8 +220,9 @@ searchRoutes.get(
         enabled: status.enabled,
         ready: status.count > 0,
       });
+    const language = (req.query.language as string) ?? req.locale;
     if (smartSearch.searchNeedsWarmup()) {
-      void smartSearch.warmUp();
+      void smartSearch.warmUp(query.slice(0, 500), language);
       return res.set('Cache-Control', 'no-store').status(202).json({
         enabled: true,
         warming: true,
@@ -230,7 +231,7 @@ searchRoutes.get(
     const { matches, inferredFilters } = await smartSearch.search(
       query.slice(0, 500),
       smartFilters(req.query),
-      (req.query.language as string) ?? req.locale,
+      language,
       signal,
       {
         ignoreInferred: (typeof req.query.ignoreInferred === 'string'

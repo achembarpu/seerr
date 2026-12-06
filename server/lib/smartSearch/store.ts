@@ -518,7 +518,6 @@ export class SmartStore {
       'CREATE INDEX IF NOT EXISTS smart_original_language ON smart_documents(language)'
     );
     await this.installVectorTable();
-    await this.compactDatabase();
     // These indexes contain metadata and row IDs only; vectors remain stored
     // exactly once in smart_vectors.
     await this.run(
@@ -534,6 +533,7 @@ export class SmartStore {
       'CREATE TABLE IF NOT EXISTS smart_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)'
     );
     await this.installDocumentCount();
+    await this.compactDatabase();
     await this.run(
       'CREATE TABLE IF NOT EXISTS smart_neighbor_changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id INTEGER NOT NULL)'
     );
@@ -724,7 +724,15 @@ export class SmartStore {
     const [{ page_size }] = await this.all<{ page_size: number }>(
       'PRAGMA page_size'
     );
-    if (page_size === 32768) return;
+    // Legacy databases can have interleaved vector, document and FTS pages
+    // even when their page size is already correct. Repack large native
+    // catalogs once, after seeding the inexpensive catalog size.
+    const packVectors =
+      process.platform === 'darwin' &&
+      !!this.vectorExtension &&
+      (await this.count()) >= parallelSearchMinDocuments &&
+      !(await this.getState('packedVectorLayout'));
+    if (page_size === 32768 && !packVectors) return;
     const [{ journal_mode }] = await this.all<{ journal_mode: string }>(
       'PRAGMA journal_mode=DELETE'
     );
@@ -733,6 +741,7 @@ export class SmartStore {
     try {
       await this.run('PRAGMA page_size=32768');
       await this.run('VACUUM');
+      if (packVectors) await this.setState('packedVectorLayout', '1');
     } finally {
       await this.all('PRAGMA journal_mode=WAL');
     }

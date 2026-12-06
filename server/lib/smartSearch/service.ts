@@ -243,6 +243,12 @@ export class SmartSearchService {
   private warming?: Promise<void>;
   private warmupRetryAt = 0;
   private warmPageReader?: AbortController;
+  private warmSearch?: {
+    query: string;
+    language: string;
+    expiresAt: number;
+    controller: AbortController;
+  };
   private runtimeController = new AbortController();
   private cursor?: Cursor;
   private popularCursor?: {
@@ -665,8 +671,11 @@ export class SmartSearchService {
     );
   }
 
-  warmUp(): Promise<void> {
-    if (this.warming) return this.warming;
+  warmUp(query?: string, language = 'en'): Promise<void> {
+    if (this.warming) {
+      if (query) this.prepareWarmSearch(query, language);
+      return this.warming;
+    }
     if (!this.searchNeedsWarmup()) return Promise.resolve();
     const signal = this.runtimeController.signal;
     const opening = this.open();
@@ -700,7 +709,42 @@ export class SmartSearchService {
         if (!signal.aborted) this.unloadWhenIdle();
         this.warming = undefined;
       });
+    if (query) this.prepareWarmSearch(query, language);
     return this.warming;
+  }
+
+  private prepareWarmSearch(query: string, language: string): void {
+    const decisions = this.decisions;
+    if (!decisions?.available) return;
+    const previous = this.warmSearch;
+    const now = performance.now();
+    if (
+      previous?.query === query &&
+      previous.language === language &&
+      previous.expiresAt > now
+    )
+      return;
+    previous?.controller.abort();
+    const controller = new AbortController();
+    this.warmSearch = { query, language, expiresAt: now + 2000, controller };
+    const runtime = this.runtimeController.signal;
+    if (runtime.aborted) return;
+    const stop = () => controller.abort(runtime.reason);
+    runtime.addEventListener('abort', stop, { once: true });
+    const timer = setTimeout(stop, 2000);
+    timer.unref();
+    // Once there is a catalog, d1 can start interpreting while the
+    // embedding model and tag snapshot finish loading.
+    void Promise.resolve(this.catalogInitialized ?? this.count)
+      .then(async (count) => {
+        if (count && !controller.signal.aborted)
+          await decisions.describe(query, controller.signal, language);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        clearTimeout(timer);
+        runtime.removeEventListener('abort', stop);
+      });
   }
 
   private readWarmPages(store: SmartStore, signal: AbortSignal): void {
@@ -1442,6 +1486,13 @@ export class SmartSearchService {
     signal?.throwIfAborted();
     if (!this.enabled()) return { matches: [] };
     this.warmPageReader?.abort();
+    const prepared = this.warmSearch;
+    this.warmSearch = undefined;
+    const firstQuery =
+      prepared?.query === query &&
+      prepared.language === (language ?? 'en') &&
+      prepared.expiresAt > performance.now();
+    if (!firstQuery) prepared?.controller.abort();
     this.prepareSearchKeywords();
     const store = await this.open().catch(() => undefined);
     const optional = async <T>(
@@ -1521,14 +1572,18 @@ export class SmartSearchService {
       })();
       // Preserve completed retrieval sources if a cold scan is slow.
       const retrieve = (
-        work: (stage?: AbortSignal) => Promise<SmartMatch[]>
+        work: (stage?: AbortSignal) => Promise<SmartMatch[]>,
+        rerankReserve = 0
       ) => {
         const reserve =
           deadline === undefined
             ? 220
-            : Math.min(
-                220,
-                Math.max(0, Math.floor((deadline - performance.now()) / 2))
+            : Math.max(
+                rerankReserve,
+                Math.min(
+                  220,
+                  Math.max(0, Math.floor((deadline - performance.now()) / 2))
+                )
               );
         return optional(work, undefined, 850, reserve).catch(() => undefined);
       };
@@ -1555,8 +1610,9 @@ export class SmartSearchService {
         .then(async ([vector]) => {
           if (!store || !vector) return { vector, dense: [], tagNeighbors: [] };
           const [dense, tagNeighbors] = await Promise.all([
-            retrieve((stage) =>
-              this.searchDense(vector, constraints, 1024, stage)
+            retrieve(
+              (stage) => this.searchDense(vector, constraints, 1024, stage),
+              firstQuery && decisions?.available ? 940 : 0
             ),
             tagIndex
               ? retrieve(async (stage) => {
@@ -1638,11 +1694,27 @@ export class SmartSearchService {
         store,
         signal
       );
+      // A query submitted during warmup has already spent part of its
+      // visible time. Keep real tags and fit as much plot as it can process.
+      const fitBudget =
+        firstQuery && deadline !== undefined
+          ? semantic?.vector && semantic.dense === undefined
+            ? 510
+            : Math.max(
+                510,
+                Math.min(630, prepared.expiresAt - performance.now())
+              )
+          : 1100;
       const ranked =
         decisions && ordered.length
           ? await optional(
               (stage, milliseconds) =>
-                decisions.rerank(topic, ordered, stage, milliseconds),
+                decisions.rerank(
+                  topic,
+                  ordered,
+                  stage,
+                  Math.min(milliseconds, fitBudget)
+                ),
               ordered,
               1_100
             )
