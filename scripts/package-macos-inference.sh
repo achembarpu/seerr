@@ -24,6 +24,11 @@ pnpm build:server
 mkdir -p "$work/runtime" "$work/app/dist/lib" "$work/app/dist/utils"
 ditto "$resources/runtime/decision" "$work/runtime/decision"
 cp "$resources/runtime/"{node,llama-server} "$work/runtime/"
+# The worker disables runtime bytecode writes. Compile the pinned imports
+# before archiving so a fresh LaunchDaemon can reuse them from its read-only tree.
+decision_python="$work/runtime/decision/python"
+site="$decision_python/lib/python3.12/site-packages"
+"$decision_python/bin/python3.12" -IB -m compileall -q -j 4 -s "$site" "$site"
 cp dist/smartSearchInference.js "$work/app/dist/"
 cp dist/utils/appDataVolume.js "$work/app/dist/utils/"
 mkdir "$work/app/dist/lib/smartSearch"
