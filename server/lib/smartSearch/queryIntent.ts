@@ -283,34 +283,35 @@ export async function understandSearchQuery(
         }
       : {}),
   };
-  const evidence = options.get(formatWord.choice);
-  if (
-    format.choice === 'any' ||
-    !evidence ||
-    formatWord.confidence < 0.25 ||
-    formatWord.confidence <= 1.1 * formatWord.probabilities.none
-  )
-    return base;
-
+  const phrase = options.get(formatWord.choice);
+  const evidence =
+    formatWord.confidence >= 0.25 &&
+    formatWord.confidence > 1.1 * formatWord.probabilities.none
+      ? phrase
+      : undefined;
+  // A requested duration can be stated separately from the format phrase.
+  // Keep the topic intact when the two strong reads confirm shorts but the
+  // wording choice is too uncertain to remove from the search.
+  const duration = shortWords.found >= 0.78 ? shortWords.text : null;
+  if (duration) {
+    if (format.choice !== 'short' || format.confidence < 0.6) return base;
+    if (
+      evidence &&
+      (evidence.text.includes(duration) || duration.includes(evidence.text))
+    )
+      return {
+        ...base,
+        format: 'short',
+        topic: topicalWording(topic, evidence, genreText),
+      };
+    return format.confidence >= 0.85 && shortWords.found >= 0.9
+      ? { ...base, format: 'short' }
+      : base;
+  }
+  if (format.choice === 'any' || !evidence) return base;
   const { any, movie, tv } = format.probabilities;
   const kind = movie >= tv ? 'movie' : 'tv';
   const confidence = format.probabilities[kind];
-  // The format classifier can confuse animation or tone with short duration.
-  // Use a separate literal reading in the same model call to verify shorts.
-  const duration = shortWords.found >= 0.78 ? shortWords.text : null;
-  if (duration) {
-    if (
-      format.choice !== 'short' ||
-      format.confidence < 0.6 ||
-      (!evidence.text.includes(duration) && !duration.includes(evidence.text))
-    )
-      return base;
-    return {
-      ...base,
-      format: 'short',
-      topic: topicalWording(topic, evidence, genreText),
-    };
-  }
   if (
     confidence < 0.28 ||
     confidence < 1.15 * Math.max(any, Math.min(movie, tv))

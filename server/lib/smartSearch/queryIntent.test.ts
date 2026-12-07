@@ -199,6 +199,31 @@ it('allows shorts when a literal duration reading supports the chosen phrase', a
   );
 });
 
+it('recognizes explicit shorts when the duration appears separately', async () => {
+  const query = 'short animated films about helping a friend, under 20 minutes';
+  assert.deepEqual(
+    await understandSearchQuery(
+      query,
+      mockMetadata('short', 'short animated', {
+        formatWordConfidence: 0.18,
+        shortWording: 'under 20 minutes',
+      })
+    ),
+    { topic: query, format: 'short' }
+  );
+  assert.deepEqual(
+    await understandSearchQuery(
+      query,
+      mockMetadata('short', 'short animated', {
+        formatConfidence: 0.7,
+        formatWordConfidence: 0.18,
+        shortWording: 'under 20 minutes',
+      })
+    ),
+    { topic: query }
+  );
+});
+
 it('leaves both formats eligible when the model finds an alternative', async () => {
   const query = 'Either a movie or a series about chefs';
   assert.deepEqual(
