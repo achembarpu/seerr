@@ -39,13 +39,20 @@ const evidenceSizes = [
   { synopsisLength: 28, tagCount: 2, plotOnly: true },
 ];
 
+const briefEvidenceSizes = [
+  ...evidenceSizes,
+  { synopsisLength: 0, tagCount: 2, plotOnly: true },
+  { synopsisLength: 0, tagCount: 1, plotOnly: true },
+];
+
 function rankingPrompt(
   query: string,
   matches: SmartMatch[],
   milliseconds: number
 ) {
   const maximumBytes = (milliseconds - 195) * 4.1;
-  for (const { synopsisLength, tagCount, plotOnly } of evidenceSizes) {
+  const sizes = milliseconds <= 370 ? briefEvidenceSizes : evidenceSizes;
+  for (const { synopsisLength, tagCount, plotOnly } of sizes) {
     const cards = matches.map(({ document, topics }) =>
       titleEvidence(document, synopsisLength, tagCount, topics, plotOnly)
     );
@@ -58,7 +65,7 @@ function rankingPrompt(
       ...(commonFormat ? [`Format of every title: ${commonFormat}`] : []),
       ...cards.map(
         ({ title, format, summary, tags }, index) =>
-          `r${index}: ${title}${commonFormat ? '' : ` (${format})`} | ${summary} | ${tags.join(', ')}`
+          `r${index}: ${title}${commonFormat ? '' : ` (${format})`}${summary ? ` | ${summary}` : ''} | ${tags.join(', ')}`
       ),
     ].join('\n');
     if (Buffer.byteLength(state) <= maximumBytes) return state;
@@ -149,7 +156,12 @@ export class CatalogDecisions {
         if (state) break;
       }
       if (!state) return matches;
-      let adjustments = this.fits.get(state);
+      const instructions =
+        milliseconds <= 370
+          ? 'Which title best matches the complete request? Consider tone, story, genre, format and verified tags.'
+          : "Which listed title best fits the viewer's whole request? Use its synopsis and actual tags. Consider tone, plot, genre and format. A single shared word is weak evidence.";
+      const cacheKey = `${instructions}\n${state}`;
+      let adjustments = this.fits.get(cacheKey);
       if (!adjustments) {
         const ids = shortlist.map((_, index) => `r${index}`);
         const { fit } = await this.engine.decide(
@@ -157,8 +169,7 @@ export class CatalogDecisions {
           {
             fit: {
               type: 'choice',
-              instructions:
-                "Which listed title best fits the viewer's whole request? Use its synopsis and actual tags. Consider tone, plot, genre and format. A single shared word is weak evidence.",
+              instructions,
               criteria: Object.fromEntries(ids.map((id) => [id, ''])),
             },
           },
@@ -175,7 +186,7 @@ export class CatalogDecisions {
         const best = Math.max(...scores);
         if (!best) return matches;
         adjustments = scores.map((score) => 0.12 * Math.sqrt(score / best));
-        this.fits.set(state, adjustments);
+        this.fits.set(cacheKey, adjustments);
       }
       const head = shortlist.map((match, index) => ({
         match,
