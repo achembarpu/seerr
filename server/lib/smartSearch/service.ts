@@ -1570,10 +1570,16 @@ export class SmartSearchService {
         );
         return vectors.map(quantize);
       })();
-      // Preserve completed retrieval sources if a cold scan is slow.
+      // Leave space for a useful rerank on the first cold query. Keep
+      // completed sources when a slower FTS or vector lookup runs out of time.
+      const coldRetrievalMaximum =
+        firstQuery && decisions?.available
+          ? Math.max(115, prepared.expiresAt - performance.now() - 420)
+          : 850;
       const retrieve = (
         work: (stage?: AbortSignal) => Promise<SmartMatch[]>,
-        rerankReserve = 0
+        rerankReserve = 0,
+        maximum = 850
       ) => {
         const reserve =
           deadline === undefined
@@ -1585,18 +1591,25 @@ export class SmartSearchService {
                   Math.max(0, Math.floor((deadline - performance.now()) / 2))
                 )
               );
-        return optional(work, undefined, 850, reserve).catch(() => undefined);
+        return optional(work, undefined, Math.min(850, maximum), reserve).catch(
+          () => undefined
+        );
       };
       const constraints = intent.filters;
       const localText = Promise.all([
         store
-          ? retrieve((stage) =>
-              store.searchLexical(topic, constraints, 100, stage)
+          ? retrieve(
+              (stage) => store.searchLexical(topic, constraints, 100, stage),
+              0,
+              coldRetrievalMaximum
             )
           : [],
         store
-          ? retrieve((stage) =>
-              store.searchKeywords(keywordTopic, constraints, 100, stage)
+          ? retrieve(
+              (stage) =>
+                store.searchKeywords(keywordTopic, constraints, 100, stage),
+              0,
+              coldRetrievalMaximum
             )
           : [],
         store && intent.wantsShorts
@@ -1612,7 +1625,8 @@ export class SmartSearchService {
           const [dense, tagNeighbors] = await Promise.all([
             retrieve(
               (stage) => this.searchDense(vector, constraints, 1024, stage),
-              firstQuery && decisions?.available ? 940 : 0
+              firstQuery && decisions?.available ? 940 : 0,
+              coldRetrievalMaximum
             ),
             tagIndex
               ? retrieve(async (stage) => {
@@ -1699,7 +1713,7 @@ export class SmartSearchService {
       const fitBudget =
         firstQuery && deadline !== undefined
           ? Math.max(
-              340,
+              310,
               Math.min(
                 semantic?.vector && semantic.dense === undefined ? 510 : 630,
                 prepared.expiresAt - performance.now()

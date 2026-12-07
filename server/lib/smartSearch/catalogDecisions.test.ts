@@ -167,7 +167,7 @@ it('shortens evidence and then candidate count as the rerank budget shrinks', as
     360
   );
   assert.equal(prompts.length, 3);
-  assert.ok(prompts[2].titles < candidates.length);
+  assert.ok(prompts[2].text.length < prompts[1].text.length);
   assert.equal(
     await decisions.rerank(
       'stories about rescues at sea',
@@ -178,4 +178,41 @@ it('shortens evidence and then candidate count as the rerank budget shrinks', as
     candidates
   );
   assert.equal(prompts.length, 3);
+});
+
+it('keeps catalog tags in the smallest rerank budget', async () => {
+  const candidates = Array.from({ length: 10 }, (_, index) =>
+    match(`Fishing Story ${index}`, 0.6 - index * 0.001)
+  );
+  let prompt: string | undefined;
+  const decisions = new CatalogDecisions({
+    available: true,
+    stop() {},
+    async decideWithText() {
+      throw new Error('Unexpected interpretation');
+    },
+    async decide(state, questions) {
+      prompt = String(state);
+      return {
+        fit: {
+          choice: 'r0',
+          confidence: 1,
+          probabilities: Object.fromEntries(
+            Object.keys(questions.fit.criteria).map((id) => [
+              id,
+              id === 'r0' ? 1 : 0,
+            ])
+          ),
+        },
+      };
+    },
+  });
+  await decisions.rerank(
+    'stories about rescues at sea',
+    candidates,
+    undefined,
+    310
+  );
+  assert.match(prompt ?? '', /r0: Fishing Story 0 \| fishing/);
+  assert.doesNotMatch(prompt ?? '', /rough waters/);
 });
