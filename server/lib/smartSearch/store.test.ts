@@ -91,6 +91,63 @@ it('tracks local and external document changes without invalidating on local lex
   }
 });
 
+it('filters and ranks text matches for a document without a vector', async () => {
+  const store = new SmartStore(':memory:');
+  try {
+    await store.initialize();
+    const document = doc('79', {
+      title: 'The Floating Lighthouse',
+      overview: 'A lighthouse drifts into the open sea.',
+      keywords: ['lighthouse'],
+      mediaType: 'movie',
+      genreIds: [14],
+    });
+    const internal = store as unknown as VersionTestInternals;
+    await internal.run(
+      `INSERT INTO smart_documents
+        (source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, document)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        document.source,
+        document.sourceId,
+        document.mediaType,
+        document.originalLanguage,
+        document.year,
+        document.voteAverage,
+        document.voteCount,
+        JSON.stringify(document.genreIds),
+        documentHash(document),
+        JSON.stringify(document),
+      ]
+    );
+    assert.equal(
+      await store.find('tmdb', 'movie', document.sourceId),
+      undefined
+    );
+    const filters = { mediaType: 'movie' as const, genre: 14, minVotes: 10 };
+    assert.deepEqual(
+      (await store.searchLexical('lighthouse', filters)).map(
+        ({ document }) => document.sourceId
+      ),
+      [document.sourceId]
+    );
+    assert.deepEqual(
+      (await store.searchKeywords('lighthouse', filters)).map(
+        ({ document }) => document.sourceId
+      ),
+      [document.sourceId]
+    );
+    await internal.run(
+      'UPDATE smart_documents SET genres = ? WHERE sourceId = ?',
+      ['[18]', document.sourceId]
+    );
+    assert.deepEqual(await store.searchLexical('lighthouse', filters), []);
+    assert.deepEqual(await store.searchKeywords('lighthouse', filters), []);
+  } finally {
+    await store.close();
+  }
+});
+
 it('keeps text postings intact across metadata updates and publishes changed text', async () => {
   const store = new SmartStore(':memory:');
   try {
