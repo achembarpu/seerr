@@ -51,6 +51,14 @@ function rankingPrompt(
   milliseconds: number
 ) {
   const maximumBytes = (milliseconds - 195) * 4.1;
+  // A shared genre can be relevant to the request even when it cannot
+  // distinguish these titles. Preserve the full evidence for those slates.
+  const compactFields =
+    milliseconds > 650 &&
+    matches.some(({ document }) => document.genreIds.length > 0) &&
+    !matches[0].document.genreIds.some((genre) =>
+      matches.every(({ document }) => document.genreIds.includes(genre))
+    );
   const sizes = milliseconds <= 370 ? briefEvidenceSizes : evidenceSizes;
   for (const { synopsisLength, tagCount, plotOnly } of sizes) {
     const cards = matches.map(({ document, topics }) =>
@@ -63,10 +71,12 @@ function rankingPrompt(
     const state = [
       `Request: ${query}`,
       ...(commonFormat ? [`Format of every title: ${commonFormat}`] : []),
-      ...cards.map(
-        ({ title, format, summary, tags }, index) =>
-          `r${index}: ${title}${commonFormat ? '' : ` (${format})`}${summary ? ` | ${summary}` : ''} | ${tags.join(', ')}`
-      ),
+      ...cards.map(({ title, format, summary, tags }, index) => {
+        const label = `r${index}: ${title}${commonFormat ? '' : ` (${format})`}`;
+        if (compactFields)
+          return `${label}|${summary.replace(/^Genres: /u, '').replace(/\. $/u, '')}|${tags.join(', ')}`;
+        return `${label}${summary ? ` | ${summary}` : ''} | ${tags.join(', ')}`;
+      }),
     ].join('\n');
     if (Buffer.byteLength(state) <= maximumBytes) return state;
   }

@@ -216,3 +216,39 @@ it('keeps catalog tags in the smallest rerank budget', async () => {
   assert.match(prompt ?? '', /r0: Fishing Story 0 \| fishing/);
   assert.doesNotMatch(prompt ?? '', /rough waters/);
 });
+
+it('removes repeated field labels only for a mixed-genre slate', async () => {
+  const cases = [
+    { genres: [[28], [18]], compact: true },
+    { genres: [[28], [28, 18]], compact: false },
+  ];
+  for (const { genres, compact } of cases) {
+    const candidates = [match('A', 0.6), match('B', 0.59)];
+    candidates.forEach(({ document }, index) => {
+      document.genreIds = genres[index];
+    });
+    let prompt: string | undefined;
+    const decisions = new CatalogDecisions({
+      available: true,
+      stop() {},
+      async decideWithText() {
+        throw new Error('Unexpected interpretation');
+      },
+      async decide(state) {
+        prompt = String(state);
+        return {
+          fit: {
+            choice: 'r0',
+            confidence: 1,
+            probabilities: { r0: 1, r1: 0 },
+          },
+        };
+      },
+    });
+    await decisions.rerank('storms at sea', candidates);
+    assert.ok(prompt);
+    assert.match(prompt, /action/);
+    assert.match(prompt, /fishing/);
+    assert.equal(prompt.includes('Genres: '), !compact);
+  }
+});
