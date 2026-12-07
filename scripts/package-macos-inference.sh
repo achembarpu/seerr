@@ -33,21 +33,20 @@ printf '%s\n' "$commit" > "$work/BUILD_COMMIT"
 
 # Copy the HTTP client's locked production dependencies as resolved by pnpm.
 node - "$work/app" <<'NODE'
-const { cpSync, existsSync, readFileSync } = require('node:fs');
+const { cpSync, existsSync, readFileSync, realpathSync } = require('node:fs');
+const { createRequire } = require('node:module');
 const path = require('node:path');
 
 function manifest(name, from) {
-  let directory = path.dirname(require.resolve(name, { paths: [from] }));
-  for (;;) {
-    const file = path.join(directory, 'package.json');
+  const search = createRequire(path.join(from, 'package.json')).resolve.paths(name);
+  for (const location of search) {
+    const file = path.join(location, name, 'package.json');
     if (existsSync(file)) {
       const pkg = JSON.parse(readFileSync(file, 'utf8'));
-      if (pkg.name === name) return { directory, pkg };
+      if (pkg.name === name) return { directory: path.dirname(realpathSync(file)), pkg };
     }
-    const parent = path.dirname(directory);
-    if (parent === directory) throw new Error(`Missing package manifest for ${name}`);
-    directory = parent;
   }
+  throw new Error(`Missing package manifest for ${name}`);
 }
 
 function copy(name, from, to) {
