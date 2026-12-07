@@ -328,7 +328,8 @@ export class SmartStore {
   private denseReadAhead?: Promise<void>;
   private vectorPagesRead = false;
   private relatedMetadataAvailable = false;
-  private relatedMetadataTask?: Promise<void>;
+  private textMetadataAvailable = false;
+  private metadataIndexTask?: Promise<void>;
   private keywordTokenization: Promise<void> = Promise.resolve();
   constructor(
     private readonly filename: string,
@@ -595,18 +596,22 @@ export class SmartStore {
       catalogCount,
       this.lexicalComplete ? catalogCount : this.countLexical(),
     ]);
-    this.relatedMetadataAvailable =
+    const indexes = new Set(
       (
-        await this.all(
-          "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'smart_related_metadata'"
+        await this.all<{ name: string }>(
+          `SELECT name FROM sqlite_schema WHERE type = 'index'
+           AND name IN ('smart_related_metadata', 'smart_text_metadata')`
         )
-      ).length > 0;
-    if (!this.relatedMetadataAvailable) {
-      this.relatedMetadataTask = this.buildRelatedMetadata().catch(
+      ).map(({ name }) => name)
+    );
+    this.relatedMetadataAvailable = indexes.has('smart_related_metadata');
+    this.textMetadataAvailable = indexes.has('smart_text_metadata');
+    if (!this.relatedMetadataAvailable || !this.textMetadataAvailable) {
+      this.metadataIndexTask = this.buildMetadataIndexes().catch(
         () => undefined
       );
       if (!this.lexicalTotal || isTransientDatabase(this.filename))
-        await this.relatedMetadataTask;
+        await this.metadataIndexTask;
     }
     this.resumeLexical();
     if (
@@ -644,9 +649,8 @@ export class SmartStore {
     );
   }
 
-  private async buildRelatedMetadata(): Promise<void> {
-    // Build the small filter index from stored metadata. A separate writer
-    // lets existing catalogs serve requests while SQLite builds it.
+  private async buildMetadataIndexes(): Promise<void> {
+    // Separate readers can continue searching while SQLite builds the indexes.
     const separate = !isTransientDatabase(this.filename);
     const writer = separate
       ? await new Promise<sqlite3.Database>((resolve, reject) => {
@@ -666,6 +670,13 @@ export class SmartStore {
         writer
       );
       this.relatedMetadataAvailable = true;
+      await this.run(
+        `CREATE INDEX IF NOT EXISTS smart_text_metadata
+         ON smart_documents(id, mediaType, language, year, voteCount, voteAverage, genres)`,
+        [],
+        writer
+      );
+      this.textMetadataAvailable = true;
     } finally {
       if (separate) await this.closeConnection(writer);
     }
@@ -1098,9 +1109,15 @@ export class SmartStore {
           CROSS JOIN smart_documents d ON d.id = r.id
           ORDER BY r.rank, r.id`
         : clauses.length
-          ? `SELECT d.document, smart_fts.rank AS rank
-          FROM smart_fts ${languageJoin} CROSS JOIN smart_documents d ON d.id=smart_fts.rowid
-          WHERE ${[match, ...clauses].join(' AND ')} ORDER BY smart_fts.rank LIMIT ?`
+          ? `WITH ranked AS MATERIALIZED (
+              SELECT smart_fts.rowid AS id, smart_fts.rank AS rank
+              FROM smart_fts ${languageJoin} CROSS JOIN smart_documents d ${this.textMetadataIndex}
+                ON d.id = smart_fts.rowid
+              WHERE ${[match, ...clauses].join(' AND ')} ORDER BY smart_fts.rank LIMIT ?
+            )
+            SELECT d.document, r.rank FROM ranked r
+            CROSS JOIN smart_documents d ON d.id = r.id
+            ORDER BY r.rank`
           : `WITH ranked AS MATERIALIZED (
               SELECT rowid AS id, bm25(smart_fts, 3.0, 1.0) AS score
               FROM smart_fts WHERE smart_fts MATCH ?
@@ -1308,6 +1325,10 @@ export class SmartStore {
       signal,
       true
     );
+  }
+
+  private get textMetadataIndex() {
+    return this.textMetadataAvailable ? 'INDEXED BY smart_text_metadata' : '';
   }
 
   private get relatedMetadataIndex(): string {
@@ -1653,7 +1674,11 @@ export class SmartStore {
     if (!(limit > 0) || !words.length) return [];
     const { clauses, values } = metadataConditions(filters);
     const conditions = ['smart_keywords MATCH ?', ...clauses];
-    const rows = await this.readSearch(
+    // Prefer multiple matching terms, then FTS rank and audience.
+    const token = (word: string): string =>
+      foldText(word).replace(/^([a-z]{4,})(?:ing|s)$/u, '$1');
+    const terms = [...new Set(words.map(token))];
+    return this.readSearch(
       async (connection) => {
         const tokens = await this.tokenizeKeywordTerms(
           words,
@@ -1674,10 +1699,63 @@ export class SmartStore {
         if (!groups.length) return [];
         type KeywordRow = {
           id: number;
-          document: string;
           keywords: string;
           votes: number;
           rank: number;
+        };
+        const materialize = async (
+          rows: KeywordRow[]
+        ): Promise<SmartMatch[]> => {
+          signal?.throwIfAborted();
+          const head = rows
+            .map((row) => {
+              const keywords = wordsIn(row.keywords).map(token);
+              const matches = terms.filter((term) =>
+                keywords.some(
+                  (keyword) =>
+                    keyword === term ||
+                    (keywordPrefix(term) && keyword.startsWith(term))
+                )
+              ).length;
+              const audience =
+                Math.log1p(Math.min(5000, Math.max(0, row.votes))) /
+                Math.log1p(5000);
+              return { ...row, matches, audience };
+            })
+            .sort(
+              (a, b) =>
+                b.matches - a.matches ||
+                a.rank - b.rank ||
+                b.audience - a.audience ||
+                a.id - b.id
+            )
+            .slice(0, limit);
+          if (!head.length) return [];
+          const docs = new Map(
+            (
+              await this.all<{ id: number; document: string }>(
+                `SELECT id, document FROM smart_documents WHERE id IN (${head.map(() => '?').join(',')})`,
+                head.map(({ id }) => id),
+                connection
+              )
+            ).map(({ id, document }) => [
+              id,
+              JSON.parse(document) as SmartDocument,
+            ])
+          );
+          signal?.throwIfAborted();
+          return head.flatMap(({ id, matches, audience }): SmartMatch[] => {
+            const document = docs.get(id);
+            return document
+              ? [
+                  {
+                    document,
+                    score: matches + 0.15 * audience,
+                    methods: ['tmdb-keyword'],
+                  },
+                ]
+              : [];
+          });
         };
         const batchSize = Math.max(splitWords.length ? 256 : 100, limit * 4);
         const maxScanned = splitWords.length
@@ -1689,18 +1767,17 @@ export class SmartStore {
           const pageSize = offset === 0 ? batchSize : maxScanned - offset;
           const found = await this.all<KeywordRow>(
             `WITH ranked AS MATERIALIZED (
-        SELECT smart_keywords.rowid AS id, smart_keywords.rank AS rank
-        FROM smart_keywords CROSS JOIN smart_documents d ON d.id = smart_keywords.rowid
+        SELECT smart_keywords.rowid AS id, smart_keywords.rank AS rank, d.voteCount AS votes
+        FROM smart_keywords CROSS JOIN smart_documents d ${this.textMetadataIndex} ON d.id = smart_keywords.rowid
         WHERE ${conditions.join(' AND ')} ORDER BY smart_keywords.rank, smart_keywords.rowid LIMIT ? OFFSET ?
       )
-      SELECT r.id, r.rank, d.document, d.voteCount AS votes, k.keywords
-      FROM ranked r CROSS JOIN smart_documents d ON d.id = r.id
-      CROSS JOIN smart_keywords k ON k.rowid = r.id
+      SELECT r.id, r.rank, r.votes, k.keywords
+      FROM ranked r CROSS JOIN smart_keywords k ON k.rowid = r.id
       ORDER BY r.rank, r.id`,
             [groups.join(' OR '), ...values, pageSize, offset],
             connection
           );
-          if (!splitWords.length) return found;
+          if (!splitWords.length) return materialize(found);
           if (!found.length) break;
           signal?.throwIfAborted();
           const singleMatches = singleGroups.length
@@ -1725,44 +1802,11 @@ export class SmartStore {
           if (found.length < pageSize || accepted.length >= batchSize) break;
           offset += pageSize;
         }
-        return accepted;
+        return materialize(accepted);
       },
       signal,
       true
     );
-    signal?.throwIfAborted();
-    // Prefer documents that match separate terms. A small audience prior
-    // cannot make a popular one-term hit outrank a two-term match.
-    const token = (word: string): string =>
-      foldText(word).replace(/^([a-z]{4,})(?:ing|s)$/u, '$1');
-    const terms = [...new Set(words.map(token))];
-    return rows
-      .map((row) => {
-        const keywords = wordsIn(row.keywords).map(token);
-        const matches = terms.filter((term) =>
-          keywords.some(
-            (keyword) =>
-              keyword === term ||
-              (keywordPrefix(term) && keyword.startsWith(term))
-          )
-        ).length;
-        const audience =
-          Math.log1p(Math.min(5000, Math.max(0, row.votes))) / Math.log1p(5000);
-        return { ...row, matches, audience };
-      })
-      .sort(
-        (a, b) =>
-          b.matches - a.matches ||
-          a.rank - b.rank ||
-          b.audience - a.audience ||
-          a.id - b.id
-      )
-      .slice(0, limit)
-      .map(({ document, matches, audience }) => ({
-        document: JSON.parse(document) as SmartDocument,
-        score: matches + 0.15 * audience,
-        methods: ['tmdb-keyword'],
-      }));
   }
 
   /** Retrieve candidates with the requested catalog labels, including spelling variants. */
@@ -3453,7 +3497,7 @@ export class SmartStore {
     this.closing = true;
     this.pauseLexical();
     await this.lexicalTask;
-    await this.relatedMetadataTask;
+    await this.metadataIndexTask;
     await Promise.all(this.activeSearches);
     await this.neighborWrite;
     const idle = this.idleDenseReader;
