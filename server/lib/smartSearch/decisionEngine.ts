@@ -8,6 +8,11 @@ import { release } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { pipeline } from 'node:stream/promises';
+import {
+  hostInferenceConfigured,
+  hostInferenceUrl,
+  inferenceKey,
+} from './hostInference';
 import { modelVerification } from './modelVerification';
 
 export type DecisionState =
@@ -42,7 +47,7 @@ export interface DecisionTextAnswer {
   span: readonly [number, number] | null;
 }
 
-type WorkerQuestion = DecisionQuestion | DecisionTextQuestion;
+export type WorkerQuestion = DecisionQuestion | DecisionTextQuestion;
 type WorkerAnswer<Q extends WorkerQuestion> = Q extends DecisionTextQuestion
   ? DecisionTextAnswer
   : DecisionAnswer;
@@ -58,6 +63,7 @@ export interface DecisionRuntime {
 }
 
 const modelRevision = 'afeb4a3141bf4040cbc312d0ccc14eac719024c5';
+export const decisionModelAlias = `seerr-d1-2b-mlx-${modelRevision.slice(0, 12)}`;
 const modelUrl = `https://huggingface.co/LiquidAI/d1-2B-MLX-4bit/resolve/${modelRevision}/`;
 const checkpointName = 'model.safetensors';
 const modelFiles: readonly [name: string, bytes: number, sha256: string][] = [
@@ -107,7 +113,7 @@ const modelFiles: readonly [name: string, bytes: number, sha256: string][] = [
     '0b638f4d347f14411e4b2e66b10d0c8ec952156840844d0260bbd2f33bcc2a26',
   ],
 ];
-const maxFrame = 128 * 1024;
+export const maxDecisionFrame = 128 * 1024;
 
 function bundledRuntime(): DecisionRuntime {
   const directory = path.join(path.dirname(process.execPath), 'decision');
@@ -314,6 +320,11 @@ export class DecisionEngine {
   private running?: { signal: AbortController; ready: Promise<void> };
   private idleTimer?: NodeJS.Timeout;
   private retryAfter = 0;
+  private readonly host = axios.create({
+    proxy: false,
+    maxRedirects: 0,
+    maxContentLength: 1024 * 1024,
+  });
   readonly downloadTotal = modelFiles.reduce(
     (sum, [, bytes]) => sum + bytes,
     0
@@ -326,7 +337,15 @@ export class DecisionEngine {
     private readonly runtime = bundledRuntime()
   ) {}
 
+  private get usesHost(): boolean {
+    const device = this.configuredDevice();
+    return (
+      (device === 'auto' || device === 'external') && hostInferenceConfigured()
+    );
+  }
+
   get available(): boolean {
+    if (this.usesHost) return true;
     const device = this.configuredDevice();
     return (
       process.platform === 'darwin' &&
@@ -438,6 +457,21 @@ export class DecisionEngine {
   }
 
   private async launch(signal: AbortSignal) {
+    if (this.usesHost) {
+      const { data } = await this.host.get<{ id: string; device: string }>(
+        `${hostInferenceUrl()}/v1/decision`,
+        {
+          headers: { Authorization: `Bearer ${inferenceKey()}` },
+          signal,
+          timeout: 15_000,
+        }
+      );
+      if (data.id !== decisionModelAlias || data.device !== 'MLX')
+        throw new Error('Host inference did not load the expected MLX model');
+      this.phase = 'ready';
+      this.unloadWhenIdle();
+      return;
+    }
     const directory =
       this.runtime.modelDirectory ??
       path.join(
@@ -494,7 +528,7 @@ export class DecisionEngine {
   ): Promise<WorkerAnswers<Questions>> {
     signal?.throwIfAborted();
     const message = JSON.stringify({ state, questions }) + '\n';
-    if (Buffer.byteLength(message) > maxFrame)
+    if (Buffer.byteLength(message) > maxDecisionFrame)
       throw new Error('Decision request is too large');
     const startup = this.start();
     if (this.phase === 'downloading') {
@@ -505,8 +539,25 @@ export class DecisionEngine {
     const deadline = AbortSignal.timeout(5000);
     await interruptible(interruptible(startup, deadline), signal);
     signal?.throwIfAborted();
-    if (!this.worker) throw new Error('The MLX worker is unavailable');
     this.unloadWhenIdle();
+    if (this.usesHost) {
+      const { data } = await this.host.post<{ model: string }>(
+        `${hostInferenceUrl()}/v1/decision`,
+        message,
+        {
+          headers: {
+            Authorization: `Bearer ${inferenceKey()}`,
+            'Content-Type': 'application/json',
+          },
+          signal,
+          timeout: 8000,
+        }
+      );
+      if (data.model !== decisionModelAlias)
+        throw new Error('Unexpected MLX model in host response');
+      return readDecisionAnswers(data, questions, state);
+    }
+    if (!this.worker) throw new Error('The MLX worker is unavailable');
     const result = await this.worker.decide(message, signal);
     return readDecisionAnswers(result, questions, state);
   }

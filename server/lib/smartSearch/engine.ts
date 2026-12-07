@@ -10,6 +10,11 @@ import { pipeline } from 'stream/promises';
 import { setTimeout as delay } from 'timers/promises';
 import { promisify } from 'util';
 import { embeddingModel, queryEmbeddingText } from './embeddingModel';
+import {
+  hostInferenceConfigured,
+  hostInferenceUrl,
+  inferenceKey,
+} from './hostInference';
 import { modelSha256, modelVerification } from './modelVerification';
 
 const execFileAsync = promisify(execFile);
@@ -31,7 +36,7 @@ export function parseDevices(output: string): InferenceDevice[] {
   });
 }
 
-const externalModelAlias = 'seerr-embeddinggemma-2-q8-2188ac1d';
+export const externalModelAlias = 'seerr-embeddinggemma-2-q8-2188ac1d';
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -52,12 +57,10 @@ export class EmbeddingEngine {
   private baseUrl = '';
   private externalKey?: string;
   get externalAvailable(): boolean {
-    return (
-      !!process.env.SEERR_EMBEDDING_URL && !!process.env.SEERR_EMBEDDING_API_KEY
-    );
+    return hostInferenceConfigured();
   }
   // Do not pass local inference traffic through the configured outbound proxy.
-  private readonly local = axios.create({ proxy: false });
+  private readonly local = axios.create({ proxy: false, maxRedirects: 0 });
   private readonly key = randomBytes(24).toString('hex');
   devices: InferenceDevice[] = [];
   activeDevice?: string;
@@ -128,7 +131,10 @@ export class EmbeddingEngine {
 
   private async launch(signal: AbortSignal): Promise<void> {
     const selection = this.configuredDevice() || 'auto';
-    if (selection === 'external') {
+    if (
+      selection === 'external' ||
+      (selection === 'auto' && this.externalAvailable)
+    ) {
       this.phase = 'starting';
       await this.connectExternal(signal);
       return;
@@ -174,37 +180,19 @@ export class EmbeddingEngine {
   }
 
   private async connectExternal(signal: AbortSignal): Promise<void> {
-    const endpoint = process.env.SEERR_EMBEDDING_URL;
-    const key = process.env.SEERR_EMBEDDING_API_KEY;
-    if (!endpoint || !key || key.length < 32)
-      throw new Error(
-        'Host inference requires SEERR_EMBEDDING_URL and a key of at least 32 characters'
-      );
-    const url = new URL(endpoint);
-    if (
-      !['http:', 'https:'].includes(url.protocol) ||
-      !['localhost', '127.0.0.1', 'host.docker.internal'].includes(
-        url.hostname
-      ) ||
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      url.pathname !== '/'
-    )
-      throw new Error(
-        'Host inference URL must point to localhost or host.docker.internal'
-      );
-    const baseUrl = url.origin;
-    const response = await this.local.get<{ data: { id: string }[] }>(
-      `${baseUrl}/v1/models`,
-      {
-        headers: { Authorization: `Bearer ${key}` },
-        timeout: 10000,
-        signal,
-      }
+    const key = inferenceKey();
+    const baseUrl = hostInferenceUrl();
+    const response = await this.local.get<{
+      data: { id: string; device?: string }[];
+    }>(`${baseUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${key}` },
+      timeout: 10000,
+      signal,
+    });
+    const model = response.data.data?.find(
+      ({ id }) => id === externalModelAlias
     );
-    if (!response.data.data?.some((model) => model.id === externalModelAlias))
+    if (!model)
       throw new Error(
         'Host inference does not advertise the expected Seerr embedding model'
       );
@@ -213,7 +201,7 @@ export class EmbeddingEngine {
     try {
       await this.requestEmbeddings([queryEmbeddingText('test')], signal, 5000);
       signal.throwIfAborted();
-      this.activeDevice = 'external';
+      this.activeDevice ??= model.device || 'external';
       this.phase = 'ready';
     } catch (error) {
       this.externalKey = undefined;
@@ -329,6 +317,15 @@ export class EmbeddingEngine {
     signal?: AbortSignal,
     timeout = 120000
   ): Promise<number[][]> {
+    const data = await this.embedFull(texts, signal, timeout);
+    return data.map((vector) => vector.slice(0, embeddingModel.retained));
+  }
+
+  async embedFull(
+    texts: string[],
+    signal?: AbortSignal,
+    timeout = 120000
+  ): Promise<number[][]> {
     if (this.phase !== 'ready') throw new Error('Embedding model is not ready');
     return this.requestEmbeddings(texts, signal, timeout);
   }
@@ -345,11 +342,10 @@ export class EmbeddingEngine {
       proxy: false as const,
     };
     const request = (input: (string | number[])[]) =>
-      this.local.post<{ data: { embedding: number[]; index: number }[] }>(
-        `${this.baseUrl}/v1/embeddings`,
-        { input },
-        options
-      );
+      this.local.post<{
+        data: { embedding: number[]; index: number }[];
+        device?: string;
+      }>(`${this.baseUrl}/v1/embeddings`, { input }, options);
     let response;
     try {
       response = await request(texts);
@@ -408,6 +404,8 @@ export class EmbeddingEngine {
       )
     )
       throw new Error('Invalid embedding response');
-    return data.map((vector) => vector.slice(0, embeddingModel.retained));
+    if (this.externalKey && response.data.device?.startsWith('MTL'))
+      this.activeDevice = response.data.device;
+    return data;
   }
 }
