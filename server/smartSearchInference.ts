@@ -169,13 +169,22 @@ export function inferenceServer(
 }
 
 if (require.main === module) {
-  const embedding = new EmbeddingEngine();
   const decisions = new DecisionEngine();
   if (!decisions.available)
     throw new Error('The bundled macOS MLX runtime is unavailable');
-  const port = Number(process.env.SEERR_INFERENCE_PORT ?? '46029');
-  if (!Number.isInteger(port) || port < 1024 || port > 65535)
-    throw new Error('Invalid inference port');
+  const readPort = (value: string) => {
+    const port = Number(value);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535)
+      throw new Error('Invalid inference port');
+    return port;
+  };
+  const port = readPort(process.env.SEERR_INFERENCE_PORT ?? '46029');
+  const embeddingPort = process.env.SEERR_INFERENCE_EMBEDDING_PORT
+    ? readPort(process.env.SEERR_INFERENCE_EMBEDDING_PORT)
+    : undefined;
+  if (embeddingPort === port)
+    throw new Error('Inference ports must be different');
+  const embedding = new EmbeddingEngine(undefined, embeddingPort);
   const server = inferenceServer(inferenceKey(), embedding, decisions);
   server.listen(port, '127.0.0.1');
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {

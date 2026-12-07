@@ -65,7 +65,10 @@ export class EmbeddingEngine {
   devices: InferenceDevice[] = [];
   activeDevice?: string;
   deviceWarning?: string;
-  constructor(private readonly configuredDevice: () => string = () => 'auto') {}
+  constructor(
+    private readonly configuredDevice: () => string = () => 'auto',
+    private readonly listenPort?: number
+  ) {}
   downloadBytes = 0;
   get downloadTotal(): number {
     return embeddingModel.bytes;
@@ -215,7 +218,7 @@ export class EmbeddingEngine {
     device: string | undefined,
     signal: AbortSignal
   ): Promise<void> {
-    const port = await freePort();
+    const port = this.listenPort ?? (await freePort());
     this.baseUrl = `http://127.0.0.1:${port}`;
     const metal = device?.startsWith('MTL');
     const child = spawn(
