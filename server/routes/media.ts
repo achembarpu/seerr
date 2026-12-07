@@ -249,7 +249,7 @@ mediaRoutes.delete(
 
       const specificServiceId = is4k ? media.serviceId4k : media.serviceId;
       if (
-        specificServiceId &&
+        specificServiceId != null &&
         specificServiceId >= 0 &&
         serviceSettings?.id !== specificServiceId
       ) {
