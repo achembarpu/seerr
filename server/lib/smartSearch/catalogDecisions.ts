@@ -38,8 +38,8 @@ const evidenceSizes = [
   { synopsisLength: 28, tagCount: 2, plotOnly: true },
 ];
 
-const briefEvidenceSizes = [
-  ...evidenceSizes,
+const compactEvidenceSizes = [
+  { synopsisLength: 12, tagCount: 2, plotOnly: true },
   { synopsisLength: 0, tagCount: 2, plotOnly: true },
   { synopsisLength: 0, tagCount: 1, plotOnly: true },
 ];
@@ -58,8 +58,11 @@ function rankingPrompt(
     !matches[0].document.genreIds.some((genre) =>
       matches.every(({ document }) => document.genreIds.includes(genre))
     );
-  const sizes = milliseconds <= 370 ? briefEvidenceSizes : evidenceSizes;
-  for (const { synopsisLength, tagCount, plotOnly } of sizes) {
+  for (const { synopsisLength, tagCount, plotOnly } of [
+    ...evidenceSizes,
+    ...compactEvidenceSizes,
+  ]) {
+    const compact = synopsisLength <= 12;
     const cards = matches.map(({ document, topics }) =>
       titleEvidence(document, synopsisLength, tagCount, topics, plotOnly)
     );
@@ -72,6 +75,8 @@ function rankingPrompt(
       ...(commonFormat ? [`Format of every title: ${commonFormat}`] : []),
       ...cards.map(({ title, format, summary, tags }, index) => {
         const label = `r${index}: ${title}${commonFormat ? '' : ` (${format})`}`;
+        if (compact)
+          return `${label}|${[summary, tags.join(', ')].filter(Boolean).join('|')}`;
         if (compactFields)
           return `${label}|${summary.replace(/^Genres: /u, '').replace(/\. $/u, '')}|${tags.join(', ')}`;
         return `${label}${summary ? ` | ${summary}` : ''} | ${tags.join(', ')}`;

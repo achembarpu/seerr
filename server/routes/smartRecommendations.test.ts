@@ -210,7 +210,10 @@ it('uses opted-in Plex history first and keeps its recommendation query local', 
     assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[0], [
       { type: 'tv', id: '31', basis: 'history', viewedAt: 100 },
     ]);
-    assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[3], {
+    const received = recommendations.mock.calls.at(-1)?.arguments[3];
+    const { deadline, ...depth } = received ?? {};
+    assert.ok(typeof deadline === 'number' && deadline > performance.now());
+    assert.deepEqual(depth, {
       limit: 31,
       localOnly: true,
       dismissed: [],
@@ -256,7 +259,10 @@ it('uses positive feedback privately and excludes dismissed titles from fallback
     assert.deepEqual(calls[0].arguments[0], [
       { type: 'tv', id: '15', basis: 'feedback' },
     ]);
-    assert.deepEqual(calls.at(-1)?.arguments[3], {
+    const received = calls.at(-1)?.arguments[3];
+    const { deadline, ...depth } = received ?? {};
+    assert.ok(typeof deadline === 'number' && deadline > performance.now());
+    assert.deepEqual(depth, {
       limit: 31,
       localOnly: true,
       dismissed: [{ type: 'movie', id: '15' }],
@@ -319,7 +325,10 @@ it('slices the shared personalized list into ordered, disjoint browse pages', as
       Array.from({ length: 63 }, (_, index) => index + 101)
     );
     assert.equal(responses[2][0].matchExplanation.basis, 'history');
-    assert.deepEqual(recommendations.mock.calls.at(-1)?.arguments[3], {
+    const received = recommendations.mock.calls.at(-1)?.arguments[3];
+    const { deadline, ...depth } = received ?? {};
+    assert.ok(typeof deadline === 'number' && deadline > performance.now());
+    assert.deepEqual(depth, {
       limit: 90,
       localOnly: true,
       dismissed: [],

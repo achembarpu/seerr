@@ -283,6 +283,75 @@ it('coalesces page warmups, yields the read-ahead to searches, and stops on disa
   }
 });
 
+it('runs the submitted search during warmup and reuses it on the next request', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  await store.upsert(document, quantize([1, 0]));
+  let described = 0;
+  let embedded = 0;
+  const engine = {
+    phase: 'idle' as 'idle' | 'ready',
+    downloadBytes: 0,
+    downloadTotal: 1,
+    async start() {
+      this.phase = 'ready';
+    },
+    stop() {},
+    async embed() {
+      embedded++;
+      return [[1, 0]];
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    engine,
+    {
+      id: 'tmdb',
+      fetchOne: async () => undefined,
+      fetchPage: async () => ({ documents: [], totalPages: 0 }),
+    },
+    () => store,
+    {
+      available: true,
+      async describe(query) {
+        described++;
+        return { topic: query };
+      },
+      async rerank(_query, matches) {
+        return matches;
+      },
+      stop() {},
+    }
+  );
+  t.after(() => service.close());
+  const filters = { language: 'fr' };
+  const options = {};
+  await service.warmUp(document.title, 'fr', {
+    filters,
+    options,
+    deadline: performance.now() + 1750,
+  });
+  await waitFor(() => embedded === 1);
+  const prepared = await service.search(
+    document.title,
+    filters,
+    'fr',
+    undefined,
+    options
+  );
+  assert.equal(embedded, 1);
+  assert.equal(described, 1);
+  assert.equal(prepared.matches[0]?.document.sourceId, document.sourceId);
+  const otherLanguage = await service.search(
+    document.title,
+    { language: 'ja' },
+    'fr',
+    undefined,
+    options
+  );
+  assert.deepEqual(otherLanguage.matches, []);
+});
+
 it('signals readiness once both models have started even while pages are warming', async (t) => {
   const store = new SmartStore(':memory:');
   await store.initialize();
@@ -2041,6 +2110,56 @@ it('shares one indexed plan across consecutive More Like This shelf and browse r
   assert.equal(scans.mock.callCount(), 1);
   assert.equal(browse.length, 31);
   assert.deepEqual(preview, browse.slice(0, 12));
+});
+
+it('returns ready personalized evidence when a cold scan would exhaust the route budget', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const seed = { ...document, sourceId: '1', title: 'Seed' };
+  const dense = { ...document, sourceId: '2', title: 'Dense' };
+  const topical = { ...document, sourceId: '3', title: 'Topical' };
+  const vector = quantize([1, 0]);
+  await store.upsertBatch(
+    [seed, dense, topical].map((row) => ({ document: row, vector }))
+  );
+  let release!: () => void;
+  const cold = new Promise<void>((resolve) => (release = resolve));
+  const scan = t.mock.method(store, 'searchNeighbors', async () => {
+    await cold;
+    return [[{ document: dense, score: 0.8 }]];
+  });
+  t.mock.method(store, 'searchRelatedPlots', async () => [
+    { document: topical, score: 0.9 },
+  ]);
+  const service = new SmartSearchService(
+    () => true,
+    undefined,
+    {
+      id: 'tmdb',
+      fetchOne: async () => undefined,
+      fetchPage: async () => ({ documents: [], totalPages: 0 }),
+    },
+    () => store
+  );
+  t.after(async () => {
+    release();
+    await service.close();
+  });
+  const seeds = [{ type: 'movie' as const, id: seed.sourceId }];
+  const first = await service.recommendations(seeds, {}, undefined, {
+    localOnly: true,
+    deadline: performance.now() + 700,
+  });
+  assert.deepEqual(
+    first.map(({ document }) => document.sourceId),
+    ['3']
+  );
+  release();
+  const next = await service.recommendations(seeds, {}, undefined, {
+    localOnly: true,
+  });
+  assert.equal(scan.mock.callCount(), 2);
+  assert.ok(next.some(({ document }) => document.sourceId === '2'));
 });
 
 it('retries partial personalized content after the short cache period', async (t) => {

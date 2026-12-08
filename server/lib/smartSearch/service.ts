@@ -184,6 +184,28 @@ interface CatalogSearchResults {
   inferredFilters?: InferredSearchFilters;
 }
 
+interface WarmSearchRequest {
+  filters: SmartFilters;
+  options: SearchInferenceOptions;
+  deadline: number;
+}
+
+interface PreparedSearch {
+  query: string;
+  language: string;
+  key?: string;
+  deadline: number;
+  expiresAt: number;
+  controller: AbortController;
+  analysis: ReturnType<CatalogDecisions['describe']>;
+  results?: Promise<CatalogSearchResults | undefined>;
+}
+
+const warmSearchKey = (
+  filters: SmartFilters,
+  options?: SearchInferenceOptions
+) => JSON.stringify([filters, options]);
+
 export class SmartSearchService {
   constructor(
     private readonly enabled: () => boolean = () =>
@@ -243,12 +265,7 @@ export class SmartSearchService {
   private warming?: Promise<void>;
   private warmupRetryAt = 0;
   private warmPageReader?: AbortController;
-  private warmSearch?: {
-    query: string;
-    language: string;
-    expiresAt: number;
-    controller: AbortController;
-  };
+  private warmSearch?: PreparedSearch;
   private runtimeController = new AbortController();
   private cursor?: Cursor;
   private popularCursor?: {
@@ -671,9 +688,13 @@ export class SmartSearchService {
     );
   }
 
-  warmUp(query?: string, language = 'en'): Promise<void> {
+  warmUp(
+    query?: string,
+    language = 'en',
+    request?: WarmSearchRequest
+  ): Promise<void> {
     if (this.warming) {
-      if (query) this.prepareWarmSearch(query, language);
+      if (query) this.prepareWarmSearch(query, language, request);
       return this.warming;
     }
     if (!this.searchNeedsWarmup()) return Promise.resolve();
@@ -692,7 +713,8 @@ export class SmartSearchService {
     this.warming = Promise.all([
       opening.then(async (store) => {
         await this.restoringTags;
-        if (this.count && !signal.aborted) this.readWarmPages(store, signal);
+        if (this.count && !signal.aborted && !this.warmSearch?.results)
+          this.readWarmPages(store, signal);
       }),
       prepareModels(),
     ])
@@ -709,42 +731,82 @@ export class SmartSearchService {
         if (!signal.aborted) this.unloadWhenIdle();
         this.warming = undefined;
       });
-    if (query) this.prepareWarmSearch(query, language);
+    if (query) this.prepareWarmSearch(query, language, request);
     return this.warming;
   }
 
-  private prepareWarmSearch(query: string, language: string): void {
+  private prepareWarmSearch(
+    query: string,
+    language: string,
+    request?: WarmSearchRequest
+  ): void {
     const decisions = this.decisions;
     if (!decisions?.available) return;
     const previous = this.warmSearch;
     const now = performance.now();
+    const key = request && warmSearchKey(request.filters, request.options);
     if (
       previous?.query === query &&
       previous.language === language &&
+      previous.key === key &&
       previous.expiresAt > now
     )
       return;
     previous?.controller.abort();
     const controller = new AbortController();
-    this.warmSearch = { query, language, expiresAt: now + 2000, controller };
     const runtime = this.runtimeController.signal;
     if (runtime.aborted) return;
     const stop = () => controller.abort(runtime.reason);
     runtime.addEventListener('abort', stop, { once: true });
-    const timer = setTimeout(stop, 2000);
+    const deadline = request?.deadline ?? now + 2000;
+    const timer = setTimeout(stop, Math.max(0, deadline - now));
     timer.unref();
-    // Once there is a catalog, d1 can start interpreting while the
-    // embedding model and tag snapshot finish loading.
-    void Promise.resolve(this.catalogInitialized ?? this.count)
-      .then(async (count) => {
-        if (count && !controller.signal.aborted)
-          await decisions.describe(query, controller.signal, language);
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        clearTimeout(timer);
-        runtime.removeEventListener('abort', stop);
-      });
+    const cleanup = () => {
+      clearTimeout(timer);
+      runtime.removeEventListener('abort', stop);
+    };
+    // Share interpretation with the request submitted while the page warms.
+    const analysis = Promise.resolve(this.catalogInitialized ?? this.count)
+      .then((count) =>
+        count && !controller.signal.aborted
+          ? decisions.describe(query, controller.signal, language)
+          : undefined
+      )
+      .catch(() => undefined);
+    const prepared: PreparedSearch = {
+      query,
+      language,
+      key,
+      deadline,
+      expiresAt: now + (request ? 5000 : 2000),
+      controller,
+      analysis,
+    };
+    this.warmSearch = prepared;
+    if (request) {
+      this.warmPageReader?.abort();
+      // Use the time between the warming response and the client's retry for
+      // real query work. A model that is still starting falls back to the
+      // normal search once it is ready.
+      prepared.results = this.startEngine()
+        .then(() => {
+          if (controller.signal.aborted || deadline - performance.now() < 650)
+            return undefined;
+          return this.searchCatalog(
+            query,
+            request.filters,
+            language,
+            controller.signal,
+            request.options,
+            deadline,
+            prepared
+          );
+        })
+        .catch(() => undefined)
+        .finally(cleanup);
+    } else {
+      void analysis.finally(cleanup);
+    }
   }
 
   private readWarmPages(store: SmartStore, signal: AbortSignal): void {
@@ -1485,14 +1547,44 @@ export class SmartSearchService {
   ): Promise<CatalogSearchResults> {
     signal?.throwIfAborted();
     if (!this.enabled()) return { matches: [] };
-    this.warmPageReader?.abort();
     const prepared = this.warmSearch;
-    this.warmSearch = undefined;
-    const firstQuery =
+    const matchesPrepared =
       prepared?.query === query &&
       prepared.language === (language ?? 'en') &&
-      prepared.expiresAt > performance.now();
-    if (!firstQuery) prepared?.controller.abort();
+      prepared.expiresAt > performance.now() &&
+      (prepared.key === undefined ||
+        prepared.key === warmSearchKey(filters, options));
+    if (matchesPrepared && prepared.results) {
+      const completed = await prepared.results;
+      signal?.throwIfAborted();
+      if (this.warmSearch === prepared) this.warmSearch = undefined;
+      if (completed) return completed;
+    } else {
+      this.warmSearch = undefined;
+    }
+    if (!matchesPrepared) prepared?.controller.abort();
+    return this.searchCatalog(
+      query,
+      filters,
+      language,
+      signal,
+      options,
+      deadline,
+      matchesPrepared && !prepared.results ? prepared : undefined
+    );
+  }
+
+  private async searchCatalog(
+    query: string,
+    filters: SmartFilters,
+    language: string | undefined,
+    signal: AbortSignal | undefined,
+    options: SearchInferenceOptions | undefined,
+    deadline: number | undefined,
+    prepared?: PreparedSearch
+  ): Promise<CatalogSearchResults> {
+    this.warmPageReader?.abort();
+    const firstQuery = prepared !== undefined;
     this.prepareSearchKeywords();
     const store = await this.open().catch(() => undefined);
     const optional = async <T>(
@@ -1540,7 +1632,12 @@ export class SmartSearchService {
       const analysis =
         store && decisions
           ? await optional(
-              (stage) => decisions.describe(query, stage, language),
+              async (stage) => {
+                const warming = firstQuery
+                  ? await prepared.analysis
+                  : undefined;
+                return warming ?? decisions.describe(query, stage, language);
+              },
               undefined,
               firstQuery ? 950 : 850
             )
@@ -1574,7 +1671,7 @@ export class SmartSearchService {
       // completed sources when a slower FTS or vector lookup runs out of time.
       const coldRetrievalMaximum =
         firstQuery && decisions?.available
-          ? Math.max(115, prepared.expiresAt - performance.now() - 420)
+          ? Math.max(115, prepared.deadline - performance.now() - 420)
           : 850;
       const retrieve = (
         work: (stage?: AbortSignal) => Promise<SmartMatch[]>,
@@ -1622,14 +1719,9 @@ export class SmartSearchService {
       const pendingSemantic = embedding
         .then(async ([vector]) => {
           if (!store || !vector) return { vector, dense: [], tagNeighbors: [] };
-          const [dense, tagNeighbors] = await Promise.all([
-            retrieve(
-              (stage) => this.searchDense(vector, constraints, 1024, stage),
-              firstQuery && decisions?.available ? 940 : 0,
-              coldRetrievalMaximum
-            ),
-            tagIndex
-              ? retrieve(async (stage) => {
+          const tags = tagIndex
+            ? retrieve(
+                async (stage) => {
                   await this.restoringTags;
                   return tagIndex.search(
                     store,
@@ -1638,8 +1730,33 @@ export class SmartSearchService {
                     96,
                     stage
                   );
-                })
-              : [],
+                },
+                0,
+                coldRetrievalMaximum
+              )
+            : Promise.resolve([]);
+          // On the first request the tag snapshot provides an in-memory
+          // shortlist. Give it a head start before the full SQLite scan
+          // competes with loading those candidates from cold pages.
+          const readyTags =
+            prepared?.results && tagIndex ? await tags : undefined;
+          // A fresh full-catalog scan competes with the ranker for cold pages.
+          // With a useful slate ready, start it only if it can finish before
+          // the time reserved for ranking.
+          const rankReserve = firstQuery && decisions?.available ? 660 : 0;
+          const waitForDense =
+            (readyTags?.length ?? 0) < searchShortlistSize ||
+            deadline === undefined ||
+            deadline - performance.now() >= rankReserve + 240;
+          const [dense, tagNeighbors] = await Promise.all([
+            waitForDense
+              ? retrieve(
+                  (stage) => this.searchDense(vector, constraints, 1024, stage),
+                  rankReserve,
+                  coldRetrievalMaximum
+                )
+              : Promise.resolve(undefined),
+            tags,
           ]);
           return { vector, dense, tagNeighbors };
         })
@@ -1716,10 +1833,14 @@ export class SmartSearchService {
               310,
               Math.min(
                 semantic?.vector && semantic.dense === undefined ? 510 : 630,
-                prepared.expiresAt - performance.now()
+                prepared.deadline - performance.now()
               )
             )
           : 1100;
+      // A prepared search can use more of the initial request budget for
+      // inference because its retry hydrates cards. Size the prompt with
+      // extra headroom so the model can finish under a tight deadline.
+      const preparedFit = prepared?.results !== undefined;
       const ranked =
         decisions && ordered.length
           ? await optional(
@@ -1728,10 +1849,11 @@ export class SmartSearchService {
                   topic,
                   ordered,
                   stage,
-                  Math.min(milliseconds, fitBudget)
+                  Math.min(milliseconds - (preparedFit ? 55 : 0), fitBudget)
                 ),
               ordered,
-              1_100
+              1_100,
+              preparedFit ? 45 : 100
             )
           : ordered;
       signal?.throwIfAborted();
@@ -2326,6 +2448,7 @@ export class SmartSearchService {
       exclude = [],
       supplemental = [],
       limit = recommendationLimit,
+      deadline,
     }: {
       localOnly?: boolean;
       dismissed?: readonly RecommendationSeed[];
@@ -2333,6 +2456,7 @@ export class SmartSearchService {
       supplemental?: readonly RecommendationSeed[];
       preview?: boolean;
       limit?: number;
+      deadline?: number;
     } = {}
   ): Promise<SmartMatch[]> {
     if (!seeds.length || !this.enabled() || this.closing) return [];
@@ -2356,7 +2480,8 @@ export class SmartSearchService {
         localOnly,
         dismissed,
         exclude,
-        supplemental
+        supplemental,
+        deadline
       );
       this.recommendationLists.set(key, work);
       const pending = work;
@@ -2386,13 +2511,33 @@ export class SmartSearchService {
     localOnly: boolean,
     dismissed: readonly RecommendationSeed[],
     exclude: readonly RecommendationSeed[],
-    supplemental: readonly RecommendationSeed[]
+    supplemental: readonly RecommendationSeed[],
+    deadline?: number
   ) {
     // The HTTP server can accept Discover requests before the startup
     // task opens the index. Join its in-progress open instead of reporting
     // that there are no recommendations.
     const store = await this.open().catch(() => undefined);
     if (!store) return { take: () => [], complete: false };
+    let complete = true;
+    const availableBy = async <T>(
+      work: Promise<T>,
+      fallback: T,
+      reserve = 350
+    ): Promise<T> => {
+      if (deadline === undefined) return work;
+      try {
+        return await withDeadline(
+          work,
+          Math.max(0, deadline - performance.now() - reserve)
+        );
+      } catch {
+        // Departing requests keep completed lanes. The existing readers can
+        // still fill their per-seed caches for the next request.
+        complete = false;
+        return fallback;
+      }
+    };
     const rejected = new Set(
       dismissed.map(({ type, id }) => recommendationKey(type, id))
     );
@@ -2468,40 +2613,49 @@ export class SmartSearchService {
           (lists) => new Map(ids.map((id, index) => [id, lists[index] ?? []]))
         );
     };
-    const catalog = { movie: catalogByType('movie'), tv: catalogByType('tv') };
+    const catalog = {
+      movie: availableBy(catalogByType('movie'), undefined),
+      tv: availableBy(catalogByType('tv'), undefined),
+    };
     const tagSeeds = sources.flatMap(({ indexed }) =>
       indexed ? [{ seed: indexed.document }] : []
     );
     const tagIndex = this.tagIndex;
     const tagLists =
       tagSeeds.length && tagIndex
-        ? Promise.resolve(this.restoringTags)
-            .then(() =>
-              tagIndex.searchMany(
-                store,
-                tagSeeds,
-                filters,
-                64,
-                this.runtimeController.signal
+        ? availableBy(
+            Promise.resolve(this.restoringTags)
+              .then(() =>
+                tagIndex.searchMany(
+                  store,
+                  tagSeeds,
+                  filters,
+                  64,
+                  this.runtimeController.signal
+                )
               )
-            )
-            .then(
-              (lists) =>
-                new Map(lists.map((list, i) => [tagSeeds[i].seed, list]))
-            )
-            .catch(() => undefined)
+              .then(
+                (lists) =>
+                  new Map(lists.map((list, i) => [tagSeeds[i].seed, list]))
+              )
+              .catch(() => undefined),
+            undefined
+          )
         : undefined;
     const supplements = Promise.all(
       sources.map(async ({ type, id, indexed }) => {
         const [links, content, newTags] = await Promise.all([
           catalog[type],
           indexed
-            ? this.findRelatedContent(store, indexed.document, filters)
+            ? availableBy(
+                this.findRelatedContent(store, indexed.document, filters),
+                { lexical: [], keywords: [], complete: false }
+              )
             : { lexical: [], keywords: [], complete: true },
           tagLists,
         ]);
         return {
-          catalog: links.get(id) ?? [],
+          catalog: links?.get(id) ?? [],
           ...content,
           tagNeighbors: (indexed && newTags?.get(indexed.document)) || [],
         };
@@ -2510,7 +2664,10 @@ export class SmartSearchService {
     const remote = Promise.all(
       sources.map(({ type, id }, index) =>
         !localOnly && index < 3 && this.source.fetchRelated
-          ? this.fetchRelatedWithinBudget(type, id, language).catch(() => [])
+          ? availableBy(
+              this.fetchRelatedWithinBudget(type, id, language).catch(() => []),
+              []
+            )
           : []
       )
     );
@@ -2519,8 +2676,11 @@ export class SmartSearchService {
         ({ type, id, indexed }, index) =>
           indexed ??
           (!localOnly && index < 3
-            ? withDeadline(this.seed(type, id), interactiveSeedTimeout).catch(
-                () => undefined
+            ? availableBy(
+                withDeadline(this.seed(type, id), interactiveSeedTimeout).catch(
+                  () => undefined
+                ),
+                undefined
               )
             : undefined)
       )
@@ -2528,17 +2688,24 @@ export class SmartSearchService {
     const vectors = seedsBySource.flatMap((seed) =>
       seed ? [seed.vector] : []
     );
-    let complete = true;
     const localPools = vectors.length
-      ? await store
-          .searchNeighbors(vectors, filters, extendedRecommendationNeighbors, {
-            retain: extendedRecommendationNeighbors,
-            fullScan: (scan) => this.runDenseScan(scan),
-          })
-          .catch(() => {
-            complete = false;
-            return [];
-          })
+      ? await availableBy(
+          store
+            .searchNeighbors(
+              vectors,
+              filters,
+              extendedRecommendationNeighbors,
+              {
+                retain: extendedRecommendationNeighbors,
+                fullScan: (scan) => this.runDenseScan(scan),
+              }
+            )
+            .catch(() => {
+              complete = false;
+              return [];
+            }),
+          []
+        )
       : [];
     const remotePools = await remote;
     const localSupplements = await supplements;
@@ -2576,11 +2743,19 @@ export class SmartSearchService {
 
     const negative = dismissed.slice(0, 12);
     const [candidateVectors, hydrated] = await Promise.all([
-      this.candidateVectors(store, pools, negative).catch(() => {
-        complete = false;
-        return new Map<string, Buffer>();
-      }),
-      this.hydrateRecommendationPools(store, pools),
+      availableBy(
+        this.candidateVectors(store, pools, negative).catch(() => {
+          complete = false;
+          return new Map<string, Buffer>();
+        }),
+        new Map<string, Buffer>(),
+        110
+      ),
+      availableBy(
+        this.hydrateRecommendationPools(store, pools),
+        { pools, complete: false },
+        110
+      ),
     ]);
     const negativeVectors = this.dismissedVectors(candidateVectors, negative);
     return {
