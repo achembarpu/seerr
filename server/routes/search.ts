@@ -15,6 +15,10 @@ import {
   explanationTerms,
 } from '@server/lib/smartSearch/explanation';
 import {
+  SmartRankingUnavailable,
+  gemmaSearchEnabled,
+} from '@server/lib/smartSearch/gemmaSearch';
+import {
   recommendationKey,
   recommendationLimit,
   recommendationPageSize,
@@ -158,11 +162,12 @@ const boundedSmartRead =
       res: Response,
       signal: AbortSignal,
       deadline: number
-    ) => Promise<unknown>
+    ) => Promise<unknown>,
+    budget = smartReadBudget
   ): RequestHandler =>
   async (req, res, next) => {
     const controller = new AbortController();
-    const deadline = performance.now() + smartReadBudget;
+    const deadline = performance.now() + budget;
     const timer = setTimeout(() => {
       controller.abort();
       if (!res.headersSent && !res.destroyed) {
@@ -172,7 +177,7 @@ const boundedSmartRead =
           .status(503)
           .json({ message: 'Smart discovery took too long. Try again.' });
       }
-    }, smartReadBudget);
+    }, budget);
     const disconnect = () => {
       clearTimeout(timer);
       controller.abort();
@@ -210,59 +215,79 @@ searchRoutes.post('/smart/warmup', async (req, res) => {
 
 searchRoutes.get(
   '/smart',
-  boundedSmartRead(async (req, res, signal, deadline) => {
-    const query =
-      typeof req.query.query === 'string' ? req.query.query.trim() : '';
-    const status = smartSearch.status();
-    if (!query || !status.enabled)
+  boundedSmartRead(
+    async (req, res, signal, deadline) => {
+      const query =
+        typeof req.query.query === 'string' ? req.query.query.trim() : '';
+      const status = smartSearch.status();
+      if (!query || !status.enabled)
+        return res.status(200).json({
+          results: [],
+          enabled: status.enabled,
+          ready: status.count > 0,
+        });
+      const language = (req.query.language as string) ?? req.locale;
+      const filters = smartFilters(req.query);
+      const options = {
+        ignoreInferred: (typeof req.query.ignoreInferred === 'string'
+          ? req.query.ignoreInferred.split(',')
+          : req.query.ignoreInferred) as InferredFilterKey[] | undefined,
+        ...(req.query.mediaType === 'short' && { shortFilmsOnly: true }),
+      };
+      if (smartSearch.searchNeedsWarmup()) {
+        void smartSearch.warmUp(query.slice(0, 500), language, {
+          filters,
+          options,
+          deadline,
+        });
+        return res.set('Cache-Control', 'no-store').status(202).json({
+          enabled: true,
+          warming: true,
+        });
+      }
+      const ranked = await smartSearch
+        .search(
+          query.slice(0, 500),
+          filters,
+          language,
+          signal,
+          options,
+          deadline
+        )
+        .catch((error: unknown) => {
+          if (error instanceof SmartRankingUnavailable) return undefined;
+          throw error;
+        });
+      if (!ranked) {
+        signal.throwIfAborted();
+        return res
+          .set('Cache-Control', 'no-store')
+          .set('Retry-After', '1')
+          .status(503)
+          .json({
+            message: 'Smart Search ranking is unavailable. Try again.',
+          });
+      }
+      const { matches, inferredFilters, ranking } = ranked;
+      signal.throwIfAborted();
+      const results = (
+        await smartCards(matches, req.user, { query: query.slice(0, 500) })
+      ).map((card, index) => ({
+        ...card,
+        matchScore: matches[index].score,
+        searchMethods: matches[index].methods,
+      }));
+      signal.throwIfAborted();
       return res.status(200).json({
-        results: [],
-        enabled: status.enabled,
-        ready: status.count > 0,
-      });
-    const language = (req.query.language as string) ?? req.locale;
-    const filters = smartFilters(req.query);
-    const options = {
-      ignoreInferred: (typeof req.query.ignoreInferred === 'string'
-        ? req.query.ignoreInferred.split(',')
-        : req.query.ignoreInferred) as InferredFilterKey[] | undefined,
-      ...(req.query.mediaType === 'short' && { shortFilmsOnly: true }),
-    };
-    if (smartSearch.searchNeedsWarmup()) {
-      void smartSearch.warmUp(query.slice(0, 500), language, {
-        filters,
-        options,
-        deadline,
-      });
-      return res.set('Cache-Control', 'no-store').status(202).json({
+        results,
+        inferredFilters,
+        ranking,
         enabled: true,
-        warming: true,
+        ready: smartSearch.status().count > 0,
       });
-    }
-    const { matches, inferredFilters } = await smartSearch.search(
-      query.slice(0, 500),
-      filters,
-      language,
-      signal,
-      options,
-      deadline
-    );
-    signal.throwIfAborted();
-    const results = (
-      await smartCards(matches, req.user, { query: query.slice(0, 500) })
-    ).map((card, index) => ({
-      ...card,
-      matchScore: matches[index].score,
-      searchMethods: matches[index].methods,
-    }));
-    signal.throwIfAborted();
-    return res.status(200).json({
-      results,
-      inferredFilters,
-      enabled: true,
-      ready: smartSearch.status().count > 0,
-    });
-  })
+    },
+    gemmaSearchEnabled() ? 5000 : smartReadBudget
+  )
 );
 
 searchRoutes.get(

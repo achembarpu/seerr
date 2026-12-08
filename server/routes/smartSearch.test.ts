@@ -255,3 +255,18 @@ it('ends stalled search and similar-title requests with a retryable response', a
   );
   assert.equal(call?.arguments[3]?.aborted, true);
 });
+
+it('reports an unavailable required reranker instead of returning fallback titles', async (t) => {
+  const { SmartRankingUnavailable } =
+    await import('../lib/smartSearch/gemmaSearch');
+  t.mock.method(smartSearch, 'searchNeedsWarmup', () => false);
+  search.mock.mockImplementationOnce(async () => {
+    throw new SmartRankingUnavailable('Gemma reranking failed');
+  });
+  const result = await request(app)
+    .get('/api/v1/search/smart')
+    .query({ query: 'quiet animated film about friendship' })
+    .expect(503);
+  assert.equal(result.headers['retry-after'], '1');
+  assert.equal(result.body.results, undefined);
+});

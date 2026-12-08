@@ -27,6 +27,8 @@ import {
   tagEmbeddingText,
 } from './embeddingModel';
 import { EmbeddingEngine } from './engine';
+import { planGemmaSearch } from './gemmaPlan';
+import { gemmaSearchEnabled, rankWithGemma } from './gemmaSearch';
 import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
 import { searchTopic } from './queryIntent';
@@ -181,6 +183,7 @@ const matchesFilters = (doc: SmartDocument, f: SmartFilters): boolean =>
 
 interface CatalogSearchResults {
   matches: SmartMatch[];
+  ranking?: 'gemma';
   inferredFilters?: InferredSearchFilters;
 }
 
@@ -684,7 +687,8 @@ export class SmartSearchService {
             (this.count > 0 &&
               (!!this.restoringTags ||
                 this.engine.phase !== 'ready' ||
-                this.decisions?.needsWarmup === true)))))
+                (!gemmaSearchEnabled() &&
+                  this.decisions?.needsWarmup === true))))))
     );
   }
 
@@ -707,7 +711,7 @@ export class SmartSearchService {
         this.startEngine().catch(() => {
           if (!signal.aborted) this.warmupRetryAt = performance.now() + 30_000;
         }),
-        this.decisions?.warmUp?.(signal),
+        gemmaSearchEnabled() ? undefined : this.decisions?.warmUp?.(signal),
       ]);
     };
     this.warming = Promise.all([
@@ -741,7 +745,8 @@ export class SmartSearchService {
     request?: WarmSearchRequest
   ): void {
     const decisions = this.decisions;
-    if (!decisions?.available) return;
+    const gemma = gemmaSearchEnabled();
+    if (!gemma && !decisions?.available) return;
     const previous = this.warmSearch;
     const now = performance.now();
     const key = request && warmSearchKey(request.filters, request.options);
@@ -769,7 +774,9 @@ export class SmartSearchService {
     const analysis = Promise.resolve(this.catalogInitialized ?? this.count)
       .then((count) =>
         count && !controller.signal.aborted
-          ? decisions.describe(query, controller.signal, language)
+          ? gemma
+            ? planGemmaSearch(query, language)
+            : decisions?.describe(query, controller.signal, language)
           : undefined
       )
       .catch(() => undefined);
@@ -1618,6 +1625,7 @@ export class SmartSearchService {
       }
     };
     try {
+      const gemma = gemmaSearchEnabled();
       const decisions = this.decisions;
       const warming =
         store &&
@@ -1629,8 +1637,9 @@ export class SmartSearchService {
           () => true,
           () => false
         );
-      const analysis =
-        store && decisions
+      const analysis = gemma
+        ? planGemmaSearch(query, language ?? 'en')
+        : store && decisions
           ? await optional(
               async (stage) => {
                 const warming = firstQuery
@@ -1841,8 +1850,10 @@ export class SmartSearchService {
       // inference because its retry hydrates cards. Size the prompt with
       // extra headroom so the model can finish under a tight deadline.
       const preparedFit = prepared?.results !== undefined;
-      const ranked =
-        decisions && ordered.length
+      const gemmaRanking = gemma && ordered.length > 1;
+      const ranked = gemma
+        ? await rankWithGemma(query, constraints, ordered, signal)
+        : decisions && ordered.length
           ? await optional(
               (stage, milliseconds) =>
                 decisions.rerank(
@@ -1859,6 +1870,7 @@ export class SmartSearchService {
       signal?.throwIfAborted();
       return {
         matches: ranked.slice(0, searchShortlistSize),
+        ranking: gemmaRanking ? 'gemma' : undefined,
         inferredFilters: intent.inferredFilters,
       };
     } finally {

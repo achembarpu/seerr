@@ -2,12 +2,13 @@
 # Package the macOS model processes without a Seerr web server or UI assets.
 set -euo pipefail
 
-if [[ $# != 2 ]]; then
-  echo 'Usage: package-macos-inference.sh /path/to/Seerr.app /path/to/inference.tar.gz' >&2
+if [[ $# != 2 && $# != 3 ]]; then
+  echo 'Usage: package-macos-inference.sh /path/to/Seerr.app /path/to/inference.tar.gz [/path/to/gemma-runtime]' >&2
   exit 1
 fi
 resources="$1/Contents/Resources"
 output="$2"
+gemma_runtime="${3:-}"
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/seerr-inference-package.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -24,6 +25,11 @@ pnpm build:server
 mkdir -p "$work/runtime" "$work/app/dist/lib" "$work/app/dist/utils"
 ditto "$resources/runtime/decision" "$work/runtime/decision"
 cp "$resources/runtime/"{node,llama-server} "$work/runtime/"
+if [[ -n "$gemma_runtime" ]]; then
+  /usr/bin/codesign --verify --strict "$gemma_runtime/llama-server"
+  mkdir "$work/runtime/gemma"
+  cp -P "$gemma_runtime/llama-server" "$gemma_runtime/"*.dylib "$work/runtime/gemma/"
+fi
 # The worker disables runtime bytecode writes. Compile the pinned imports
 # before archiving so a fresh LaunchDaemon can reuse them from its read-only tree.
 decision_python="$work/runtime/decision/python"
@@ -32,7 +38,7 @@ site="$decision_python/lib/python3.12/site-packages"
 cp dist/smartSearchInference.js "$work/app/dist/"
 cp dist/utils/appDataVolume.js "$work/app/dist/utils/"
 mkdir "$work/app/dist/lib/smartSearch"
-cp dist/lib/smartSearch/{decisionEngine,embeddingModel,engine,hostInference,modelVerification}.js \
+cp dist/lib/smartSearch/{decisionEngine,embeddingModel,engine,gemmaProtocol,gemmaServer,hostInference,modelVerification}.js \
   "$work/app/dist/lib/smartSearch/"
 printf '%s\n' "$commit" > "$work/BUILD_COMMIT"
 
