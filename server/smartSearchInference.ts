@@ -209,23 +209,23 @@ if (require.main === module) {
   const gemmaBinary = process.env.SEERR_GEMMA_SERVER;
   const gemmaModel = process.env.SEERR_GEMMA_MODEL;
   const keyFile = process.env.SEERR_EMBEDDING_API_KEY_FILE;
-  const gemmaPort = readPort(process.env.SEERR_GEMMA_PORT ?? '46031');
+  const socketPath = process.env.SEERR_GEMMA_SOCKET;
   if (
     gemmaBinary &&
     (!gemmaModel ||
       !keyFile ||
-      gemmaPort === port ||
-      gemmaPort === embeddingPort)
+      !socketPath?.startsWith('/') ||
+      !socketPath.endsWith('.sock'))
   )
     throw new Error('Invalid Gemma inference configuration');
   const gemma =
-    gemmaBinary && gemmaModel && keyFile
+    gemmaBinary && gemmaModel && keyFile && socketPath
       ? startGemmaServer({
           binary: gemmaBinary,
           model: gemmaModel,
           keyFile,
           key,
-          port: gemmaPort,
+          socketPath,
         })
       : undefined;
   const server = inferenceServer(key, embedding, decisions, gemma);
