@@ -5798,6 +5798,10 @@ paths:
                 type: object
                 additionalProperties: true
                 properties:
+                  ranking:
+                    type: string
+                    enum: [gemma]
+                    description: Present when Gemma reranked the results.
                   inferredFilters:
                     type: object
                     properties:

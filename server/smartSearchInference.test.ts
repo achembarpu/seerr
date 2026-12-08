@@ -40,6 +40,13 @@ it('keeps both host models authenticated and works from automatic device selecti
         };
       },
       stop() {},
+    },
+    {
+      async rank(request) {
+        assert.deepEqual(request.cards, ['A mystery', 'A comedy']);
+        return ['A', 'B'];
+      },
+      stop() {},
     }
   );
   server.listen(0, '127.0.0.1');
@@ -53,6 +60,25 @@ it('keeps both host models authenticated and works from automatic device selecti
   const decisions = new DecisionEngine();
   try {
     assert.equal((await fetch(`${base}/v1/models`)).status, 401);
+    const rank = (body: object, secret?: string) =>
+      fetch(base + '/v1/smart-rank', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(secret ? { Authorization: 'Bearer ' + secret } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+    const rankRequest = {
+      query: 'mystery',
+      filters: '{}',
+      cards: ['A mystery', 'A comedy'],
+    };
+    assert.equal((await rank(rankRequest)).status, 401);
+    assert.equal((await rank({ ...rankRequest, cards: [] }, key)).status, 400);
+    const order = await rank(rankRequest, key);
+    assert.equal(order.status, 200);
+    assert.deepEqual(await order.json(), ['A', 'B']);
     await embedding.start(AbortSignal.timeout(2000));
     assert.equal(embedding.activeDevice, 'MTL0');
     assert.deepEqual(await embedding.embed(['query']), [

@@ -10,6 +10,12 @@ import {
   type WorkerQuestion,
 } from './lib/smartSearch/decisionEngine';
 import { EmbeddingEngine, externalModelAlias } from './lib/smartSearch/engine';
+import {
+  gemmaRankBodyLimit,
+  isGemmaRankRequest,
+  type GemmaRankRequest,
+} from './lib/smartSearch/gemmaProtocol';
+import { startGemmaServer } from './lib/smartSearch/gemmaServer';
 import { inferenceKey } from './lib/smartSearch/hostInference';
 
 const embeddingBodyLimit = 1024 * 1024;
@@ -61,6 +67,10 @@ export function inferenceServer(
       questions: Record<string, WorkerQuestion>,
       signal?: AbortSignal
     ): Promise<Record<string, DecisionAnswer | DecisionTextAnswer>>;
+  },
+  gemma?: {
+    rank(request: GemmaRankRequest, signal?: AbortSignal): Promise<string[]>;
+    stop(): void;
   }
 ) {
   const expected = Buffer.from(`Bearer ${secret}`);
@@ -122,6 +132,15 @@ export function inferenceServer(
             encoderIdle = setTimeout(() => embedding.stop(), 15 * 60 * 1000);
             encoderIdle.unref();
           }
+        } else if (
+          request.method === 'POST' &&
+          request.url === '/v1/smart-rank' &&
+          gemma
+        ) {
+          const body = await readJson(request, gemmaRankBodyLimit);
+          if (!isGemmaRankRequest(body))
+            throw new InvalidBody('Invalid ranking request');
+          send(200, await gemma.rank(body, controller.signal));
         } else if (request.method === 'GET' && request.url === '/v1/decision') {
           await decisions.warmUp(controller.signal);
           send(200, { id: decisionModelAlias, device: decisions.activeDevice });
@@ -164,6 +183,7 @@ export function inferenceServer(
     if (encoderIdle) clearTimeout(encoderIdle);
     embedding.stop();
     decisions.stop();
+    gemma?.stop();
   });
   return server;
 }
@@ -185,7 +205,30 @@ if (require.main === module) {
   if (embeddingPort === port)
     throw new Error('Inference ports must be different');
   const embedding = new EmbeddingEngine(undefined, embeddingPort);
-  const server = inferenceServer(inferenceKey(), embedding, decisions);
+  const key = inferenceKey();
+  const gemmaBinary = process.env.SEERR_GEMMA_SERVER;
+  const gemmaModel = process.env.SEERR_GEMMA_MODEL;
+  const keyFile = process.env.SEERR_EMBEDDING_API_KEY_FILE;
+  const gemmaPort = readPort(process.env.SEERR_GEMMA_PORT ?? '46031');
+  if (
+    gemmaBinary &&
+    (!gemmaModel ||
+      !keyFile ||
+      gemmaPort === port ||
+      gemmaPort === embeddingPort)
+  )
+    throw new Error('Invalid Gemma inference configuration');
+  const gemma =
+    gemmaBinary && gemmaModel && keyFile
+      ? startGemmaServer({
+          binary: gemmaBinary,
+          model: gemmaModel,
+          keyFile,
+          key,
+          port: gemmaPort,
+        })
+      : undefined;
+  const server = inferenceServer(key, embedding, decisions, gemma);
   server.listen(port, '127.0.0.1');
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.once(signal, () => {
