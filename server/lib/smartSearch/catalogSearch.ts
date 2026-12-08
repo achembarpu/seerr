@@ -1,9 +1,9 @@
 import { normalizeTitle } from '@server/lib/searchIndex/ranking';
 import { directTagBoost, type CatalogTagEvidence } from './catalogTagIndex';
 import { searchTopic, type SearchQuery } from './queryIntent';
-import { externalRatingEvidence } from './ratingSnapshot';
+import { audienceDownside, externalRatingEvidence } from './ratingSnapshot';
 import {
-  catalogTagKey,
+  isShortFilm,
   plotSearchWords,
   ratingEvidence,
   searchAudienceBonus,
@@ -103,21 +103,6 @@ export function catalogKeywordTopic(topic: string, wording?: string): string {
     `${topic.slice(0, start)} ${topic.slice(start + wording.length)}`
   );
   return plotSearchWords(keywords).length ? keywords : topic;
-}
-
-export function isShortFilm(document: SmartDocument): boolean {
-  if (document.mediaType !== 'movie') return false;
-  if (typeof document.runtime === 'number' && document.runtime > 0)
-    return document.runtime <= 40;
-  const tags = new Set(document.keywords?.map(catalogTagKey));
-  if (tags.has('shortcompilation')) return false;
-  return (
-    tags.has('shortfilm') ||
-    tags.has('shortfilms') ||
-    /^(?:in )?(?:(?:this is )?(?:a|an)|this|the) (?:award-winning |animated |stop[- ]motion |documentary )*short (?:film\b|documentary\b)|^(?:an?|this) (?:animated|stop[- ]motion) short\b/iu.test(
-      document.overview.trim()
-    )
-  );
 }
 
 const key = (d: SmartDocument) =>
@@ -262,6 +247,7 @@ export async function rankCatalogMatches(
           (ratingEvidence(document) +
             2 * externalRatingEvidence(document.catalogRating)) +
         audience -
+        (titleFit ? 0 : 0.13 * audienceDownside(document)) -
         (short && !intent.wantsShorts ? 0.1 : 0);
       return [
         {

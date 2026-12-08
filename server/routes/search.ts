@@ -439,7 +439,7 @@ searchRoutes.get(
         : [];
       signal.throwIfAborted();
       if (matches.length) basis = 'library';
-      else {
+      else if (!known.length && !librarySeeds.length) {
         matches = await smartSearch.catalogDiscovery(
           filters,
           req.locale,

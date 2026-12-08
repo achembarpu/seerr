@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
 import {
+  audienceDownside,
   externalRatingEvidence,
   hydrateCatalogRatings,
   publishRatingSnapshot,
@@ -60,4 +61,18 @@ it('shrinks low-vote ratings and leaves missing evidence neutral', () => {
     externalRatingEvidence(rating) >
       externalRatingEvidence({ ...rating, imdbVotes: 1, tomatoReviews: 1 })
   );
+});
+
+it('distinguishes reliable poor reception from sparse ratings and audience disagreement', () => {
+  const title = { mediaType: 'movie' as const, voteAverage: 4, voteCount: 0 };
+  assert.equal(audienceDownside(title), 0);
+  const sparse = audienceDownside({ ...title, voteCount: 5 });
+  const supported = audienceDownside({ ...title, voteCount: 1_000 });
+  const disputed = audienceDownside({
+    ...title,
+    voteCount: 1_000,
+    catalogRating: { ...rating, imdbRating: 8.5, imdbVotes: 1_000 },
+  });
+  assert.ok(supported > sparse);
+  assert.ok(disputed < supported);
 });

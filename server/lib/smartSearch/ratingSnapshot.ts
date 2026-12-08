@@ -32,6 +32,61 @@ export function externalRatingEvidence(rating?: CatalogRating): number {
   return 0.45 * Math.max(-1, Math.min(1, imdb)) + 0.2 * critics;
 }
 
+/** Evidence against recommending a title, scaled by the number of people who rated it. */
+export function audienceDownside(
+  document: Pick<
+    SmartDocument,
+    'mediaType' | 'voteAverage' | 'voteCount' | 'catalogRating'
+  >
+): number {
+  const { voteAverage, voteCount, catalogRating } = document;
+  // Film and series ratings have different lower ranges in the catalog.
+  const baseline = document.mediaType === 'tv' ? 6.9 : 6.1;
+  const evidence = (
+    average: number | null | undefined,
+    count: number | null | undefined,
+    prior: number,
+    center: number
+  ) => {
+    if (
+      average == null ||
+      !Number.isFinite(average) ||
+      count == null ||
+      !Number.isFinite(count) ||
+      count <= 0
+    )
+      return 0;
+    return (
+      Math.max(-1, Math.min(1, (average - center) / 1.8)) *
+      (count / (count + prior))
+    );
+  };
+  const tmdb = evidence(
+    voteAverage > 0 ? voteAverage : null,
+    voteCount,
+    60,
+    baseline
+  );
+  const imdb = evidence(
+    catalogRating?.imdbRating,
+    catalogRating?.imdbVotes,
+    250,
+    baseline
+  );
+  const critics = evidence(
+    catalogRating?.tomatoScore == null ? null : catalogRating.tomatoScore / 10,
+    catalogRating?.tomatoReviews,
+    30,
+    6.6
+  );
+  // Audience disagreement can reflect taste. Critics have a smaller effect
+  // because the Tomatometer measures the share of positive reviews.
+  return Math.max(
+    0,
+    -Math.min(tmdb, imdb) - 0.65 * Math.max(0, tmdb, imdb) - 0.25 * critics
+  );
+}
+
 export async function ratingSnapshotVersion(filename: string) {
   try {
     const file = await stat(filename, { bigint: true });

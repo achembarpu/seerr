@@ -613,3 +613,31 @@ async function withCatalog(
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+it('keeps a requested exact title visible even when its audience rating is poor', async () => {
+  await withCatalog(async (service, store) => {
+    await store.upsertBatch([
+      {
+        document: movie(1, {
+          title: 'The Lantern Hour',
+          overview: 'The Lantern Hour follows the operator of a lighthouse.',
+          voteAverage: 4,
+          voteCount: 1000,
+        }),
+        vector: quantize([1, 0]),
+      },
+      {
+        document: movie(2, {
+          title: 'The Lighthouse Hour',
+          overview: 'The operator tells the story of The Lantern Hour.',
+          voteAverage: 8,
+          voteCount: 1000,
+        }),
+        vector: quantize([1, 0]),
+      },
+    ]);
+    const result = await service.search('The Lantern Hour', {});
+    assert.equal(result.matches[0]?.document.sourceId, '1');
+    assert.ok(result.matches.some(({ document }) => document.sourceId === '2'));
+  });
+});

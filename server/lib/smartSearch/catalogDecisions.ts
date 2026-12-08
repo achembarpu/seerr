@@ -1,12 +1,11 @@
 import { LRUCache } from 'lru-cache';
-import { isShortFilm } from './catalogSearch';
 import type { DecisionEngine } from './decisionEngine';
 import {
   searchTopic,
   understandSearchQuery,
   type SearchQuery,
 } from './queryIntent';
-import { documentText, type SmartMatch } from './store';
+import { documentText, isShortFilm, type SmartMatch } from './store';
 import type { SmartDocument } from './types';
 
 function titleEvidence(
