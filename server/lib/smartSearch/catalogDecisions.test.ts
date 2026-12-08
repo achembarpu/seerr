@@ -107,6 +107,43 @@ it('can promote the seventeenth candidate without reranking the whole list', asy
   assert.deepEqual(ranked.slice(18), candidates.slice(18));
 });
 
+it('preserves a useful wider slate as a rerank budget gets tighter', async () => {
+  const candidates = Array.from({ length: 20 }, (_, i) => {
+    const row = match(`Fishing Adventure ${i}`, 0.8 - i * 0.002);
+    row.document.keywords = ['sailing', 'family bonds'];
+    row.topics = ['family bonds'];
+    return row;
+  });
+  const decisions = new CatalogDecisions({
+    available: true,
+    stop() {},
+    async decideWithText() {
+      throw new Error('Unexpected interpretation');
+    },
+    async decide(state, questions) {
+      const ids = Object.keys(questions.fit.criteria);
+      assert.equal(ids.length, 18);
+      assert.match(String(state), /r17: Fishing Adventure 17.*family bonds/);
+      return {
+        fit: {
+          choice: 'r17',
+          confidence: 1,
+          probabilities: Object.fromEntries(
+            ids.map((id) => [id, Number(id === 'r17')])
+          ),
+        },
+      };
+    },
+  });
+  const ranked = await decisions.rerank(
+    'quiet films about sailing',
+    candidates,
+    undefined,
+    445
+  );
+  assert.equal(ranked[0], candidates[17]);
+});
+
 it('shortens evidence and then candidate count as the rerank budget shrinks', async () => {
   const candidates = Array.from({ length: 16 }, (_, index) => {
     const candidate = match(`Fishing Story ${index}`, 0.6 - index * 0.001);
@@ -213,7 +250,7 @@ it('keeps catalog tags in the smallest rerank budget', async () => {
     undefined,
     310
   );
-  assert.match(prompt ?? '', /r0: Fishing Story 0 \| fishing/);
+  assert.match(prompt ?? '', /r0: Fishing Story 0\|fishing/);
   assert.doesNotMatch(prompt ?? '', /rough waters/);
 });
 

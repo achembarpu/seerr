@@ -221,8 +221,19 @@ searchRoutes.get(
         ready: status.count > 0,
       });
     const language = (req.query.language as string) ?? req.locale;
+    const filters = smartFilters(req.query);
+    const options = {
+      ignoreInferred: (typeof req.query.ignoreInferred === 'string'
+        ? req.query.ignoreInferred.split(',')
+        : req.query.ignoreInferred) as InferredFilterKey[] | undefined,
+      ...(req.query.mediaType === 'short' && { shortFilmsOnly: true }),
+    };
     if (smartSearch.searchNeedsWarmup()) {
-      void smartSearch.warmUp(query.slice(0, 500), language);
+      void smartSearch.warmUp(query.slice(0, 500), language, {
+        filters,
+        options,
+        deadline,
+      });
       return res.set('Cache-Control', 'no-store').status(202).json({
         enabled: true,
         warming: true,
@@ -230,15 +241,10 @@ searchRoutes.get(
     }
     const { matches, inferredFilters } = await smartSearch.search(
       query.slice(0, 500),
-      smartFilters(req.query),
+      filters,
       language,
       signal,
-      {
-        ignoreInferred: (typeof req.query.ignoreInferred === 'string'
-          ? req.query.ignoreInferred.split(',')
-          : req.query.ignoreInferred) as InferredFilterKey[] | undefined,
-        ...(req.query.mediaType === 'short' && { shortFilmsOnly: true }),
-      },
+      options,
       deadline
     );
     signal.throwIfAborted();
@@ -261,7 +267,7 @@ searchRoutes.get(
 
 searchRoutes.get(
   '/smart/recommendations',
-  boundedSmartRead(async (req, res, signal) => {
+  boundedSmartRead(async (req, res, signal, deadline) => {
     if (!req.user)
       return res.status(401).json({ message: 'User missing from request.' });
     res.set('Cache-Control', 'private, no-store');
@@ -269,7 +275,7 @@ searchRoutes.get(
     const { preview, page, size, offset, limit } = recommendationWindow(
       req.query
     );
-    const depth = preview ? { preview, limit } : { limit };
+    const depth = preview ? { preview, limit, deadline } : { limit, deadline };
 
     const userId = req.user.id;
     const timestamp = (date: Date | undefined) => {
