@@ -30,6 +30,9 @@ const genreNames: Record<number, string> = {
   10749: 'romance',
   10751: 'family',
   10752: 'war',
+  10759: 'action adventure',
+  10765: 'science fiction fantasy',
+  10768: 'war politics',
 };
 
 export class SmartRankingUnavailable extends Error {}

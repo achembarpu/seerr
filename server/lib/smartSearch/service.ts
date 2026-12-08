@@ -1638,7 +1638,7 @@ export class SmartSearchService {
           () => false
         );
       const analysis = gemma
-        ? planGemmaSearch(query, language ?? 'en')
+        ? planGemmaSearch(query, language ?? 'en', filters.mediaType)
         : store && decisions
           ? await optional(
               async (stage) => {

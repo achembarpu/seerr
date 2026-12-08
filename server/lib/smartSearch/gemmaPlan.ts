@@ -1,5 +1,8 @@
 import type { SearchQuery } from './queryIntent';
 import { requestedLanguage } from './queryMetadata';
+import { formatGenres, type SmartMediaType } from './types';
+
+const movieOnlyGenres = new Set([27, 36, 53, 10402, 10749]);
 const year = '((?:18|19|20|21)\\d{2})';
 const ranges = new RegExp(
   String.raw`\b(?:released\s+|premiered\s+|came out\s+)?(?:between|from)\s+${year}\s+(?:and|to|through)\s+${year}\b`,
@@ -129,7 +132,11 @@ function evidence(pattern: RegExp, head: string) {
     : undefined;
 }
 
-export function planGemmaSearch(query: string, locale: string): SearchQuery {
+export function planGemmaSearch(
+  query: string,
+  locale: string,
+  mediaType?: SmartMediaType
+): SearchQuery {
   const plan = explicitFields(query, locale);
   const head = query.split(narrative, 1)[0];
   const ambiguous = alternative.test(head);
@@ -161,6 +168,13 @@ export function planGemmaSearch(query: string, locale: string): SearchQuery {
     ? undefined
     : (genres.find(([n]) => n === 16) ??
       (genres.length === 1 ? genres[0] : undefined));
+  const genre = selected?.[0];
+  const tvGenre =
+    genre === undefined
+      ? undefined
+      : ([...formatGenres].find(([, movies]) => movies.includes(genre))?.[0] ??
+        (movieOnlyGenres.has(genre) ? undefined : genre));
+  const genreHint = (mediaType ?? format) === 'tv' ? tvGenre : genre;
   let topic = clean(query);
   if (word?.index !== undefined) {
     const animationWord = word[0].match(/\banimated\b/i)?.[0];
@@ -174,8 +188,8 @@ export function planGemmaSearch(query: string, locale: string): SearchQuery {
   return {
     ...plan,
     format,
-    genreHint: selected?.[0],
-    genreWording: selected?.[1],
+    genreHint,
+    genreWording: genreHint === undefined ? undefined : selected?.[1],
     topic: topic || clean(query),
   };
 }
