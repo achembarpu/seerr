@@ -787,10 +787,29 @@ function scoreRecommendationPools(
         // seed. Missing vectors leave room for a strong provider consensus.
         const quality =
           qualityPrior(document, mode) * calibration.qualityWeight;
+        const sharedGenreIds = seed
+          ? document.genreIds.filter((id) =>
+              seed.document.genreIds.includes(id)
+            )
+          : undefined;
+        const genreAgreement =
+          seed && sharedGenreIds?.length
+            ? sharedGenreIds.length /
+              Math.sqrt(
+                document.genreIds.length * seed.document.genreIds.length
+              )
+            : 0;
+        // Rank qualified titles by evidence that can be compared across lanes.
+        // A broad tag-vector hit should not outrank a compatible story just
+        // because only one of the two also entered through tag retrieval.
+        const seedFit =
+          0.12 * Math.min(0.85, genreAgreement) -
+          0.2 * Math.max(0, tagBonus - topicBonus);
         const score =
           mode === 'catalog'
             ? (match?.score ?? 0)
             : affinity +
+              seedFit +
               (semantic !== undefined && semantic < threshold
                 ? Math.min(0, quality)
                 : quality) -
@@ -842,11 +861,7 @@ function scoreRecommendationPools(
               (tagSupport || tagBonus) && fit >= -0.045
                 ? matchedTopics
                 : undefined,
-            sharedGenreIds: seed
-              ? document.genreIds.filter((id) =>
-                  seed.document.genreIds.includes(id)
-                )
-              : undefined,
+            sharedGenreIds,
           },
         };
         const candidate = candidates.get(id);

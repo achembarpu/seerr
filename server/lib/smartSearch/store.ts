@@ -88,14 +88,40 @@ type Row = {
   hash: string;
   voteCount: number;
 };
-const denseVoteBonuses = Array.from(
-  { length: 1001 },
-  (_, votes) => 0.015 * (Math.log1p(votes) / Math.log(1001))
+const neighborAudience = {
+  rankCap: 0.04,
+  buckets: 1000,
+  votePrior: 80,
+  ratingFloor: 6,
+  ratingRange: 2.4,
+};
+// Add a bounded audience prior to the single neighbor heap. The cosine stored
+// with each hit stays comparable with candidates from other retrieval paths.
+const neighborAudienceColumn = `CAST(${neighborAudience.buckets}.0
+  * (voteCount / (voteCount + ${neighborAudience.votePrior}.0))
+  * max(0.0, min(1.0, (voteAverage - ${neighborAudience.ratingFloor}.0) / ${neighborAudience.ratingRange})) AS INTEGER)`;
+const titleAudienceBonuses = Array.from(
+  { length: neighborAudience.buckets + 1 },
+  (_, bucket) => neighborAudience.rankCap * (bucket / neighborAudience.buckets)
 );
-
-const nativeVoteBonuses = Buffer.from(
-  Float64Array.from(denseVoteBonuses).buffer
+const nativeTitleAudienceBonuses = Buffer.from(
+  Float64Array.from(titleAudienceBonuses).buffer
 );
+const neighborAudienceBonus = (votes: number, average: number) => {
+  const rating = Math.max(
+    0,
+    Math.min(
+      1,
+      (average - neighborAudience.ratingFloor) / neighborAudience.ratingRange
+    )
+  );
+  const bucket = Math.floor(
+    neighborAudience.buckets *
+      (votes / (votes + neighborAudience.votePrior)) *
+      rating
+  );
+  return titleAudienceBonuses[bucket] ?? 0;
+};
 // Search uses audience evidence during candidate selection as well as ranking.
 export const searchAudienceBonus = (votes: number) =>
   0.18 * Math.min(1, Math.log1p(Math.max(0, votes)) / Math.log1p(1000));
@@ -119,10 +145,39 @@ const searchVoteBonuses = Buffer.from(
   Float64Array.from({ length: 1001 }, (_, votes) => searchAudienceBonus(votes))
     .buffer
 );
+const neighborVoteBonus = (votes: number) =>
+  0.015 * Math.min(1, Math.log1p(votes) / Math.log1p(1000));
+const neighborVoteBonuses = Array.from(
+  { length: 1001 },
+  (_, votes) => 0.015 * (Math.log1p(votes) / Math.log(1001))
+);
+const nativeNeighborVoteBonuses = Buffer.from(
+  Float64Array.from(neighborVoteBonuses).buffer
+);
+const vectorRankings = {
+  catalog: {
+    voteColumn: 'min(voteCount, 1000)',
+    voteTable: searchVoteBonuses,
+    bonus: searchAudienceBonus,
+  },
+  neighbors: {
+    voteColumn: 'voteCount',
+    voteTable: nativeNeighborVoteBonuses,
+    bonus: (votes: number) =>
+      neighborVoteBonuses[votes] ?? neighborVoteBonus(votes),
+  },
+  titleNeighbors: {
+    voteColumn: neighborAudienceColumn,
+    voteTable: nativeTitleAudienceBonuses,
+    bonus: neighborAudienceBonus,
+  },
+};
+type VectorRanking = keyof typeof vectorRankings;
 const littleEndian = endianness() === 'LE';
 
 type NeighborOptions = {
   retain?: number;
+  preferAudience?: boolean;
   fullScan?: (scan: () => Promise<DenseHit[][]>) => Promise<DenseHit[][]>;
 };
 type DenseHit = { id: number; score: number; document?: string };
@@ -2645,7 +2700,7 @@ export class SmartStore {
     params: (string | number)[],
     limit: number,
     signal?: AbortSignal,
-    catalog = false
+    ranking: VectorRanking = 'neighbors'
   ): Promise<DenseHit[][] | undefined> {
     if (
       !this.vectorExtension ||
@@ -2667,8 +2722,7 @@ export class SmartStore {
         ).catch(() => [])
       ).length > 0;
     if (!this.nativeRankedBatch) return undefined;
-    const voteColumn = catalog ? 'min(voteCount, 1000)' : 'voteCount';
-    const voteTable = catalog ? searchVoteBonuses : nativeVoteBonuses;
+    const { voteColumn, voteTable } = vectorRankings[ranking];
     const headQuery = `SELECT
       (SELECT value FROM smart_state WHERE key='compactEpoch') AS epoch,
       COALESCE((SELECT MAX(seq) FROM smart_neighbor_changes), 0) AS sequence,
@@ -2813,7 +2867,7 @@ export class SmartStore {
     limit: number,
     signal?: AbortSignal,
     readAhead = false,
-    catalog = false
+    ranking: VectorRanking = 'neighbors'
   ): Promise<DenseHit[][] | undefined> {
     if (
       limit > 1024 ||
@@ -2839,8 +2893,7 @@ export class SmartStore {
       await (this.denseReadAhead ??= this.readAheadDensePages(snapshot));
     }
     signal?.throwIfAborted();
-    const voteColumn = catalog ? 'min(voteCount, 1000)' : 'voteCount';
-    const voteTable = catalog ? searchVoteBonuses : nativeVoteBonuses;
+    const { voteColumn, voteTable } = vectorRankings[ranking];
     const interrupt = () => snapshot.interrupt();
     signal?.addEventListener('abort', interrupt, { once: true });
     try {
@@ -2969,7 +3022,7 @@ export class SmartStore {
         limit,
         signal,
         undefined,
-        catalog
+        catalog ? 'catalog' : 'neighbors'
       )
     )[0];
   }
@@ -2990,11 +3043,21 @@ export class SmartStore {
     limit: number,
     options: NeighborOptions = {}
   ): Promise<SmartMatch[][]> {
-    if (limit > 250) return this.searchVectors(vectors, filters, limit);
+    const ranking = options.preferAudience ? 'titleNeighbors' : 'neighbors';
+    if (limit > 250)
+      return this.searchVectors(
+        vectors,
+        filters,
+        limit,
+        undefined,
+        undefined,
+        ranking
+      );
     const scope = JSON.stringify([
       vectors.map((vector) => vector.toString('base64')),
       filters,
       Math.min(250, Math.max(limit, options.retain ?? limit)),
+      ranking,
     ]);
     const pending = this.neighborWork.get(scope);
     if (pending) {
@@ -3012,7 +3075,8 @@ export class SmartStore {
       filters,
       limit,
       undefined,
-      options
+      options,
+      ranking
     ).finally(() => this.neighborWork.delete(scope));
     this.neighborWork.set(scope, { limit, promise });
     return promise;
@@ -3024,7 +3088,7 @@ export class SmartStore {
     limit: number,
     signal?: AbortSignal,
     neighbors?: NeighborOptions,
-    catalog = false
+    ranking: VectorRanking = 'neighbors'
   ): Promise<SmartMatch[][]> {
     signal?.throwIfAborted();
     if (this.closing) throw new Error('Search index is closing');
@@ -3041,12 +3105,13 @@ export class SmartStore {
           vectors,
           filters,
           limit,
-          neighbors
+          neighbors,
+          ranking
         );
       const hits = await this.scanDense(snapshot, vectors, filters, limit, {
         signal,
         transient,
-        catalog,
+        ranking,
       });
       if (transient)
         return hits.map((group) =>
@@ -3098,12 +3163,12 @@ export class SmartStore {
       signal,
       transient,
       ids,
-      catalog = false,
+      ranking = 'neighbors',
     }: {
       signal?: AbortSignal;
       transient?: boolean;
       ids?: ReadonlySet<number>;
-      catalog?: boolean;
+      ranking?: VectorRanking;
     } = {}
   ): Promise<DenseHit[][]> {
     const conditions = ['id > ?'];
@@ -3156,7 +3221,7 @@ export class SmartStore {
           params,
           limit,
           signal,
-          catalog
+          ranking
         );
         if (parallel) return parallel;
       }
@@ -3169,7 +3234,7 @@ export class SmartStore {
         limit,
         signal,
         !ids && !filters.language,
-        catalog
+        ranking
       );
       if (native) return native;
     }
@@ -3186,9 +3251,12 @@ export class SmartStore {
     for (;;) {
       signal?.throwIfAborted();
       const rows = await this.all<
-        Pick<Row, 'id' | 'vector' | 'voteCount'> & { document?: string }
+        Pick<Row, 'id' | 'vector' | 'voteCount'> & {
+          voteAverage: number;
+          document?: string;
+        }
       >(
-        `SELECT id, vector, voteCount${transient ? ', (SELECT document FROM smart_documents WHERE id=smart_vectors.id) AS document' : ''} FROM smart_vectors ${scanIndex} WHERE ${conditions.join(' AND ')} ORDER BY id LIMIT 1024`,
+        `SELECT id, vector, voteCount, voteAverage${transient ? ', (SELECT document FROM smart_documents WHERE id=smart_vectors.id) AS document' : ''} FROM smart_vectors ${scanIndex} WHERE ${conditions.join(' AND ')} ORDER BY id LIMIT 1024`,
         [after, ...params],
         snapshot
       );
@@ -3198,10 +3266,7 @@ export class SmartStore {
         // This bonus is independent of the query. Keep the exact order
         // when scanning several independent seeds in the same transaction.
         const votes = Math.max(0, row.voteCount);
-        const bonus = catalog
-          ? searchAudienceBonus(votes)
-          : (denseVoteBonuses[votes] ??
-            0.015 * Math.min(1, Math.log1p(votes) / Math.log(1001)));
+        const bonus = vectorRankings[ranking].bonus(votes, row.voteAverage);
         const candidate = new Int8Array(
           row.vector.buffer,
           row.vector.byteOffset,
@@ -3238,7 +3303,8 @@ export class SmartStore {
     vectors: readonly Buffer[],
     filters: SmartFilters,
     limit: number,
-    { retain = limit, fullScan }: NeighborOptions
+    { retain = limit, fullScan }: NeighborOptions,
+    ranking: VectorRanking
   ): Promise<SmartMatch[][]> {
     const retained = Math.min(250, Math.max(limit, retain));
     const scope = [
@@ -3256,7 +3322,7 @@ export class SmartStore {
       )
     )
       return this.loadDenseDocuments(
-        await this.scanDense(snapshot, vectors, filters, limit),
+        await this.scanDense(snapshot, vectors, filters, limit, { ranking }),
         snapshot
       );
     const [history] = await this.all<{
@@ -3285,7 +3351,12 @@ export class SmartStore {
       canBeExhaustive: boolean;
     };
     const queries: Query[] = vectors.map((vector) => {
-      const key = JSON.stringify([vector.toString('base64'), retained, scope]);
+      const key = JSON.stringify([
+        vector.toString('base64'),
+        retained,
+        scope,
+        ...(ranking === 'titleNeighbors' ? [neighborAudience] : []),
+      ]);
       return {
         vector,
         key,
@@ -3434,7 +3505,8 @@ export class SmartStore {
           snapshot,
           cold.map(({ vector }) => vector),
           filters,
-          capacity
+          capacity,
+          { ranking }
         );
       const groups = await (fullScan ? fullScan(scan) : scan());
       cold.forEach((query, index) => {
@@ -3447,7 +3519,7 @@ export class SmartStore {
         refresh.map(({ vector }) => vector),
         filters,
         capacity,
-        { ids: refreshIds }
+        { ids: refreshIds, ranking }
       );
       refresh.forEach((query, index) => {
         query.hits = groups[index].slice(0, query.safeCount);
