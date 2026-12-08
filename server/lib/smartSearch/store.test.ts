@@ -91,6 +91,34 @@ it('tracks local and external document changes without invalidating on local lex
   }
 });
 
+it('uses audience evidence to select close neighbors and refreshes on rating-only updates', async () => {
+  const { directory, store } = await versionTestStore();
+  const seed = quantize([1, 0]);
+  try {
+    await store.upsert(doc('1', { voteAverage: 4.5, voteCount: 1000 }), seed);
+    await store.upsert(
+      doc('2', { voteAverage: 8.6, voteCount: 1000 }),
+      quantize([1, 0.19])
+    );
+    const nearest = async () =>
+      (
+        await store.searchNeighbors([seed], {}, 1, { preferAudience: true })
+      )[0][0];
+    const [usual] = await store.searchNeighbors([seed], {}, 1);
+    assert.equal(usual[0].document.sourceId, '1');
+    const rated = await nearest();
+    assert.equal(rated.document.sourceId, '2');
+    assert.ok(rated.score < 1);
+    await store.upsert(doc('1', { voteAverage: 8.6, voteCount: 1000 }), seed);
+    const exact = await nearest();
+    assert.equal(exact.document.sourceId, '1');
+    assert.equal(exact.score, 1);
+  } finally {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it('filters and ranks text matches for a document without a vector', async () => {
   const store = new SmartStore(':memory:');
   try {

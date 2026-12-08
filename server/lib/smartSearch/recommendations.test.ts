@@ -126,6 +126,39 @@ it('leaves a shelf short when candidates lack viewing fit or supporting evidence
   );
 });
 
+it('prefers a corroborated, well-rated seed fit to an isolated tag-vector hit', () => {
+  const seed = document('seed', { genreIds: [12, 16, 10751, 14] });
+  const compatible = document('compatible', {
+    genreIds: [12, 16, 10751, 878],
+    voteAverage: 8.2,
+    voteCount: 1500,
+  });
+  const tagHit = document('tag-hit', {
+    genreIds: [16, 10751, 35],
+    voteAverage: 7.0,
+    voteCount: 160,
+  });
+  const shortlist = rankRecommendationPools(
+    [
+      {
+        seed: { document: seed, vector: quantize([1, 0]) },
+        recency: 1,
+        local: [{ document: compatible, score: 0.69 }],
+        tagNeighbors: [{ document: tagHit, score: 0.78 }],
+        remote: [],
+      },
+    ],
+    new Map([['movie:tag-hit', quantize([0.6, 0.8])]]),
+    12,
+    [],
+    'similar'
+  );
+  assert.deepEqual(
+    shortlist.map(({ document }) => document.sourceId),
+    ['compatible', 'tag-hit']
+  );
+});
+
 it('prefers the anchor’s viewing format when story matches are close', () => {
   const rank = (runtime: number) =>
     rankRecommendationPools(

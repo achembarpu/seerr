@@ -2060,6 +2060,7 @@ export class SmartSearchService {
         extendedRecommendationNeighbors,
         {
           retain: extendedRecommendationNeighbors,
+          preferAudience: true,
           fullScan: (scan) => this.runDenseScan(scan),
         }
       )
