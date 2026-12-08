@@ -401,7 +401,8 @@ it('uses saved titles only for their owner and keeps their recommendation work l
   requestRows = [{ media: { mediaType: 'movie', tmdbId: 91 } }];
   try {
     const previous = recommendations.mock.calls.length;
-    await request(app)
+    const catalogCalls = catalog.mock.callCount();
+    const { body } = await request(app)
       .get('/search/smart/recommendations?preview=true')
       .expect(200);
     assert.deepEqual((watchlistQuery as { where: object }).where, {
@@ -431,13 +432,23 @@ it('uses saved titles only for their owner and keeps their recommendation work l
       { type: 'tv', id: '77', basis: 'watchlist' },
     ]);
     assert.ok(call.arguments[3]?.localOnly);
-    const fallback = catalog.mock.calls.at(-1);
-    assert.deepEqual(fallback?.arguments[2], call.arguments[0]);
-    assert.equal(fallback?.arguments[3], 12);
+    assert.equal(catalog.mock.callCount(), catalogCalls);
+    assert.deepEqual(body.results, []);
   } finally {
     watchlistRows = [];
     requestRows = [];
   }
+});
+
+it('offers catalog discovery when there is no seed for a recommendation', async () => {
+  const catalogCalls = catalog.mock.callCount();
+  const previous = recommendations.mock.callCount();
+  await request(app)
+    .get('/search/smart/recommendations?preview=true')
+    .expect(200);
+  assert.equal(recommendations.mock.callCount(), previous);
+  assert.equal(catalog.mock.callCount(), catalogCalls + 1);
+  assert.deepEqual(catalog.mock.calls.at(-1)?.arguments[2], []);
 });
 
 it('serves one ranked movie or TV list across the related title routes', async (t) => {

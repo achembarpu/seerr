@@ -227,6 +227,21 @@ const ftsTerms = (words: readonly string[], allowPrefixes = false): string =>
     )
     .join(' OR ');
 
+export function isShortFilm(document: SmartDocument): boolean {
+  if (document.mediaType !== 'movie') return false;
+  if (typeof document.runtime === 'number' && document.runtime > 0)
+    return document.runtime <= 40;
+  const tags = new Set(document.keywords?.map(catalogTagKey));
+  if (tags.has('shortcompilation')) return false;
+  return (
+    tags.has('shortfilm') ||
+    tags.has('shortfilms') ||
+    /^(?:in )?(?:(?:this is )?(?:a|an)|this|the) (?:award-winning |animated |stop[- ]motion |documentary )*short (?:film\b|documentary\b)|^(?:an?|this) (?:animated|stop[- ]motion) short\b/iu.test(
+      document.overview.trim()
+    )
+  );
+}
+
 // Only explicit keyword arrays are published. An empty string is the
 // coverage row for titles whose source returned no keywords.
 const storedKeywords = (document: string): string =>

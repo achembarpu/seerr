@@ -85,6 +85,73 @@ it('uses a second interest and demotes near-identical plots without forcing weak
   );
 });
 
+it('leaves a shelf short when candidates lack viewing fit or supporting evidence', () => {
+  const seed = document('seed', { runtime: 95 });
+  const sparseStrong = document('little-known', {
+    voteAverage: 0,
+    voteCount: 0,
+    runtime: 90,
+  });
+  const sparseWeak = document('unsubstantiated', {
+    voteAverage: 0,
+    voteCount: 0,
+  });
+  const poor = document('poor reception', {
+    voteAverage: 4,
+    voteCount: 600,
+    runtime: 98,
+  });
+  const shortlist = rankRecommendationPools(
+    [
+      {
+        seed: { document: seed, vector: quantize([1, 0]) },
+        recency: 1,
+        local: [
+          { document: sparseStrong, score: 0.85 },
+          { document: document('good feature', { runtime: 110 }), score: 0.71 },
+          { document: poor, score: 0.51 },
+          { document: sparseWeak, score: 0.47 },
+        ],
+        remote: [],
+      },
+    ],
+    new Map(),
+    12,
+    [],
+    'similar'
+  );
+  assert.deepEqual(
+    shortlist.map(({ document }) => document.sourceId),
+    ['little-known', 'good feature']
+  );
+});
+
+it('prefers the anchor’s viewing format when story matches are close', () => {
+  const rank = (runtime: number) =>
+    rankRecommendationPools(
+      [
+        {
+          seed: {
+            document: document('seed', { runtime }),
+            vector: quantize([1, 0]),
+          },
+          recency: 1,
+          local: [
+            { document: document('short', { runtime: 12 }), score: 0.75 },
+            { document: document('feature', { runtime: 95 }), score: 0.73 },
+          ],
+          remote: [],
+        },
+      ],
+      new Map(),
+      1,
+      [],
+      'similar'
+    )[0].document.sourceId;
+  assert.equal(rank(100), 'feature');
+  assert.equal(rank(12), 'short');
+});
+
 it('compares good neighbors across seeds with different cosine baselines', () => {
   const pool = (name: string, nearest: number, neighborhood: number) => ({
     recency: 1,
@@ -305,7 +372,7 @@ it('checks upstream candidates against indexed plots and keeps strong sparse mat
   );
   assert.deepEqual(
     ranked.map(({ document }) => document.sourceId),
-    ['small', 'both', 'unrelated']
+    ['small', 'both']
   );
   assert.deepEqual(ranked[1].methods, ['semantic', 'tmdb-recommendation']);
 });
@@ -597,7 +664,7 @@ it('keeps agreement from both provider lists when synopsis evidence is missing',
   assert.equal(second.document.sourceId, 'from-recommended');
 });
 
-it('deduplicates translated title families and preserves a relevance gap', () => {
+it('deduplicates translated title families and leaves out weak matches', () => {
   const local = [
     {
       document: document('original', {
@@ -625,7 +692,7 @@ it('deduplicates translated title families and preserves a relevance gap', () =>
       score: 0.3,
     },
   ];
-  const [first, second, third, fourth] = rankRecommendationPools(
+  const ranked = rankRecommendationPools(
     [{ recency: 1, local, remote: [] }],
     new Map(),
     4,
@@ -633,10 +700,10 @@ it('deduplicates translated title families and preserves a relevance gap', () =>
     'similar'
   );
   assert.deepEqual(
-    [first, second, third, fourth].map(({ document }) => document.sourceId),
-    ['original', 'alternative', 'duplicate', 'long-shot']
+    ranked.map(({ document }) => document.sourceId),
+    ['original', 'alternative', 'duplicate']
   );
-  assert.ok(third.relevanceScore! > second.relevanceScore!);
+  assert.ok(ranked[2].relevanceScore! > ranked[1].relevanceScore!);
 });
 
 it('does not treat unrelated titles with the same colon prefix as duplicates', () => {
@@ -1238,7 +1305,7 @@ it('uses tone to separate weak neighbors without suppressing corroborated drama'
   assert.ok(pos('corroborated drama') < pos('different tone'));
 });
 
-it('uses reverse catalog links for an unindexed seed and keeps weak links deeper', () => {
+it('uses convincing reverse catalog links for an unindexed seed', () => {
   const links = [
     {
       document: document('strong'),
@@ -1264,7 +1331,7 @@ it('uses reverse catalog links for an unindexed seed and keeps weak links deeper
   const matches = rankRecommendationPools([pool], new Map(), 12);
   assert.deepEqual(
     matches.map(({ document }) => document.sourceId),
-    ['strong', 'weak']
+    ['strong']
   );
   assert.deepEqual(matches[0].methods, ['tmdb-recommendation']);
 

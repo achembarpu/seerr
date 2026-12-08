@@ -1521,7 +1521,7 @@ describe('bounded search work', () => {
   });
 });
 
-it('uses ratings only to resolve close library-recommendation matches', async () => {
+it('uses ratings among close library matches and leaves out weak plot matches', async () => {
   const engine = {
     phase: 'ready' as const,
     downloadBytes: 0,
@@ -1612,7 +1612,7 @@ it('uses ratings only to resolve close library-recommendation matches', async ()
     {}
   );
   assert.equal(result[0].document.sourceId, 'higher');
-  assert.ok(result.findIndex((item) => item.document.sourceId === 'weak') > 1);
+  assert.ok(result.every(({ document }) => document.sourceId !== 'weak'));
 });
 
 it('uses an established rating to break close similar-title ties', async () => {
@@ -1932,7 +1932,7 @@ it('reuses indexed and computed vectors only for identical remote descriptions',
   const result = await service.similar('movie', '1', {});
   assert.deepEqual(
     result.map((item) => item.document.sourceId),
-    ['3', '2']
+    ['3']
   );
   assert.equal(embedded.length, 1);
   assert.match(embedded[0], /Unrelated/);

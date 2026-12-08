@@ -1,7 +1,12 @@
 import type { CatalogRecommendation } from './catalogRecommendations';
 import { embeddingModel } from './embeddingModel';
-import { externalRatingEvidence } from './ratingSnapshot';
-import { catalogTagKey, ratingEvidence, type SmartMatch } from './store';
+import { audienceDownside, externalRatingEvidence } from './ratingSnapshot';
+import {
+  catalogTagKey,
+  isShortFilm,
+  ratingEvidence,
+  type SmartMatch,
+} from './store';
 import {
   formatGenres,
   type RelatedDocument,
@@ -136,40 +141,44 @@ export interface RecommendationPool {
 const genreProfile = (doc: SmartDocument) =>
   new Set(doc.genreIds.flatMap((id) => formatGenres.get(id) ?? id));
 
-function storyPrior(seed: SmartDocument, doc: SmartDocument): number {
+function prepareStoryPrior(seed: SmartDocument) {
   const genres = genreProfile(seed);
-  const other = genreProfile(doc);
   const distinctive = [...genres].filter((id) => id !== 18 && id !== 36);
-  const shared = distinctive.filter((id) => other.has(id)).length;
-  const genreFit = shared ? (2 * shared) / (genres.size + other.size) : 0;
-  let tagFit = 0;
-  if (seed.keywords?.length && doc.keywords?.length) {
-    const seedTags = new Set(seed.keywords.map(catalogTagKey).filter(Boolean));
-    const tags = new Set(doc.keywords.map(catalogTagKey).filter(Boolean));
-    const shared = [...tags].filter((tag) => seedTags.has(tag)).length;
-    if (shared) tagFit = (2 * shared) / (seedTags.size + tags.size);
-  }
-  const mismatched = (genre: number) =>
-    genres.size && other.size && genres.has(genre) !== other.has(genre);
-  const genreMismatch =
-    distinctive.length &&
-    [...other].some((id) => id !== 18 && id !== 36) &&
-    !shared;
-  return (
-    0.065 * genreFit +
-    0.045 * tagFit +
-    (seed.originalLanguage && seed.originalLanguage === doc.originalLanguage
-      ? 0.014
-      : 0) +
-    (seed.year && doc.year
-      ? 0.014 * Math.exp(-Math.abs(seed.year - doc.year) / 18)
-      : 0) -
-    (seed.mediaType === doc.mediaType ? 0 : 0.009) -
-    (mismatched(99) ? 0.15 : 0) -
-    (mismatched(16) ? 0.055 : 0) -
-    (mismatched(10764) || mismatched(10767) ? 0.1 : 0) -
-    (genreMismatch ? 0.038 : 0)
+  const seedTags = new Set(
+    (seed.keywords ?? []).map(catalogTagKey).filter(Boolean)
   );
+  return (doc: SmartDocument): number => {
+    const other = genreProfile(doc);
+    const shared = distinctive.filter((id) => other.has(id)).length;
+    const genreFit = shared ? (2 * shared) / (genres.size + other.size) : 0;
+    let tagFit = 0;
+    if (seedTags.size && doc.keywords?.length) {
+      const tags = new Set(doc.keywords.map(catalogTagKey).filter(Boolean));
+      const shared = [...tags].filter((tag) => seedTags.has(tag)).length;
+      if (shared) tagFit = (2 * shared) / (seedTags.size + tags.size);
+    }
+    const mismatched = (genre: number) =>
+      genres.size && other.size && genres.has(genre) !== other.has(genre);
+    const genreMismatch =
+      distinctive.length &&
+      [...other].some((id) => id !== 18 && id !== 36) &&
+      !shared;
+    return (
+      0.065 * genreFit +
+      0.045 * tagFit +
+      (seed.originalLanguage && seed.originalLanguage === doc.originalLanguage
+        ? 0.014
+        : 0) +
+      (seed.year && doc.year
+        ? 0.014 * Math.exp(-Math.abs(seed.year - doc.year) / 18)
+        : 0) -
+      (seed.mediaType === doc.mediaType ? 0 : 0.009) -
+      (mismatched(99) ? 0.15 : 0) -
+      (mismatched(16) ? 0.055 : 0) -
+      (mismatched(10764) || mismatched(10767) ? 0.1 : 0) -
+      (genreMismatch ? 0.038 : 0)
+    );
+  };
 }
 
 const unit = (value: number) =>
@@ -189,12 +198,31 @@ function qualityPrior(doc: SmartDocument, mode: RecommendationMode): number {
   );
 }
 
+function hasEnoughRecommendationFit(
+  document: SmartDocument,
+  affinity: number,
+  downside: number,
+  titleRelated: boolean
+): boolean {
+  const minimumFit = titleRelated ? 0.46 : 0.44;
+  const hasAudienceEvidence =
+    document.voteCount >= 10 ||
+    (document.catalogRating?.imdbVotes ?? 0) >= 25 ||
+    (document.catalogRating?.tomatoReviews ?? 0) >= 5;
+  // A strong fit can still surface a lesser-known or divisive title.
+  return (
+    affinity >= minimumFit + (hasAudienceEvidence ? 0 : 0.17) &&
+    (downside < 0.56 || affinity >= minimumFit + 0.15)
+  );
+}
+
 export function catalogRelevance(
   document: SmartDocument,
   preferredLanguage?: string
 ): number {
   return (
-    qualityPrior(document, 'catalog') +
+    qualityPrior(document, 'catalog') -
+    0.26 * audienceDownside(document) +
     (preferredLanguage && document.originalLanguage === preferredLanguage
       ? 0.032
       : 0)
@@ -477,6 +505,12 @@ function scoreRecommendationPools(
           : [];
       });
       const similarity = seed && prepareCosine(seed.vector);
+      const storyPrior = seed && prepareStoryPrior(seed.document);
+      const seedMovie =
+        titleRelated && seed?.document.mediaType === 'movie'
+          ? seed.document
+          : undefined;
+      const seedIsShort = seedMovie && isShortFilm(seedMovie);
       const seedTitle = titleWords(normalizeTitle(seed?.document.title ?? ''));
       const seedTitleLength = seedTitle.trim().length;
       const exactSeedTitle = titleKey(seedTitle);
@@ -556,7 +590,7 @@ function scoreRecommendationPools(
           semantic >= Math.max(0.25, (neighborhood ?? 0.45) - 0.2)
             ? topic.score * plotSupport(seed.document, document, topic.score)
             : 0;
-        const fit = seed ? storyPrior(seed.document, document) : 0;
+        const fit = storyPrior?.(document) ?? 0;
         const threshold = Math.max(0.24, (neighborhood ?? 0.45) - 0.21);
         const tagSupport =
           theme && semantic !== undefined && semantic >= threshold
@@ -705,7 +739,23 @@ function scoreRecommendationPools(
           detail +
           publicAffinity -
           contextualOverlap -
-          (comedyMismatch ? 0.04 * confidence : 0);
+          (comedyMismatch ? 0.04 * confidence : 0) -
+          (seedMovie &&
+          document.mediaType === 'movie' &&
+          isShortFilm(document) !== seedIsShort
+            ? 0.15
+            : 0);
+        const downside = mode === 'catalog' ? 0 : audienceDownside(document);
+        if (
+          mode !== 'catalog' &&
+          !hasEnoughRecommendationFit(
+            document,
+            affinity,
+            downside,
+            titleRelated
+          )
+        )
+          continue;
         const titleOverlap =
           seedTitleLength >= 9 &&
           (semantic ?? 0) >= 0.6 &&
@@ -744,7 +794,8 @@ function scoreRecommendationPools(
               (semantic !== undefined && semantic < threshold
                 ? Math.min(0, quality)
                 : quality) -
-              titlePenalty +
+              titlePenalty -
+              0.26 * downside +
               (mode === 'discover'
                 ? 0.17 * sourceConfidence(basis) * (0.5 + 0.5 * recency)
                 : 0);
