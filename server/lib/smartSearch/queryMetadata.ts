@@ -59,6 +59,17 @@ const wordParts = (text: string) =>
     .filter((token) => token.isWordLike)
     .map((token) => token.segment);
 
+export function namedLanguage(
+  text: string,
+  locale: string
+): string | undefined {
+  const name = normalized(text);
+  const matches = aliasesFor(locale).filter(({ names }) =>
+    names.includes(name)
+  );
+  return matches.length === 1 ? matches[0].code : undefined;
+}
+
 /** An extracted span can only resolve to a language name present in the request. */
 export function hasLanguageWording(text: string, locale: string): boolean {
   const raw = normalized(text);

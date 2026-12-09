@@ -17,6 +17,7 @@ export interface SearchQuery extends Pick<
   'originalLanguage' | 'yearFrom' | 'yearTo'
 > {
   topic: string;
+  preferredOriginalLanguage?: string;
   format?: Exclude<QueryFormat, 'any'>;
   genreHint?: number;
   genreWording?: string;
