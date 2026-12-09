@@ -85,6 +85,10 @@ export function catalogSearchQuery(
     useFormat,
     inferredFilters,
     wantsShorts,
+    preferredOriginalLanguage:
+      !filters.language && !ignored.has('originalLanguage')
+        ? request.preferredOriginalLanguage
+        : undefined,
     genreHint: inferredFilters.genre,
     keywordGenreWording:
       !ignored.has('genre') &&
@@ -236,8 +240,13 @@ export async function rankCatalogMatches(
           (typeof originalTitle === 'string' &&
             normalizeTitle(originalTitle) === queryTitle));
       const audience = searchAudienceBonus(document.voteCount);
+      // The movie catalog has original language but lacks production country.
+      // Use language as partial evidence for an adjective modifying the format.
+      const languageFit =
+        document.originalLanguage === intent.preferredOriginalLanguage;
       const score =
         (similarity ?? 0) +
+        (languageFit ? 0.09 : 0) +
         0.055 * (text ?? 0) +
         (titleFit ? titleWeight : 0) +
         0.05 * (tags ?? 0) +

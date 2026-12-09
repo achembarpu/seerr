@@ -26,3 +26,53 @@ it('uses the catalog genre belonging to the selected media type', () => {
     10765
   );
 });
+
+it('keeps national cinema preferences out of hard catalog filters', () => {
+  const plan = planGemmaSearch(
+    'gentle Korean movies about unlikely friendship',
+    'en'
+  );
+  const soft = catalogSearchQuery(plan, {});
+  assert.equal(soft.preferredOriginalLanguage, 'ko');
+  assert.equal(soft.filters.language, undefined);
+  assert.equal(soft.inferredFilters.originalLanguage, undefined);
+
+  const override = catalogSearchQuery(plan, { language: 'ja' });
+  assert.equal(override.filters.language, 'ja');
+  assert.equal(override.preferredOriginalLanguage, undefined);
+  assert.equal(
+    catalogSearchQuery(plan, {}, { ignoreInferred: ['originalLanguage'] })
+      .preferredOriginalLanguage,
+    undefined
+  );
+});
+
+it('distinguishes explicit original audio from setting, characters and translations', () => {
+  const hard = planGemmaSearch(
+    'movies about a French chef, originally in Korean with Japanese subtitles',
+    'en'
+  );
+  assert.equal(catalogSearchQuery(hard, {}).filters.language, 'ko');
+  assert.equal(
+    catalogSearchQuery(hard, { language: 'fr' }).filters.language,
+    'fr'
+  );
+  assert.equal(hard.preferredOriginalLanguage, undefined);
+
+  for (const query of [
+    'films set in Korea about two friends',
+    'films about Korean children who become friends',
+    'Korean or American co-productions about identity',
+    'Japanese or Korean movies about friendship',
+    'films about a friendship, originally in Korean, or Japanese',
+    'films with Korean subtitles about friendship',
+    'films in Korean subtitles about friendship',
+    'films dubbed in Korean about friendship',
+    'films in Korean dubbing about friendship',
+    'not a Korean film',
+  ]) {
+    const plan = planGemmaSearch(query, 'en');
+    assert.equal(plan.originalLanguage, undefined, query);
+    assert.equal(plan.preferredOriginalLanguage, undefined, query);
+  }
+});

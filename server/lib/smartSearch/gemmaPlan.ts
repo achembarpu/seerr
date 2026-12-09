@@ -1,5 +1,5 @@
 import type { SearchQuery } from './queryIntent';
-import { requestedLanguage } from './queryMetadata';
+import { namedLanguage, requestedLanguage } from './queryMetadata';
 import { formatGenres, type SmartMediaType } from './types';
 
 const movieOnlyGenres = new Set([27, 36, 53, 10402, 10749]);
@@ -22,6 +22,7 @@ const alternatives = new RegExp(
 );
 const splitHead =
   /\b(?:about|where|with|set in|in which|featuring|sobre|qui raconte)\b/iu;
+const alternativeWording = /\b(?:or|either|preferably|ideally)\b/iu;
 
 function years(query: string) {
   const text = query.normalize('NFKC');
@@ -57,27 +58,34 @@ function years(query: string) {
 export function explicitFields(query: string, locale: string) {
   const head = query
     .split(splitHead, 1)[0]
-    .split(/[,;]\s*(?:with|set|dubbed|subtitled)\b/iu, 1)[0];
+    .split(/(?:[,;]\s*(?:with|set)|\b(?:dubbed|subtitled))\b/iu, 1)[0];
+  const original = query
+    .match(/\boriginally\s+in\s+([^;.!?]+)/iu)?.[1]
+    .split(splitHead, 1)[0]
+    .split(/\b(?:dubbed|subtitled)\b/iu, 1)[0];
   const originalMarker =
-    /\b(?:original(?:ly)?|audio|[\p{L}]+[- ]language|(?:movie|movies|film|films|shows?|series)\s+in)\b|語の|語で/iu.test(
+    /\b(?:original\s+(?:audio|language)|[\p{L}]+[- ]language|(?:movies?|films?|shows?|series)\s+in)\b|語の|語で/iu.test(
       head
     );
+  const languageText =
+    original?.split(',', 1)[0] ?? (originalMarker ? head : undefined);
+  const ambiguous = alternativeWording.test(head);
   const literalLanguage =
-    originalMarker && !/\b(?:or|either|preferably|ideally)\b/iu.test(head)
-      ? requestedLanguage({ text: head, found: 1, span: null }, locale)
+    languageText &&
+    !ambiguous &&
+    !alternativeWording.test(original ?? '') &&
+    !/\b(?:subtitles?|dubs?|dubbing)\b/iu.test(languageText) &&
+    !/\b(?:not|without|avoid)\s+originally\s+in\b/iu.test(query)
+      ? requestedLanguage({ text: languageText, found: 1, span: null }, locale)
       : undefined;
   const explicitShort =
     /(?:\b(?:animated shorts?|short films?|short animated films?|cortos|cortometrajes)\b|短編映画)/iu.test(
       head
     );
-  const alternativesInFormat = /\b(?:or|either|preferably|ideally)\b/iu.test(
-    head
-  );
   const { a, b } = years(query);
   return {
     originalLanguage: literalLanguage,
-    format:
-      explicitShort && !alternativesInFormat ? ('short' as const) : undefined,
+    format: explicitShort && !ambiguous ? ('short' as const) : undefined,
     yearFrom: a,
     yearTo: b,
   };
@@ -123,7 +131,10 @@ const genreWords: [number, RegExp][] = [
 const narrative =
   /\b(?:about|where|with|in which|featuring|following|centered on|centred on|involving|focused on|focusing on|set (?:in|during)|that|sobre|qui raconte)\b/iu;
 const alternative = /\b(?:or|either|any format|preferably|ideally)\b/iu;
-const negativeEnd = /\b(?:no|not|without|avoid|except)\s+(?:too\s+|any\s+)?$/iu;
+const languageBeforeFormat =
+  /(?<![\p{L}\p{M}-])([\p{L}\p{M}]+)\s+(?:animated\s+)?(?:movies?|films?|shows?|series)\b/iu;
+const negativeEnd =
+  /\b(?:no|not|without|avoid|except)\s+(?:(?:too|any|a|an|the)\s+)?$/iu;
 const clean = (t: string) => t.trim().replace(/\s+/gu, ' ');
 function evidence(pattern: RegExp, head: string) {
   const hit = head.match(pattern);
@@ -140,6 +151,10 @@ export function planGemmaSearch(
   const plan = explicitFields(query, locale);
   const head = query.split(narrative, 1)[0];
   const ambiguous = alternative.test(head);
+  const language =
+    !ambiguous && !plan.originalLanguage
+      ? evidence(languageBeforeFormat, head)?.[1]
+      : undefined;
   const episodic = evidence(formatWords[1][1], head);
   const short = evidence(formatWords[0][1], head);
   const film = evidence(formatWords[2][1], head);
@@ -188,6 +203,9 @@ export function planGemmaSearch(
   return {
     ...plan,
     format,
+    preferredOriginalLanguage: language
+      ? namedLanguage(language, locale)
+      : undefined,
     genreHint,
     genreWording: genreHint === undefined ? undefined : selected?.[1],
     topic: topic || clean(query),
