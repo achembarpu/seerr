@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage } from 'node:http';
+import path from 'node:path';
 import {
   DecisionEngine,
   decisionModelAlias,
@@ -22,8 +23,11 @@ import {
   chatModelAlias,
   readAudioEmbeddingInput,
   readChatRequest,
+  readPromptPrefixes,
   type ChatRequest,
+  type InferenceClient,
 } from './lib/smartSearch/inferenceProtocol';
+import { appDataPath } from './utils/appDataVolume';
 
 const embeddingBodyLimit = 1024 * 1024;
 
@@ -81,6 +85,7 @@ export function inferenceServer(
   },
   gemma?: {
     complete(request: ChatRequest, signal?: AbortSignal): Promise<unknown>;
+    registerPrefixes(client: InferenceClient, prefixes: string[]): void;
     stop(): void;
   },
   aurralSecret?: string
@@ -89,7 +94,6 @@ export function inferenceServer(
   if (aurralSecret === secret)
     throw new Error('Inference client keys must be distinct');
   const aurralKey = aurralSecret && Buffer.from(`Bearer ${aurralSecret}`);
-  let aurralBusy = false;
   let encoderIdle: NodeJS.Timeout | undefined;
   const server = createServer(
     { headersTimeout: 5000, requestTimeout: 125_000 },
@@ -120,21 +124,8 @@ export function inferenceServer(
         });
         return;
       }
-      if (aurral && aurralBusy) {
-        response.setHeader('Retry-After', '1');
-        send(429, { error: 'Aurral inference slot is busy' });
-        return;
-      }
-      if (aurral) aurralBusy = true;
       const controller = new AbortController();
       response.once('close', () => controller.abort());
-      const deadline = aurral
-        ? setTimeout(
-            () => controller.abort(new Error('Inference request expired')),
-            30_000
-          )
-        : undefined;
-      deadline?.unref();
       const signal = controller.signal;
       try {
         if (request.method === 'POST' && request.url === '/v1/embeddings') {
@@ -172,10 +163,6 @@ export function inferenceServer(
             throw new InvalidBody(
               'Expected text inputs or one enabled inline WAV input'
             );
-          if (aurral && texts && texts.length > 32)
-            throw new InvalidBody(
-              'Aurral embedding requests are limited to 32 texts'
-            );
           if (encoderIdle) clearTimeout(encoderIdle);
           // A cancelled caller should not tear down the shared model startup.
           try {
@@ -204,6 +191,18 @@ export function inferenceServer(
           const body = readChatRequest(await readJson(request, chatBodyLimit));
           if (!body) throw new InvalidBody('Invalid chat completion request');
           send(200, await gemma.complete(body, signal));
+        } else if (
+          request.method === 'PUT' &&
+          request.url === '/v1/chat/prefixes' &&
+          gemma
+        ) {
+          const prefixes = readPromptPrefixes(
+            await readJson(request, chatBodyLimit)
+          );
+          if (!prefixes)
+            throw new InvalidBody('Expected reusable chat prefixes');
+          gemma.registerPrefixes(aurral ? 'aurral' : 'seerr', prefixes);
+          send(202, { registered: prefixes.length });
         } else if (request.method === 'GET' && request.url === '/v1/decision') {
           await decisions.warmUp(signal);
           send(200, { id: decisionModelAlias, device: decisions.activeDevice });
@@ -239,9 +238,6 @@ export function inferenceServer(
         if (error instanceof InvalidBody) send(400, { error: error.message });
         else if (!response.destroyed)
           send(503, { error: 'Inference unavailable' });
-      } finally {
-        clearTimeout(deadline);
-        if (aurral) aurralBusy = false;
       }
     }
   );
@@ -297,6 +293,8 @@ if (require.main === module) {
           keyFile,
           key,
           socketPath,
+          prefixFile: path.join(appDataPath(), 'gemma-prefixes.json'),
+          clients: aurralKey ? ['seerr', 'aurral'] : ['seerr'],
         })
       : undefined;
   const server = inferenceServer(

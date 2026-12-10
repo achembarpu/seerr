@@ -19,6 +19,7 @@ it('keeps both host models authenticated and works from automatic device selecti
   await writeFile(keyFile, `${key}\n`, { mode: 0o400 });
   const aurralKey = 'another-private-test-token-for-aurral';
   const chatCalls: string[] = [];
+  const registrations: [string, string[]][] = [];
   let releaseMusic: () => void = () => {};
   let enteredMusic: () => void = () => {};
   const musicHeld = new Promise<void>((resolve) => {
@@ -64,11 +65,17 @@ it('keeps both host models authenticated and works from automatic device selecti
       async complete(request) {
         const system = request.messages[0]?.content ?? '';
         chatCalls.push(system);
-        if (system === 'Choose a compatible follow-up song') {
+        if (
+          system === 'Choose a compatible follow-up song' &&
+          chatCalls.length === 1
+        ) {
           enteredMusic();
           await musicHeld;
         }
         return { choices: [{ message: { content: '["A","B"]' } }] };
+      },
+      registerPrefixes(client, prefixes) {
+        registrations.push([client, prefixes]);
       },
       stop() {},
     },
@@ -85,9 +92,14 @@ it('keeps both host models authenticated and works from automatic device selecti
   const decisions = new DecisionEngine();
   try {
     assert.equal((await fetch(`${base}/v1/models`)).status, 401);
-    const post = (route: string, body: object, secret?: string) =>
+    const post = (
+      route: string,
+      body: object,
+      secret?: string,
+      method = 'POST'
+    ) =>
       fetch(base + route, {
-        method: 'POST',
+        method,
         headers: {
           'Content-Type': 'application/json',
           ...(secret ? { Authorization: 'Bearer ' + secret } : {}),
@@ -138,10 +150,45 @@ it('keeps both host models authenticated and works from automatic device selecti
       (await post('/v1/embeddings', remoteAudio, aurralKey)).status,
       400
     );
+    const prefixRoute = '/v1/chat/prefixes';
+    const appPrefix = { prefixes: [music.messages[0].content] };
+    assert.equal(
+      (await post(prefixRoute, appPrefix, undefined, 'PUT')).status,
+      401
+    );
+    assert.equal(
+      (await post(prefixRoute, { prefixes: [40] }, aurralKey, 'PUT')).status,
+      400
+    );
+    assert.equal(
+      (await post(prefixRoute, appPrefix, aurralKey, 'PUT')).status,
+      202
+    );
+    assert.equal(
+      (
+        await post(
+          prefixRoute,
+          { prefixes: [movie.messages[0].content] },
+          key,
+          'PUT'
+        )
+      ).status,
+      202
+    );
+    assert.deepEqual(registrations, [
+      ['aurral', appPrefix.prefixes],
+      ['seerr', [movie.messages[0].content]],
+    ]);
+    const batch = await post(
+      '/v1/embeddings',
+      { input: Array(40).fill('jazz') },
+      aurralKey
+    );
+    assert.equal(batch.status, 200);
     const held = post(chat, music, aurralKey);
     await musicStarted;
     try {
-      assert.equal((await post(chat, music, aurralKey)).status, 429);
+      assert.equal((await post(chat, music, aurralKey)).status, 200);
       const movieResponse = await post(chat, movie, key);
       assert.equal(movieResponse.status, 200);
       assert.deepEqual(await movieResponse.json(), {
@@ -152,6 +199,7 @@ it('keeps both host models authenticated and works from automatic device selecti
       assert.equal((await held).status, 200);
     }
     assert.deepEqual(chatCalls, [
+      music.messages[0].content,
       music.messages[0].content,
       movie.messages[0].content,
     ]);
