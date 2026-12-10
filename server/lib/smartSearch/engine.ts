@@ -15,6 +15,7 @@ import {
   hostInferenceUrl,
   inferenceKey,
 } from './hostInference';
+import type { AudioEmbeddingInput } from './inferenceProtocol';
 import { modelSha256, modelVerification } from './modelVerification';
 
 const execFileAsync = promisify(execFile);
@@ -67,7 +68,8 @@ export class EmbeddingEngine {
   deviceWarning?: string;
   constructor(
     private readonly configuredDevice: () => string = () => 'auto',
-    private readonly listenPort?: number
+    private readonly listenPort?: number,
+    private readonly projector?: string
   ) {}
   downloadBytes = 0;
   get downloadTotal(): number {
@@ -227,6 +229,7 @@ export class EmbeddingEngine {
         '--model',
         modelPath,
         '--embedding',
+        ...(this.projector ? ['--mmproj', this.projector] : []),
         '--pooling',
         'mean',
         '--ctx-size',
@@ -333,8 +336,17 @@ export class EmbeddingEngine {
     return this.requestEmbeddings(texts, signal, timeout);
   }
 
+  async embedAudio(
+    input: AudioEmbeddingInput,
+    signal?: AbortSignal
+  ): Promise<number[][]> {
+    if (!this.projector || this.externalKey || this.phase !== 'ready')
+      throw new Error('Audio embeddings are unavailable');
+    return this.requestEmbeddings([input], signal, 30_000);
+  }
+
   private async requestEmbeddings(
-    texts: string[],
+    texts: (string | AudioEmbeddingInput)[],
     signal: AbortSignal | undefined,
     timeout: number
   ): Promise<number[][]> {
@@ -344,7 +356,7 @@ export class EmbeddingEngine {
       headers: { Authorization: `Bearer ${this.externalKey ?? this.key}` },
       proxy: false as const,
     };
-    const request = (input: (string | number[])[]) =>
+    const request = (input: (string | number[] | AudioEmbeddingInput)[]) =>
       this.local.post<{
         data: { embedding: number[]; index: number }[];
         device?: string;
@@ -382,6 +394,7 @@ export class EmbeddingEngine {
       // Keep the normal string path for the other inputs in this batch.
       const input = await Promise.all(
         texts.map(async (text) => {
+          if (typeof text !== 'string') throw error;
           const { data } = await this.local.post<{ tokens: number[] }>(
             `${this.baseUrl}/tokenize`,
             { content: text, add_special: true },

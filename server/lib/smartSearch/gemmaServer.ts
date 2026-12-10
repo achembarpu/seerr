@@ -1,11 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { lstatSync, unlinkSync } from 'node:fs';
 import { request as requestHttp } from 'node:http';
-import {
-  gemmaChat,
-  gemmaRankingOrder,
-  type GemmaRankRequest,
-} from './gemmaProtocol';
+import { chatModelAlias, type ChatRequest } from './inferenceProtocol';
 
 export function startGemmaServer({
   binary,
@@ -35,6 +31,8 @@ export function startGemmaServer({
       [
         '--model',
         model,
+        '--alias',
+        chatModelAlias,
         '--host',
         socketPath,
         '--api-key-file',
@@ -70,14 +68,17 @@ export function startGemmaServer({
       clearTimeout(restart);
       worker.kill();
     },
-    async rank(
-      request: GemmaRankRequest,
+    async complete(
+      request: ChatRequest,
       signal?: AbortSignal
-    ): Promise<string[]> {
-      const body = JSON.stringify(gemmaChat(request));
-      const completion = await new Promise<{
-        choices?: { message?: { content?: string } }[];
-      }>((resolve, reject) => {
+    ): Promise<unknown> {
+      const body = JSON.stringify({
+        max_tokens: 128,
+        ...request,
+        chat_template_kwargs: { enable_thinking: false },
+        cache_prompt: true,
+      });
+      return new Promise<unknown>((resolve, reject) => {
         const call = requestHttp(
           {
             socketPath,
@@ -102,7 +103,7 @@ export function startGemmaServer({
               let content = '';
               for await (const chunk of response) {
                 content += String(chunk);
-                if (content.length > 16_384)
+                if (content.length > 65_536)
                   throw new Error('Oversized Gemma response');
               }
               resolve(JSON.parse(content));
@@ -114,11 +115,6 @@ export function startGemmaServer({
         call.once('error', reject);
         call.end(body);
       });
-      const order: unknown = JSON.parse(
-        completion.choices?.[0]?.message?.content ?? 'null'
-      );
-      gemmaRankingOrder(order, request.cards.length);
-      return order as string[];
     },
   };
 }

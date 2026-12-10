@@ -8,6 +8,8 @@ import { it } from 'node:test';
 import { DecisionEngine } from './lib/smartSearch/decisionEngine';
 import { embeddingModel } from './lib/smartSearch/embeddingModel';
 import { EmbeddingEngine } from './lib/smartSearch/engine';
+import { gemmaChat } from './lib/smartSearch/gemmaProtocol';
+import { chatModelAlias } from './lib/smartSearch/inferenceProtocol';
 import { inferenceServer } from './smartSearchInference';
 
 it('keeps both host models authenticated and works from automatic device selection', async () => {
@@ -15,6 +17,17 @@ it('keeps both host models authenticated and works from automatic device selecti
   const key = 'private-test-token-with-at-least-32-characters';
   const keyFile = path.join(directory, 'key');
   await writeFile(keyFile, `${key}\n`, { mode: 0o400 });
+  const aurralKey = 'another-private-test-token-for-aurral';
+  const chatCalls: string[] = [];
+  let releaseMusic: () => void = () => {};
+  let enteredMusic: () => void = () => {};
+  const musicHeld = new Promise<void>((resolve) => {
+    releaseMusic = resolve;
+  });
+  const musicStarted = new Promise<void>((resolve) => {
+    enteredMusic = resolve;
+  });
+  const wav = Buffer.from('RIFF0000WAVE', 'ascii').toString('base64');
   const vector = Array.from(
     { length: embeddingModel.dimensions },
     (_, index) => index / embeddingModel.dimensions
@@ -26,6 +39,12 @@ it('keeps both host models authenticated and works from automatic device selecti
       async start() {},
       async embedFull(texts) {
         return texts.map(() => vector);
+      },
+      async embedAudio(input) {
+        assert.deepEqual(input.content, [
+          { type: 'input_audio', input_audio: { format: 'wav', data: wav } },
+        ]);
+        return [vector];
       },
       stop() {},
     },
@@ -42,12 +61,18 @@ it('keeps both host models authenticated and works from automatic device selecti
       stop() {},
     },
     {
-      async rank(request) {
-        assert.deepEqual(request.cards, ['A mystery', 'A comedy']);
-        return ['A', 'B'];
+      async complete(request) {
+        const system = request.messages[0]?.content ?? '';
+        chatCalls.push(system);
+        if (system === 'Choose a compatible follow-up song') {
+          enteredMusic();
+          await musicHeld;
+        }
+        return { choices: [{ message: { content: '["A","B"]' } }] };
       },
       stop() {},
-    }
+    },
+    aurralKey
   );
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -60,8 +85,8 @@ it('keeps both host models authenticated and works from automatic device selecti
   const decisions = new DecisionEngine();
   try {
     assert.equal((await fetch(`${base}/v1/models`)).status, 401);
-    const rank = (body: object, secret?: string) =>
-      fetch(base + '/v1/smart-rank', {
+    const post = (route: string, body: object, secret?: string) =>
+      fetch(base + route, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -69,16 +94,67 @@ it('keeps both host models authenticated and works from automatic device selecti
         },
         body: JSON.stringify(body),
       });
-    const rankRequest = {
+    const chat = '/v1/chat/completions';
+    const movie = gemmaChat({
       query: 'mystery',
       filters: '{}',
       cards: ['A mystery', 'A comedy'],
+    });
+    const music = {
+      model: chatModelAlias,
+      messages: [
+        { role: 'system', content: 'Choose a compatible follow-up song' },
+        { role: 'user', content: 'A slow jazz ballad' },
+      ],
     };
-    assert.equal((await rank(rankRequest)).status, 401);
-    assert.equal((await rank({ ...rankRequest, cards: [] }, key)).status, 400);
-    const order = await rank(rankRequest, key);
-    assert.equal(order.status, 200);
-    assert.deepEqual(await order.json(), ['A', 'B']);
+    assert.equal((await post(chat, music)).status, 401);
+    assert.equal(
+      (await post(chat, { ...music, stream: true }, aurralKey)).status,
+      400
+    );
+    const audio = {
+      input: [
+        {
+          content: [
+            { type: 'input_audio', input_audio: { format: 'wav', data: wav } },
+          ],
+        },
+      ],
+    };
+    assert.equal((await post('/v1/embeddings', audio, aurralKey)).status, 200);
+    const remoteAudio = {
+      input: [
+        {
+          content: [
+            {
+              type: 'input_audio',
+              input_audio: { url: 'http://example.test/clip.wav' },
+            },
+          ],
+        },
+      ],
+    };
+    assert.equal(
+      (await post('/v1/embeddings', remoteAudio, aurralKey)).status,
+      400
+    );
+    const held = post(chat, music, aurralKey);
+    await musicStarted;
+    try {
+      assert.equal((await post(chat, music, aurralKey)).status, 429);
+      const movieResponse = await post(chat, movie, key);
+      assert.equal(movieResponse.status, 200);
+      assert.deepEqual(await movieResponse.json(), {
+        choices: [{ message: { content: '["A","B"]' } }],
+      });
+    } finally {
+      releaseMusic();
+      assert.equal((await held).status, 200);
+    }
+    assert.deepEqual(chatCalls, [
+      music.messages[0].content,
+      movie.messages[0].content,
+    ]);
     await embedding.start(AbortSignal.timeout(2000));
     assert.equal(embedding.activeDevice, 'MTL0');
     assert.deepEqual(await embedding.embed(['query']), [
