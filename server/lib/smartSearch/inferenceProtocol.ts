@@ -2,6 +2,24 @@ export const chatModelAlias = 'gemma-4-e2b-it';
 export const chatBodyLimit = 64 * 1024;
 export const audioEmbeddingBodyLimit = 2 * 1024 * 1024;
 
+export type InferenceClient = 'seerr' | 'aurral';
+
+export function readPromptPrefixes(value: unknown): string[] | null {
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.prefixes) ||
+    value.prefixes.length > 8 ||
+    !value.prefixes.every(
+      (prefix): prefix is string =>
+        typeof prefix === 'string' &&
+        prefix.trim().length > 0 &&
+        prefix.length <= 4096
+    )
+  )
+    return null;
+  return [...new Set<string>(value.prefixes)];
+}
+
 export interface ChatRequest {
   model: typeof chatModelAlias;
   messages: { role: 'system' | 'user' | 'assistant'; content: string }[];

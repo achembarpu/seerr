@@ -24,23 +24,29 @@ export function gemmaRankingOrder(value: unknown, size: number): number[] {
   return value.map((id) => ids.indexOf(id));
 }
 
+const counts = ['zero', 'one', 'two', 'three', 'four', 'five'];
+
+const rankingPrefix = (number: string) =>
+  'You rank known films and shows by their full fit to a viewer request. Read the actual synopsis and tags. Prioritize a specific story event, relationship, or combination of details from the request. A title matching the broad subject or genre can score poorly if it lacks the distinctive part of the request. Respect tone and exclusions. Ignore subtitle availability. Output exactly ' +
+  number +
+  ' different letters, best first.';
+
+export const gemmaRankingPrefixes = counts.slice(2).map(rankingPrefix);
+
 export function gemmaChat({
   query,
   filters,
   cards,
 }: GemmaRankRequest): ChatRequest {
   const count = Math.min(5, cards.length);
-  const number = ['zero', 'one', 'two', 'three', 'four', 'five'][count];
+  const number = counts[count];
   const order = Array<string>(count).fill('id').join(' "," ');
   return {
     model: chatModelAlias,
     messages: [
       {
         role: 'system',
-        content:
-          'You rank known films and shows by their full fit to a viewer request. Read the actual synopsis and tags. Prioritize a specific story event, relationship, or combination of details from the request. A title matching the broad subject or genre can score poorly if it lacks the distinctive part of the request. Respect tone and exclusions. Ignore subtitle availability. Output exactly ' +
-          number +
-          ' different letters, best first.',
+        content: rankingPrefix(number),
       },
       {
         role: 'user',

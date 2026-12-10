@@ -1,4 +1,9 @@
-import { gemmaChat, gemmaRankingOrder, gemmaSlateSize } from './gemmaProtocol';
+import {
+  gemmaChat,
+  gemmaRankingOrder,
+  gemmaRankingPrefixes,
+  gemmaSlateSize,
+} from './gemmaProtocol';
 import {
   hostInferenceConfigured,
   hostInferenceUrl,
@@ -35,6 +40,23 @@ export class SmartRankingUnavailable extends Error {}
 
 export function gemmaSearchEnabled(): boolean {
   return process.env.SEERR_SMART_SEARCH_GEMMA === '1';
+}
+
+export async function registerGemmaRankingPrefixes(signal: AbortSignal) {
+  if (!gemmaSearchEnabled() || !hostInferenceConfigured()) return;
+  const response = await fetch(hostInferenceUrl() + '/v1/chat/prefixes', {
+    method: 'PUT',
+    headers: {
+      Authorization: 'Bearer ' + inferenceKey(),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ prefixes: gemmaRankingPrefixes }),
+    signal,
+  });
+  if (!response.ok)
+    throw new Error(
+      'Inference prefix registration returned HTTP ' + response.status
+    );
 }
 
 const clean = (text: string) => text.replace(/\s+/gu, ' ').trim();
