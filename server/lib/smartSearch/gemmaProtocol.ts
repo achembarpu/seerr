@@ -1,26 +1,11 @@
+import { chatModelAlias, type ChatRequest } from './inferenceProtocol';
+
 const ids = 'ABCDEFGHIJKLMNOPQR';
 export const gemmaSlateSize = ids.length;
-export const gemmaRankBodyLimit = 64 * 1024;
-
-export interface GemmaRankRequest {
+interface GemmaRankRequest {
   query: string;
   filters: string;
   cards: string[];
-}
-
-export function isGemmaRankRequest(value: unknown): value is GemmaRankRequest {
-  if (!value || typeof value !== 'object') return false;
-  const { query, filters, cards } = value as Partial<GemmaRankRequest>;
-  return (
-    typeof query === 'string' &&
-    query.length <= 500 &&
-    typeof filters === 'string' &&
-    filters.length <= 512 &&
-    Array.isArray(cards) &&
-    cards.length >= 2 &&
-    cards.length <= gemmaSlateSize &&
-    cards.every((card) => typeof card === 'string' && card.length <= 700)
-  );
 }
 
 export function gemmaRankingOrder(value: unknown, size: number): number[] {
@@ -39,11 +24,16 @@ export function gemmaRankingOrder(value: unknown, size: number): number[] {
   return value.map((id) => ids.indexOf(id));
 }
 
-export function gemmaChat({ query, filters, cards }: GemmaRankRequest) {
+export function gemmaChat({
+  query,
+  filters,
+  cards,
+}: GemmaRankRequest): ChatRequest {
   const count = Math.min(5, cards.length);
   const number = ['zero', 'one', 'two', 'three', 'four', 'five'][count];
   const order = Array<string>(count).fill('id').join(' "," ');
   return {
+    model: chatModelAlias,
     messages: [
       {
         role: 'system',
@@ -73,7 +63,5 @@ export function gemmaChat({ query, filters, cards }: GemmaRankRequest) {
     temperature: 0,
     top_k: 1,
     max_tokens: 28,
-    chat_template_kwargs: { enable_thinking: false },
-    cache_prompt: true,
   };
 }

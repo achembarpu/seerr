@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage } from 'node:http';
 import {
   DecisionEngine,
@@ -10,13 +11,19 @@ import {
   type WorkerQuestion,
 } from './lib/smartSearch/decisionEngine';
 import { EmbeddingEngine, externalModelAlias } from './lib/smartSearch/engine';
-import {
-  gemmaRankBodyLimit,
-  isGemmaRankRequest,
-  type GemmaRankRequest,
-} from './lib/smartSearch/gemmaProtocol';
 import { startGemmaServer } from './lib/smartSearch/gemmaServer';
-import { inferenceKey } from './lib/smartSearch/hostInference';
+import {
+  checkedInferenceKey,
+  inferenceKey,
+} from './lib/smartSearch/hostInference';
+import {
+  audioEmbeddingBodyLimit,
+  chatBodyLimit,
+  chatModelAlias,
+  readAudioEmbeddingInput,
+  readChatRequest,
+  type ChatRequest,
+} from './lib/smartSearch/inferenceProtocol';
 
 const embeddingBodyLimit = 1024 * 1024;
 
@@ -55,12 +62,16 @@ function isQuestion(value: unknown): value is WorkerQuestion {
   );
 }
 
+const matchesBearer = (provided: Buffer, expected: Buffer) =>
+  provided.length === expected.length && timingSafeEqual(provided, expected);
+
 export function inferenceServer(
   secret: string,
   embedding: Pick<
     EmbeddingEngine,
     'start' | 'embedFull' | 'stop' | 'activeDevice'
-  >,
+  > &
+    Partial<Pick<EmbeddingEngine, 'embedAudio'>>,
   decisions: Pick<DecisionEngine, 'warmUp' | 'stop' | 'activeDevice'> & {
     decideWithText(
       state: DecisionState,
@@ -69,11 +80,16 @@ export function inferenceServer(
     ): Promise<Record<string, DecisionAnswer | DecisionTextAnswer>>;
   },
   gemma?: {
-    rank(request: GemmaRankRequest, signal?: AbortSignal): Promise<string[]>;
+    complete(request: ChatRequest, signal?: AbortSignal): Promise<unknown>;
     stop(): void;
-  }
+  },
+  aurralSecret?: string
 ) {
   const expected = Buffer.from(`Bearer ${secret}`);
+  if (aurralSecret === secret)
+    throw new Error('Inference client keys must be distinct');
+  const aurralKey = aurralSecret && Buffer.from(`Bearer ${aurralSecret}`);
+  let aurralBusy = false;
   let encoderIdle: NodeJS.Timeout | undefined;
   const server = createServer(
     { headersTimeout: 5000, requestTimeout: 125_000 },
@@ -84,42 +100,90 @@ export function inferenceServer(
         response.end(JSON.stringify(body));
       };
       const provided = Buffer.from(request.headers.authorization ?? '');
-      if (
-        provided.length !== expected.length ||
-        !timingSafeEqual(provided, expected)
-      ) {
+      const aurral = Boolean(aurralKey && matchesBearer(provided, aurralKey));
+      if (!aurral && !matchesBearer(provided, expected)) {
         send(401, { error: 'Authorization required' });
         return;
       }
+      const listsModels =
+        request.method === 'GET' && request.url === '/v1/models';
+      if (listsModels) {
+        send(200, {
+          data: [
+            {
+              id: externalModelAlias,
+              modalities: embedding.embedAudio ? ['text', 'audio'] : ['text'],
+            },
+            { id: decisionModelAlias },
+            ...(gemma ? [{ id: chatModelAlias }] : []),
+          ],
+        });
+        return;
+      }
+      if (aurral && aurralBusy) {
+        response.setHeader('Retry-After', '1');
+        send(429, { error: 'Aurral inference slot is busy' });
+        return;
+      }
+      if (aurral) aurralBusy = true;
       const controller = new AbortController();
       response.once('close', () => controller.abort());
+      const deadline = aurral
+        ? setTimeout(
+            () => controller.abort(new Error('Inference request expired')),
+            30_000
+          )
+        : undefined;
+      deadline?.unref();
+      const signal = controller.signal;
       try {
-        if (request.method === 'GET' && request.url === '/v1/models') {
-          send(200, {
-            data: [{ id: externalModelAlias }, { id: decisionModelAlias }],
-          });
-        } else if (
-          request.method === 'POST' &&
-          request.url === '/v1/embeddings'
-        ) {
-          const body = await readJson(request, embeddingBodyLimit);
+        if (request.method === 'POST' && request.url === '/v1/embeddings') {
+          const body = await readJson(
+            request,
+            embedding.embedAudio ? audioEmbeddingBodyLimit : embeddingBodyLimit
+          );
           if (
             !isRecord(body) ||
             !Array.isArray(body.input) ||
             !body.input.length ||
-            !body.input.every((text) => typeof text === 'string')
+            (body.model !== undefined && body.model !== externalModelAlias)
           )
-            throw new InvalidBody('Expected embedding inputs');
+            throw new InvalidBody(
+              'Expected inputs for the advertised embedding model'
+            );
+          const input: unknown[] = body.input;
+          const texts = input.every(
+            (item): item is string => typeof item === 'string'
+          )
+            ? input
+            : null;
+          const audio =
+            !texts && input.length === 1
+              ? readAudioEmbeddingInput(input[0])
+              : null;
+          const embedAudio = embedding.embedAudio;
+          const embed =
+            audio && embedAudio
+              ? () => embedAudio(audio, signal)
+              : texts
+                ? () => embedding.embedFull(texts, signal)
+                : null;
+          if (!embed)
+            throw new InvalidBody(
+              'Expected text inputs or one enabled inline WAV input'
+            );
+          if (aurral && texts && texts.length > 32)
+            throw new InvalidBody(
+              'Aurral embedding requests are limited to 32 texts'
+            );
           if (encoderIdle) clearTimeout(encoderIdle);
           // A cancelled caller should not tear down the shared model startup.
           try {
             await embedding.start(AbortSignal.timeout(30_000));
             if (!embedding.activeDevice?.startsWith('MTL'))
               throw new Error('Metal embedding inference is unavailable');
-            const vectors = await embedding.embedFull(
-              body.input,
-              controller.signal
-            );
+            signal.throwIfAborted();
+            const vectors = await embed();
             send(200, {
               device: embedding.activeDevice,
               data: vectors.map((vector, index) => ({
@@ -134,15 +198,14 @@ export function inferenceServer(
           }
         } else if (
           request.method === 'POST' &&
-          request.url === '/v1/smart-rank' &&
+          request.url === '/v1/chat/completions' &&
           gemma
         ) {
-          const body = await readJson(request, gemmaRankBodyLimit);
-          if (!isGemmaRankRequest(body))
-            throw new InvalidBody('Invalid ranking request');
-          send(200, await gemma.rank(body, controller.signal));
+          const body = readChatRequest(await readJson(request, chatBodyLimit));
+          if (!body) throw new InvalidBody('Invalid chat completion request');
+          send(200, await gemma.complete(body, signal));
         } else if (request.method === 'GET' && request.url === '/v1/decision') {
-          await decisions.warmUp(controller.signal);
+          await decisions.warmUp(signal);
           send(200, { id: decisionModelAlias, device: decisions.activeDevice });
         } else if (
           request.method === 'POST' &&
@@ -160,7 +223,7 @@ export function inferenceServer(
           const values = await decisions.decideWithText(
             body.state as DecisionState,
             questions,
-            controller.signal
+            signal
           );
           const answers = Object.fromEntries(
             Object.entries(values).map(([name, value]) => [
@@ -174,8 +237,11 @@ export function inferenceServer(
         }
       } catch (error) {
         if (error instanceof InvalidBody) send(400, { error: error.message });
-        else if (!controller.signal.aborted)
+        else if (!response.destroyed)
           send(503, { error: 'Inference unavailable' });
+      } finally {
+        clearTimeout(deadline);
+        if (aurral) aurralBusy = false;
       }
     }
   );
@@ -204,7 +270,12 @@ if (require.main === module) {
     : undefined;
   if (embeddingPort === port)
     throw new Error('Inference ports must be different');
-  const embedding = new EmbeddingEngine(undefined, embeddingPort);
+  const projector = process.env.MEDIA_INFERENCE_EMBEDDING_PROJECTOR;
+  const embedding = new EmbeddingEngine(undefined, embeddingPort, projector);
+  const aurralKeyFile = process.env.MEDIA_INFERENCE_AURRAL_API_KEY_FILE;
+  const aurralKey = aurralKeyFile
+    ? checkedInferenceKey(readFileSync(aurralKeyFile, 'utf8').trim())
+    : undefined;
   const key = inferenceKey();
   const gemmaBinary = process.env.SEERR_GEMMA_SERVER;
   const gemmaModel = process.env.SEERR_GEMMA_MODEL;
@@ -228,7 +299,23 @@ if (require.main === module) {
           socketPath,
         })
       : undefined;
-  const server = inferenceServer(key, embedding, decisions, gemma);
+  const server = inferenceServer(
+    key,
+    {
+      get activeDevice() {
+        return embedding.activeDevice;
+      },
+      start: embedding.start.bind(embedding),
+      stop: embedding.stop.bind(embedding),
+      embedFull: embedding.embedFull.bind(embedding),
+      ...(projector
+        ? { embedAudio: embedding.embedAudio.bind(embedding) }
+        : {}),
+    },
+    decisions,
+    gemma,
+    aurralKey
+  );
   server.listen(port, '127.0.0.1');
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.once(signal, () => {

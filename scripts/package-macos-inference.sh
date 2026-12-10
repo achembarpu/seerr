@@ -38,7 +38,7 @@ site="$decision_python/lib/python3.12/site-packages"
 cp dist/smartSearchInference.js "$work/app/dist/"
 cp dist/utils/appDataVolume.js "$work/app/dist/utils/"
 mkdir "$work/app/dist/lib/smartSearch"
-cp dist/lib/smartSearch/{decisionEngine,embeddingModel,engine,gemmaProtocol,gemmaServer,hostInference,modelVerification}.js \
+cp dist/lib/smartSearch/{decisionEngine,embeddingModel,engine,gemmaServer,hostInference,inferenceProtocol,modelVerification}.js \
   "$work/app/dist/lib/smartSearch/"
 printf '%s\n' "$commit" > "$work/BUILD_COMMIT"
 

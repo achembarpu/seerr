@@ -13,6 +13,10 @@ export function inferenceKey(): string {
   const key = file
     ? readFileSync(file, 'utf8').trim()
     : process.env.SEERR_EMBEDDING_API_KEY;
+  return checkedInferenceKey(key);
+}
+
+export function checkedInferenceKey(key: string | undefined): string {
   if (!key || key.length < 32 || /\s/u.test(key))
     throw new Error(
       'Host inference requires a private key of at least 32 characters'

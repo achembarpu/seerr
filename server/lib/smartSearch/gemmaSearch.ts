@@ -1,8 +1,4 @@
-import {
-  gemmaRankingOrder,
-  gemmaSlateSize,
-  type GemmaRankRequest,
-} from './gemmaProtocol';
+import { gemmaChat, gemmaRankingOrder, gemmaSlateSize } from './gemmaProtocol';
 import {
   hostInferenceConfigured,
   hostInferenceUrl,
@@ -77,15 +73,15 @@ export async function rankWithGemma(
 ): Promise<SmartMatch[]> {
   const slate = matches.slice(0, gemmaSlateSize);
   if (slate.length < 2) return matches;
-  const request: GemmaRankRequest = {
+  const request = gemmaChat({
     query,
     filters: JSON.stringify(filters),
     cards: slate.map(modelCard),
-  };
+  });
   try {
     if (!hostInferenceConfigured())
       throw new Error('Native inference is missing');
-    const response = await fetch(hostInferenceUrl() + '/v1/smart-rank', {
+    const response = await fetch(hostInferenceUrl() + '/v1/chat/completions', {
       method: 'POST',
       headers: {
         Authorization: 'Bearer ' + inferenceKey(),
@@ -96,7 +92,13 @@ export async function rankWithGemma(
     });
     if (!response.ok)
       throw new Error('Native inference returned HTTP ' + response.status);
-    const order = gemmaRankingOrder(await response.json(), slate.length);
+    const completion = (await response.json()) as {
+      choices?: { message?: { content?: string } }[];
+    };
+    const order = gemmaRankingOrder(
+      JSON.parse(completion.choices?.[0]?.message?.content ?? 'null'),
+      slate.length
+    );
     const votes = new Map(
       order.map((index, rank) => [slate[index], (5 - rank) * 0.024])
     );
