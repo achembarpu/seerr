@@ -27,11 +27,11 @@ export function gemmaRankingOrder(value: unknown, size: number): number[] {
 const counts = ['zero', 'one', 'two', 'three', 'four', 'five'];
 
 const rankingPrefix = (number: string) =>
-  'Select the best ' +
+  'Rank the best ' +
   number +
-  ' titles for the request. An exact match on its rarest plot element or combination of requirements beats a broad genre match. Prefer concrete evidence in the synopsis over generic tags. Respect explicit exclusions and requested tone. Ignore subtitle availability. Return ' +
+  ' films by specific plot and tone evidence. Prioritize the rarest requested relationship, event, or combination of details. Enforce explicit filters and exclusions. Return ' +
   number +
-  ' different letters, best fit first.';
+  ' different candidate letters in order.';
 
 export const gemmaRankingPrefixes = counts.slice(2).map(rankingPrefix);
 
@@ -53,11 +53,10 @@ export function gemmaChat({
       {
         role: 'user',
         content: [
+          ...cards.map((card, index) => ids[index] + ': ' + card),
           'Request: ' + query,
           'Filters: ' + filters,
-          ...cards.map((card, index) => ids[index] + ': ' + card),
-          'Rank for this request: ' + query,
-          'Return ' + number + ' unique letters in a JSON list.',
+          'Return ' + number + ' unique IDs as a JSON list.',
         ].join('\n'),
       },
     ],
