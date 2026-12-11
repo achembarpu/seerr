@@ -98,14 +98,14 @@ const formatWords = [
   ],
   [
     'tv',
-    /\b(?:tv(?![- ]movies?\b)(?:\s+(?:shows?|series|comedies|dramas))?|miniseries|television(?:\s+series)?|series|shows?)\b|テレビシリーズ/iu,
+    /\b(?:tv(?![- ]movies?\b)(?:\s+(?:shows?|series|comedies|dramas))?|miniseries|television(?:\s+series)?|(?:zeichentrick|fernseh|mini)?serien?|series|shows?)\b|テレビシリーズ/iu,
   ],
   ['movie', /\b(?:movies?|films?|pel[ií]culas?)\b|映画/iu],
 ] as const;
 const genreWords: [number, RegExp][] = [
   [
     16,
-    /\b(?:animated|animation|anime|animad[oa]s?|zeichentrickfilme?)\b|アニメ/iu,
+    /\b(?:animated|animation|anime|animad[oa]s?|zeichentrick(?:filme?|serien?))\b|アニメ/iu,
   ],
   [
     99,
