@@ -60,8 +60,51 @@ export async function registerGemmaRankingPrefixes(signal: AbortSignal) {
 }
 
 const clean = (text: string) => text.replace(/\s+/gu, ' ').trim();
+const synopsisLimit = 103;
+const commonSearchWords = new Set(
+  'with about a an of in where the include through want that after this what movies shows films series movie film show are feature for time during from television really genre'.split(
+    ' '
+  )
+);
 
-function modelCard({ document, topics }: SmartMatch): string {
+function evidenceTerms(text: string): Set<string> {
+  const words = text.toLowerCase().match(/\p{L}{4,}/gu) ?? [];
+  return new Set(words.filter((word) => !commonSearchWords.has(word)));
+}
+
+function termOverlap(text: string, queryTerms: ReadonlySet<string>): number {
+  return [...evidenceTerms(text)].filter((word) => queryTerms.has(word)).length;
+}
+
+function synopsisExcerpt(
+  overview: string,
+  queryTerms: ReadonlySet<string>
+): string {
+  const synopsis = clean(overview).slice(0, 185);
+  if (synopsis.length <= synopsisLimit) return synopsis;
+
+  const words = synopsis.split(' ');
+  let best = '';
+  let bestOverlap = -1;
+  for (const [start, word] of words.entries()) {
+    let excerpt = word.slice(0, synopsisLimit);
+    for (let end = start + 1; end < words.length; end++) {
+      if (excerpt.length + 1 + words[end].length > synopsisLimit) break;
+      excerpt += ' ' + words[end];
+    }
+    const overlap = termOverlap(excerpt, queryTerms);
+    if (overlap > bestOverlap) {
+      best = excerpt;
+      bestOverlap = overlap;
+    }
+  }
+  return best;
+}
+
+function modelCard(
+  { document, topics }: SmartMatch,
+  queryTerms: ReadonlySet<string>
+): string {
   const labels = [
     isShortFilm(document) ? 'short' : document.mediaType,
     document.year,
@@ -73,15 +116,23 @@ function modelCard({ document, topics }: SmartMatch): string {
       .slice(0, 4)
       .join('/'),
   ];
+  const tags = clean(
+    [...new Set([...(topics ?? []), ...(document.keywords ?? [])])]
+      .slice(0, 5)
+      .join(', ')
+  )
+    .slice(0, 200)
+    .split(', ')
+    .map((text) => ({ text, matches: termOverlap(text, queryTerms) > 0 }))
+    .sort((a, b) => Number(b.matches) - Number(a.matches))
+    .slice(0, 3)
+    .map(({ text }) => text)
+    .join(', ');
   return [
     clean(document.title).slice(0, 150),
     labels.filter(Boolean).join(' '),
-    clean(document.overview).slice(0, 185),
-    clean(
-      [...new Set([...(topics ?? []), ...(document.keywords ?? [])])]
-        .slice(0, 5)
-        .join(', ')
-    ).slice(0, 200),
+    synopsisExcerpt(document.overview, queryTerms),
+    tags,
   ]
     .filter(Boolean)
     .join(' | ');
@@ -95,10 +146,11 @@ export async function rankWithGemma(
 ): Promise<SmartMatch[]> {
   const slate = matches.slice(0, gemmaSlateSize);
   if (slate.length < 2) return matches;
+  const queryTerms = evidenceTerms(query);
   const request = gemmaChat({
     query,
     filters: JSON.stringify(filters),
-    cards: slate.map(modelCard),
+    cards: slate.map((match) => modelCard(match, queryTerms)),
   });
   try {
     if (!hostInferenceConfigured())
