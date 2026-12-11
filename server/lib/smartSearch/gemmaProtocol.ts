@@ -27,9 +27,11 @@ export function gemmaRankingOrder(value: unknown, size: number): number[] {
 const counts = ['zero', 'one', 'two', 'three', 'four', 'five'];
 
 const rankingPrefix = (number: string) =>
-  'You rank known films and shows by their full fit to a viewer request. Read the actual synopsis and tags. Prioritize a specific story event, relationship, or combination of details from the request. A title matching the broad subject or genre can score poorly if it lacks the distinctive part of the request. Respect tone and exclusions. Ignore subtitle availability. Output exactly ' +
+  'Select the best ' +
   number +
-  ' different letters, best first.';
+  ' titles for the request. An exact match on its rarest plot element or combination of requirements beats a broad genre match. Prefer concrete evidence in the synopsis over generic tags. Respect explicit exclusions and requested tone. Ignore subtitle availability. Return ' +
+  number +
+  ' different letters, best fit first.';
 
 export const gemmaRankingPrefixes = counts.slice(2).map(rankingPrefix);
 
@@ -51,12 +53,11 @@ export function gemmaChat({
       {
         role: 'user',
         content: [
-          'Original request: ' + query,
-          'Applied filters: ' + filters,
+          'Request: ' + query,
+          'Filters: ' + filters,
           ...cards.map((card, index) => ids[index] + ': ' + card),
-          'Return exactly ' +
-            number +
-            ' distinct candidate IDs as a JSON list, best fit first.',
+          'Rank for this request: ' + query,
+          'Return ' + number + ' unique letters in a JSON list.',
         ].join('\n'),
       },
     ],
