@@ -154,6 +154,8 @@ Enable smart search and leave the device on Automatic or select the detected Met
 
 Linux containers use the host inference service to run the same Metal embedding and MLX decision models as the macOS app. Build the private helper with `bash scripts/package-macos-inference.sh /path/to/Seerr.app /absolute/path/to/inference.tar.gz`. It packages the native runtimes and model server from the reviewed checkout. Set `CONFIG_DIRECTORY` to the helper's private model directory, `SEERR_LLAMA_SERVER` to the packaged `runtime/llama-server`, and `SEERR_EMBEDDING_API_KEY_FILE` to a private file containing a random key of at least 32 characters. Start `runtime/node app/dist/smartSearchInference.js`. The helper binds Mac loopback on port 46029 by default. Keep access limited to the Seerr container and pass it the same key as a file, with `SEERR_EMBEDDING_URL` pointing to the private host connection. Automatic device selection uses the configured host helper. Seerr verifies the expected models and reports the active inference devices.
 
+For a compatible OpenAI-style host, set `SEERR_EMBEDDING_MODEL` to the alias it advertises for the EmbeddingGemma 2 checkpoint. Validate retrieval against the existing index before using a different conversion or quantization.
+
 For embedding-only use with Docker Desktop, build the runtime and run the smaller helper in a terminal:
 
 ```sh
