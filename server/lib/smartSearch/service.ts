@@ -264,7 +264,6 @@ export class SmartSearchService {
   private idleTimer?: NodeJS.Timeout;
   private warming?: Promise<void>;
   private warmupRetryAt = 0;
-  private warmPageReader?: AbortController;
   private warmSearch?: PreparedSearch;
   private runtimeController = new AbortController();
   private cursor?: Cursor;
@@ -713,11 +712,7 @@ export class SmartSearchService {
       ]);
     };
     this.warming = Promise.all([
-      opening.then(async (store) => {
-        await this.restoringTags;
-        if (this.count && !signal.aborted && !this.warmSearch?.results)
-          this.readWarmPages(store, signal);
-      }),
+      opening.then(() => this.restoringTags),
       prepareModels(),
     ])
       .then(() => undefined)
@@ -789,7 +784,6 @@ export class SmartSearchService {
     };
     this.warmSearch = prepared;
     if (request) {
-      this.warmPageReader?.abort();
       // Use the time between the warming response and the client's retry for
       // real query work. A model that is still starting falls back to the
       // normal search once it is ready.
@@ -812,25 +806,6 @@ export class SmartSearchService {
     } else {
       void analysis.finally(cleanup);
     }
-  }
-
-  private readWarmPages(store: SmartStore, signal: AbortSignal): void {
-    if (this.warmPageReader) return;
-    const reader = new AbortController();
-    const stop = () => reader.abort();
-    signal.addEventListener('abort', stop, { once: true });
-    const timer = setTimeout(stop, 3000);
-    timer.unref();
-    this.warmPageReader = reader;
-    // Search can start as soon as the models and catalog are ready.
-    void store
-      .warmVectorPages(reader.signal)
-      .catch(() => undefined)
-      .finally(() => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', stop);
-        if (this.warmPageReader === reader) this.warmPageReader = undefined;
-      });
   }
 
   private async startEngine(): Promise<void> {
@@ -1479,7 +1454,6 @@ export class SmartSearchService {
     deadline: number | undefined,
     prepared?: PreparedSearch
   ): Promise<CatalogSearchResults> {
-    this.warmPageReader?.abort();
     const firstQuery = prepared !== undefined;
     this.prepareSearchKeywords();
     const store = await this.open().catch(() => undefined);
@@ -1954,7 +1928,6 @@ export class SmartSearchService {
       indexedOnly?: boolean;
     } = {}
   ): Promise<SmartMatch[]> {
-    this.warmPageReader?.abort();
     const applied = { ...filters, mediaType: filters.mediaType ?? type };
     const key = JSON.stringify([
       type,
@@ -2360,7 +2333,6 @@ export class SmartSearchService {
     } = {}
   ): Promise<SmartMatch[]> {
     if (!seeds.length || !this.enabled() || this.closing) return [];
-    this.warmPageReader?.abort();
     const key = JSON.stringify([
       seeds,
       filters,
