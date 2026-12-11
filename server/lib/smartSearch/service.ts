@@ -4,6 +4,7 @@ import logger from '@server/logger';
 import { appDataPath } from '@server/utils/appDataVolume';
 import { LRUCache } from 'lru-cache';
 import { performance } from 'node:perf_hooks';
+import { deserialize, serialize } from 'node:v8';
 import path from 'path';
 import { setTimeout as delay } from 'timers/promises';
 import { CatalogDecisions } from './catalogDecisions';
@@ -96,6 +97,7 @@ const maxChangePages = 500;
 const changeFetchConcurrency = 4;
 const changeFetchInterval = 250;
 const denseCacheLimit = 8;
+const denseCacheBytes = 512 * 1024;
 const denseCacheTtl = 30 * 1000;
 const searchShortlistSize = 30;
 const similarPreviewNeighbors = 80;
@@ -248,10 +250,14 @@ export class SmartSearchService {
   private denseWaiters = 0;
   private denseDone?: Promise<void>;
   private denseCacheGeneration = 0;
-  private readonly denseCache = new Map<
+  private readonly denseCache = new LRUCache<
     string,
-    { version: string; expiresAt: number; matches: SmartMatch[] }
-  >();
+    { version: string; expiresAt: number; matches: Buffer }
+  >({
+    max: denseCacheLimit,
+    maxSize: denseCacheBytes,
+    sizeCalculation: ({ matches }, key) => matches.length + 2 * key.length,
+  });
   private closing = false;
   private store?: SmartStore;
   private opening?: Promise<SmartStore>;
@@ -1457,7 +1463,7 @@ export class SmartSearchService {
         return { current, matches: undefined };
       }
       try {
-        const matches = structuredClone(entry.matches);
+        const matches = deserialize(entry.matches) as SmartMatch[];
         const after = await version();
         if (
           after !== current ||
@@ -1469,8 +1475,6 @@ export class SmartSearchService {
             this.denseCache.delete(cacheKey);
           return { current: undefined, matches: undefined };
         }
-        this.denseCache.delete(cacheKey);
-        this.denseCache.set(cacheKey, entry);
         return { current, matches };
       } catch {
         this.denseCache.delete(cacheKey);
@@ -1506,14 +1510,11 @@ export class SmartSearchService {
           !this.closing
         ) {
           try {
-            this.denseCache.delete(cacheKey);
             this.denseCache.set(cacheKey, {
               version: after,
               expiresAt: performance.now() + denseCacheTtl,
-              matches: structuredClone(matches),
+              matches: serialize(matches),
             });
-            while (this.denseCache.size > denseCacheLimit)
-              this.denseCache.delete(this.denseCache.keys().next().value!);
           } catch {
             this.denseCache.delete(cacheKey);
           }
