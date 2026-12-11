@@ -9,6 +9,7 @@ import { DecisionEngine } from './lib/smartSearch/decisionEngine';
 import { embeddingModel } from './lib/smartSearch/embeddingModel';
 import { EmbeddingEngine } from './lib/smartSearch/engine';
 import { gemmaChat } from './lib/smartSearch/gemmaProtocol';
+import { rankWithGemma } from './lib/smartSearch/gemmaSearch';
 import { chatModelAlias } from './lib/smartSearch/inferenceProtocol';
 import { inferenceServer } from './smartSearchInference';
 
@@ -19,6 +20,7 @@ it('keeps both host models authenticated and works from automatic device selecti
   await writeFile(keyFile, `${key}\n`, { mode: 0o400 });
   const aurralKey = 'another-private-test-token-for-aurral';
   const chatCalls: string[] = [];
+  let lastPrompt = '';
   const registrations: [string, string[]][] = [];
   let releaseMusic: () => void = () => {};
   let enteredMusic: () => void = () => {};
@@ -64,6 +66,7 @@ it('keeps both host models authenticated and works from automatic device selecti
     {
       async complete(request) {
         const system = request.messages[0]?.content ?? '';
+        lastPrompt = request.messages[1]?.content ?? '';
         chatCalls.push(system);
         if (
           system === 'Choose a compatible follow-up song' &&
@@ -203,6 +206,26 @@ it('keeps both host models authenticated and works from automatic device selecti
       music.messages[0].content,
       movie.messages[0].content,
     ]);
+    const documentary = {
+      source: 'tmdb',
+      sourceId: '1',
+      title: 'The Ship',
+      mediaType: 'movie' as const,
+      overview: 'Beautiful scenery. '.repeat(6) + 'Her ship discovers a comet.',
+      originalLanguage: 'en',
+      year: 2001,
+      genreIds: [99],
+      voteAverage: 7,
+      voteCount: 30,
+      popularity: 2,
+      card: {},
+    };
+    await rankWithGemma('movies about a comet', {}, [
+      { document: documentary, score: 1 },
+      { document: { ...documentary, sourceId: '2', overview: '' }, score: 0.9 },
+    ]);
+    assert.match(lastPrompt, /Her ship discovers a comet\./);
+    assert.doesNotMatch(lastPrompt, /(?:Beautiful scenery\. ){6}/);
     await embedding.start(AbortSignal.timeout(2000));
     assert.equal(embedding.activeDevice, 'MTL0');
     assert.deepEqual(await embedding.embed(['query']), [
