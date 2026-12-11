@@ -1,4 +1,3 @@
-import { LRUCache } from 'lru-cache';
 import { performance } from 'node:perf_hooks';
 import { setImmediate } from 'node:timers/promises';
 import { deserialize, serialize } from 'node:v8';
@@ -236,9 +235,9 @@ export class CatalogTagIndex {
   private nextRefreshAt = 0;
   private pending?: Promise<boolean>;
   private restoring?: Promise<boolean>;
-  private readonly labelScores = new LRUCache<string, Float64Array>({
-    max: 16,
-  });
+  // Share the score calculation between tag retrieval and reranking while
+  // the same query vector is in use.
+  private labelScores = new WeakMap<Buffer, Float64Array>();
 
   get ready(): boolean {
     return !!this.snapshot?.labels.size;
@@ -258,7 +257,7 @@ export class CatalogTagIndex {
           return false;
         try {
           this.snapshot = restoreSnapshot(saved.data);
-          this.labelScores.clear();
+          this.labelScores = new WeakMap();
           this.revision = saved.revision;
           return true;
         } catch {
@@ -277,7 +276,7 @@ export class CatalogTagIndex {
     if (this.store === store) return;
     this.store = store;
     this.snapshot = undefined;
-    this.labelScores.clear();
+    this.labelScores = new WeakMap();
     this.revision = undefined;
     this.nextRefreshAt = 0;
     this.pending = undefined;
@@ -317,7 +316,7 @@ export class CatalogTagIndex {
         if (!published || signal.aborted || this.pending !== pending)
           return restored;
         this.snapshot = snapshot;
-        this.labelScores.clear();
+        this.labelScores = new WeakMap();
         this.revision = source;
         upToDate = true;
         return true;
@@ -449,14 +448,13 @@ export class CatalogTagIndex {
     vector: Buffer,
     weights?: Float64Array
   ): Float64Array {
-    const key = vector.toString('base64');
-    const cached = this.labelScores.get(key);
+    const cached = this.labelScores.get(vector);
     if (cached) return cached;
     const scores = individualScores(
       snapshot.labels,
       weights ?? queryWeights(vector)
     );
-    this.labelScores.set(key, scores);
+    this.labelScores.set(vector, scores);
     return scores;
   }
 

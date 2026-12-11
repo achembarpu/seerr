@@ -4,7 +4,6 @@ import logger from '@server/logger';
 import { appDataPath } from '@server/utils/appDataVolume';
 import { LRUCache } from 'lru-cache';
 import { performance } from 'node:perf_hooks';
-import { deserialize, serialize } from 'node:v8';
 import path from 'path';
 import { setTimeout as delay } from 'timers/promises';
 import { CatalogDecisions } from './catalogDecisions';
@@ -96,9 +95,6 @@ const changeWindowDays = 3;
 const maxChangePages = 500;
 const changeFetchConcurrency = 4;
 const changeFetchInterval = 250;
-const denseCacheLimit = 8;
-const denseCacheBytes = 512 * 1024;
-const denseCacheTtl = 30 * 1000;
 const searchShortlistSize = 30;
 const similarPreviewNeighbors = 80;
 const relatedFallbackTimeout = 850;
@@ -249,15 +245,6 @@ export class SmartSearchService {
   private denseBusy = false;
   private denseWaiters = 0;
   private denseDone?: Promise<void>;
-  private denseCacheGeneration = 0;
-  private readonly denseCache = new LRUCache<
-    string,
-    { version: string; expiresAt: number; matches: Buffer }
-  >({
-    max: denseCacheLimit,
-    maxSize: denseCacheBytes,
-    sizeCalculation: ({ matches }, key) => matches.length + 2 * key.length,
-  });
   private closing = false;
   private store?: SmartStore;
   private opening?: Promise<SmartStore>;
@@ -380,15 +367,9 @@ export class SmartSearchService {
     };
   }
 
-  private clearDenseCache(): void {
-    this.denseCacheGeneration++;
-    this.denseCache.clear();
-  }
-
   start(): void {
     if (this.closing) return;
     if (!this.enabled()) {
-      this.clearDenseCache();
       this.relatedEmbeddings.clear();
       this.recommendationLists.clear();
       this.catalogCandidates.clear();
@@ -447,7 +428,6 @@ export class SmartSearchService {
     this.recommendationLists.clear();
     this.catalogCandidates.clear();
     this.similarLists.clear();
-    this.clearDenseCache();
     this.relatedEmbeddings.clear();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
@@ -1413,115 +1393,11 @@ export class SmartSearchService {
     if (!store) throw new Error('Local semantic search is unavailable');
     const requestedVector = Buffer.from(vector);
     const requestedFilters = { ...filters };
-    const cacheKey = JSON.stringify([
-      requestedVector.toString('base64'),
-      limit,
-      requestedFilters.mediaType,
-      requestedFilters.language,
-      requestedFilters.yearFrom,
-      requestedFilters.yearTo,
-      requestedFilters.genre,
-      requestedFilters.minRating,
-      requestedFilters.minVotes,
-    ]);
-    const cacheable =
-      Number.isFinite(limit) &&
-      [
-        requestedFilters.yearFrom,
-        requestedFilters.yearTo,
-        requestedFilters.genre,
-        requestedFilters.minRating,
-        requestedFilters.minVotes,
-      ].every((value) => value === undefined || Number.isFinite(value));
-    const generation = this.denseCacheGeneration;
-    const version = async () => {
-      try {
-        return await store.documentVersion();
-      } catch {
-        // An unavailable version must never make the optimization fail a
-        // search or return an unverified cached result.
-        this.denseCache.clear();
-        return undefined;
-      }
-    };
-    const findCached = async () => {
-      const current = await version();
-      if (
-        !cacheable ||
-        !current ||
-        generation !== this.denseCacheGeneration ||
-        this.store !== store
-      )
-        return { current: undefined, matches: undefined };
-      const entry = this.denseCache.get(cacheKey);
-      if (
-        !entry ||
-        entry.version !== current ||
-        entry.expiresAt <= performance.now()
-      ) {
-        this.denseCache.delete(cacheKey);
-        return { current, matches: undefined };
-      }
-      try {
-        const matches = deserialize(entry.matches) as SmartMatch[];
-        const after = await version();
-        if (
-          after !== current ||
-          entry.expiresAt <= performance.now() ||
-          generation !== this.denseCacheGeneration ||
-          this.store !== store
-        ) {
-          if (this.denseCache.get(cacheKey) === entry)
-            this.denseCache.delete(cacheKey);
-          return { current: undefined, matches: undefined };
-        }
-        return { current, matches };
-      } catch {
-        this.denseCache.delete(cacheKey);
-        return { current, matches: undefined };
-      }
-    };
-    let lookup = await findCached();
-    if (lookup.matches) return lookup.matches;
-    const waited = this.denseBusy;
-    return this.runDenseScan(async () => {
-      if (waited) {
-        lookup = await findCached();
-        if (lookup.matches) return lookup.matches;
-      }
-      const matches = await store.search(
-        requestedVector,
-        requestedFilters,
-        limit,
-        signal,
-        true
-      );
-      if (
-        lookup.current &&
-        generation === this.denseCacheGeneration &&
-        this.store === store &&
-        !this.closing
-      ) {
-        const after = await version();
-        if (
-          after === lookup.current &&
-          generation === this.denseCacheGeneration &&
-          this.store === store &&
-          !this.closing
-        ) {
-          try {
-            this.denseCache.set(cacheKey, {
-              version: after,
-              expiresAt: performance.now() + denseCacheTtl,
-              matches: serialize(matches),
-            });
-          } catch {
-            this.denseCache.delete(cacheKey);
-          }
-        }
-      }
-      return matches;
-    }, signal);
+    return this.runDenseScan(
+      () =>
+        store.search(requestedVector, requestedFilters, limit, signal, true),
+      signal
+    );
   }
 
   private async runDenseScan<T>(
@@ -1831,7 +1707,6 @@ export class SmartSearchService {
       const ordered = await rankCatalogMatches(
         intent,
         {
-          query,
           vector,
           dense,
           lexical: lexical ?? [],
@@ -2902,7 +2777,6 @@ export class SmartSearchService {
   }
 
   async close(): Promise<void> {
-    this.clearDenseCache();
     this.relatedEmbeddings.clear();
     this.relatedContent.clear();
     this.recommendationLists.clear();
