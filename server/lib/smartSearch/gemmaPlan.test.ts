@@ -27,6 +27,18 @@ it('uses the catalog genre belonging to the selected media type', () => {
   );
 });
 
+it('recognizes German animated series without a model call', () => {
+  const intent = catalogSearchQuery(
+    planGemmaSearch(
+      'gemütliche Zeichentrickserien mit Tieren und kleinen Alltagsabenteuern',
+      'de'
+    ),
+    {}
+  );
+  assert.equal(intent.filters.mediaType, 'tv');
+  assert.equal(intent.filters.genre, 16);
+});
+
 it('keeps national cinema preferences out of hard catalog filters', () => {
   const plan = planGemmaSearch(
     'gentle Korean movies about unlikely friendship',
