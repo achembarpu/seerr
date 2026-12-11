@@ -32,6 +32,7 @@ import {
   gemmaSearchEnabled,
   rankWithGemma,
   registerGemmaRankingPrefixes,
+  warmGemmaRanking,
 } from './gemmaSearch';
 import { HistoryReconciliation } from './historyReconciliation';
 import { reconcileLibrary } from './libraryReconciliation';
@@ -264,6 +265,7 @@ export class SmartSearchService {
   private idleTimer?: NodeJS.Timeout;
   private warming?: Promise<void>;
   private warmupRetryAt = 0;
+  private gemmaWarm = false;
   private warmSearch?: PreparedSearch;
   private runtimeController = new AbortController();
   private cursor?: Cursor;
@@ -369,6 +371,7 @@ export class SmartSearchService {
   start(): void {
     if (this.closing) return;
     if (!this.enabled()) {
+      this.gemmaWarm = false;
       this.relatedEmbeddings.clear();
       this.recommendationLists.clear();
       this.catalogCandidates.clear();
@@ -424,6 +427,7 @@ export class SmartSearchService {
 
   reconfigure(): void {
     this.warmupRetryAt = 0;
+    this.gemmaWarm = false;
     this.recommendationLists.clear();
     this.catalogCandidates.clear();
     this.similarLists.clear();
@@ -684,8 +688,9 @@ export class SmartSearchService {
             (this.count > 0 &&
               (!!this.restoringTags ||
                 this.engine.phase !== 'ready' ||
-                (!gemmaSearchEnabled() &&
-                  this.decisions?.needsWarmup === true))))))
+                (gemmaSearchEnabled()
+                  ? !this.gemmaWarm
+                  : this.decisions?.needsWarmup === true))))))
     );
   }
 
@@ -704,12 +709,22 @@ export class SmartSearchService {
     const initialized = this.catalogInitialized ?? this.count;
     const prepareModels = async () => {
       if (!(await initialized) || signal.aborted) return;
-      await Promise.allSettled([
-        this.startEngine().catch(() => {
-          if (!signal.aborted) this.warmupRetryAt = performance.now() + 30_000;
-        }),
-        gemmaSearchEnabled() ? undefined : this.decisions?.warmUp?.(signal),
-      ]);
+      if (gemmaSearchEnabled()) {
+        await this.startEngine();
+        if (!this.gemmaWarm) {
+          await warmGemmaRanking(signal);
+          signal.throwIfAborted();
+          this.gemmaWarm = true;
+        }
+      } else {
+        await Promise.allSettled([
+          this.startEngine().catch(() => {
+            if (!signal.aborted)
+              this.warmupRetryAt = performance.now() + 30_000;
+          }),
+          this.decisions?.warmUp?.(signal),
+        ]);
+      }
     };
     this.warming = Promise.all([
       opening.then(() => this.restoringTags),
@@ -787,7 +802,9 @@ export class SmartSearchService {
       // Use the time between the warming response and the client's retry for
       // real query work. A model that is still starting falls back to the
       // normal search once it is ready.
-      prepared.results = this.startEngine()
+      prepared.results = (
+        gemma && this.warming ? this.warming : this.startEngine()
+      )
         .then(() => {
           if (controller.signal.aborted || deadline - performance.now() < 650)
             return undefined;
