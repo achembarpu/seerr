@@ -205,6 +205,7 @@ const maxKeywords = 64;
 const maxKeywordLength = 120;
 const readMmapBytes = 0x7fff0000;
 const maxDenseReadAheadBytes = 2 * 1024 ** 3;
+const warmVectorRows = 8192;
 const plotStopwords = new Set([
   'the',
   'and',
@@ -2675,13 +2676,15 @@ export class SmartStore {
     )
       return;
     signal.throwIfAborted();
-    // Read the same B-tree the native scan uses without scoring any vectors.
-    // A one-shot reader leaves the pages in the OS cache, not a pooled mapping.
+    // Prime the vector table with a fixed I/O budget. A full table walk
+    // competes with the first search and can leave hundreds of MiB resident
+    // after merely opening the search page.
     await this.readSearch(
       (reader) =>
         this.all(
-          'SELECT sum(length(vector)) FROM smart_vectors NOT INDEXED',
-          [],
+          `SELECT sum(length(vector)) FROM
+            (SELECT vector FROM smart_vectors NOT INDEXED ORDER BY id LIMIT ?)`,
+          [warmVectorRows],
           reader
         ),
       signal,

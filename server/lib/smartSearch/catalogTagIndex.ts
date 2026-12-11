@@ -61,7 +61,7 @@ type Snapshot = {
   labels: Map<string, CatalogLabel>;
   documents: CatalogTagDocument[];
   labelsById: CatalogLabel[];
-  tagsByTitle: Map<string, Uint16Array>;
+  titleOrder: Uint32Array;
   genreAdjustments: Map<number, Float64Array>;
 };
 
@@ -85,9 +85,40 @@ const embedBatchSize = 16;
 const refreshInterval = 2 * 60 * 1000;
 const snapshotFormat = `tag-snapshot-1:${embeddingModel.hash}:${embeddingModel.retained}`;
 
-const titleKey = (
-  document: Pick<SmartDocument, 'source' | 'sourceId' | 'mediaType'>
-) => JSON.stringify([document.source, document.mediaType, document.sourceId]);
+type CatalogTitle = Pick<SmartDocument, 'source' | 'sourceId' | 'mediaType'>;
+
+const compareText = (a: string, b: string): number =>
+  a < b ? -1 : a > b ? 1 : 0;
+
+function compareTitle(a: CatalogTitle, b: CatalogTitle): number {
+  return (
+    compareText(a.source, b.source) ||
+    compareText(a.mediaType, b.mediaType) ||
+    compareText(a.sourceId, b.sourceId)
+  );
+}
+
+function titleOrder(documents: CatalogTagDocument[]): Uint32Array {
+  return Uint32Array.from(documents.keys()).sort((a, b) =>
+    compareTitle(documents[a], documents[b])
+  );
+}
+
+function tagsForTitle(snapshot: Snapshot, title: CatalogTitle) {
+  const { documents, titleOrder } = snapshot;
+  let low = 0;
+  let high = titleOrder.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (compareTitle(documents[titleOrder[middle]], title) <= 0)
+      low = middle + 1;
+    else high = middle;
+  }
+  const document = documents[titleOrder[low - 1]];
+  return document && compareTitle(document, title) === 0
+    ? document.tagIds
+    : undefined;
+}
 
 function restoreSnapshot(data: Buffer): Snapshot {
   const { labels, documents, genreAdjustments } = deserialize(
@@ -98,9 +129,7 @@ function restoreSnapshot(data: Buffer): Snapshot {
     documents,
     genreAdjustments,
     labelsById: [...labels.values()],
-    tagsByTitle: new Map(
-      documents.map((document) => [titleKey(document), document.tagIds])
-    ),
+    titleOrder: titleOrder(documents),
   };
 }
 
@@ -369,7 +398,6 @@ export class CatalogTagIndex {
     const documents: CatalogTagDocument[] = [];
     const genreAdjustments = new Map<number, Float64Array>();
     const labelsById = [...labels.values()];
-    const tagsByTitle = new Map<string, Uint16Array>();
     for (let i = 0; i < rows.length; i++) {
       if (i % 1024 === 0) {
         signal.throwIfAborted();
@@ -399,7 +427,6 @@ export class CatalogTagIndex {
         synopsisInverseNorm: synopsisValues ? inverseNorm(synopsisValues) : 0,
       };
       documents.push(document);
-      tagsByTitle.set(titleKey(document), indices);
     }
     // Metadata already says whether the genre matches. Tags that largely
     // restate that metadata contribute less independent topical evidence.
@@ -408,7 +435,13 @@ export class CatalogTagIndex {
         adjustments[id] = 0.24 * (adjustments[id] / (frequency + 12)) ** 2;
       }
     }
-    return { labels, labelsById, documents, tagsByTitle, genreAdjustments };
+    return {
+      labels,
+      labelsById,
+      documents,
+      titleOrder: titleOrder(documents),
+      genreAdjustments,
+    };
   }
 
   private scoresForVector(
@@ -504,7 +537,7 @@ export class CatalogTagIndex {
     const queries = targets.map((target) => {
       const seed = 'seed' in target ? target.seed : undefined;
       // Use the published sidecar tags rather than re-reading each indexed seed.
-      const indexedTags = seed && snapshot.tagsByTitle.get(titleKey(seed));
+      const indexedTags = seed && tagsForTitle(snapshot, seed);
       const primary =
         'vector' in target
           ? target.vector
