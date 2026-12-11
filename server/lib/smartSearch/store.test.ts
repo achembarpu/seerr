@@ -30,7 +30,7 @@ const doc = (
   ...overrides,
 });
 
-type VersionTestInternals = {
+type StoreTestInternals = {
   all: (
     sql: string,
     params?: (string | number)[],
@@ -44,55 +44,18 @@ type VersionTestInternals = {
   lexicalTask?: Promise<void>;
 };
 
-const versionTestStore = async () => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'smart-version-'));
+const openTestStore = async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'smart-store-'));
   const filename = path.join(directory, 'store.sqlite3');
   const store = new SmartStore(filename);
   await store.initialize();
   store.pauseLexical();
-  await (store as unknown as VersionTestInternals).lexicalTask;
+  await (store as unknown as StoreTestInternals).lexicalTask;
   return { directory, filename, store };
 };
 
-it('tracks local and external document changes without invalidating on local lexical work', async () => {
-  const { directory, filename, store } = await versionTestStore();
-  let other: SmartStore | undefined;
-  try {
-    const initial = await store.documentVersion();
-    assert.ok(initial);
-    await store.setState('lexicalCursor', '1');
-    const internal = store as unknown as VersionTestInternals;
-    await internal.run(
-      'INSERT INTO smart_fts(rowid, title, overview) VALUES (?, ?, ?)',
-      [90, 'A', 'B']
-    );
-    assert.equal(await store.documentVersion(), initial);
-    await store.upsertBatch([]);
-    assert.equal(await store.documentVersion(), initial);
-    await store.upsert(doc('1'), quantize([1, 0]));
-    const inserted = await store.documentVersion();
-    assert.notEqual(inserted, initial);
-    await store.upsert(doc('1'), quantize([1, 0]));
-    await store.remove('tmdb', 'movie', 'missing');
-    assert.equal(await store.documentVersion(), inserted);
-    await store.remove('tmdb', 'movie', '1');
-    const deleted = await store.documentVersion();
-    assert.notEqual(deleted, inserted);
-    other = new SmartStore(filename);
-    await other.upsert(doc('2'), quantize([1, 0]));
-    const externalInsert = await store.documentVersion();
-    assert.notEqual(externalInsert, deleted);
-    await other.remove('tmdb', 'movie', '2');
-    assert.notEqual(await store.documentVersion(), externalInsert);
-  } finally {
-    await other?.close();
-    await store.close();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
 it('uses audience evidence to select close neighbors and refreshes on rating-only updates', async () => {
-  const { directory, store } = await versionTestStore();
+  const { directory, store } = await openTestStore();
   const seed = quantize([1, 0]);
   try {
     await store.upsert(doc('1', { voteAverage: 4.5, voteCount: 1000 }), seed);
@@ -130,7 +93,7 @@ it('filters and ranks text matches for a document without a vector', async () =>
       mediaType: 'movie',
       genreIds: [14],
     });
-    const internal = store as unknown as VersionTestInternals;
+    const internal = store as unknown as StoreTestInternals;
     await internal.run(
       `INSERT INTO smart_documents
         (source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, document)
@@ -186,7 +149,7 @@ it('keeps text postings intact across metadata updates and publishes changed tex
     });
     const vector = quantize([1, 0]);
     await store.upsert(document, vector);
-    const internal = store as unknown as VersionTestInternals;
+    const internal = store as unknown as StoreTestInternals;
     const postings = () =>
       internal.all(
         'SELECT id, hex(block) AS page FROM smart_fts_data UNION ALL SELECT id, hex(block) FROM smart_keywords_data'
@@ -239,7 +202,6 @@ it('hydrates authoritative keyword sidecars by full identity without changing st
   await store.setKeywords('tmdb', 'movie', '1', ['new theme']);
   await store.setKeywords('tmdb', 'movie', '2', ['previously missing']);
   await store.setKeywords('tmdb', 'movie', '3', []);
-  const version = await store.documentVersion();
   const candidates = [
     doc('1', { keywords: ['old'] }),
     doc('1'),
@@ -264,7 +226,6 @@ it('hydrates authoritative keyword sidecars by full identity without changing st
       ['tv genre'],
     ]
   );
-  assert.equal(await store.documentVersion(), version);
   assert.deepEqual(
     (await store.find('tmdb', 'movie', '1'))?.document.keywords,
     ['new theme']
@@ -287,7 +248,7 @@ it('batches and deduplicates keyword hydration, leaving candidates unchanged on 
       }))
     );
   candidates.push(doc('1'));
-  const internal = store as unknown as VersionTestInternals;
+  const internal = store as unknown as StoreTestInternals;
   const original = internal.all.bind(store);
   const sizes: number[] = [];
   internal.all = async (sql, params, db) => {
@@ -314,98 +275,6 @@ it('batches and deduplicates keyword hydration, leaving candidates unchanged on 
     name: 'AbortError',
   });
   assert.ok(untouched.every(({ keywords }) => keywords?.[0] === 'before'));
-});
-
-it('withholds document versions throughout overlapping local writes, including failures', async () => {
-  const { directory, store } = await versionTestStore();
-  try {
-    const before = await store.documentVersion();
-    const internal = store as unknown as VersionTestInternals;
-    const run = internal.run.bind(store);
-    const releases: (() => void)[] = [];
-    internal.run = async (...args) => {
-      if (
-        args[0].startsWith('WITH incoming(') ||
-        args[0].startsWith('DELETE FROM smart_documents')
-      )
-        await new Promise<void>((resolve) => releases.push(resolve));
-      return run(...args);
-    };
-    const first = store.upsert(doc('1'), quantize([1, 0]));
-    const second = store.remove('tmdb', 'movie', '2');
-    assert.equal(releases.length, 2);
-    assert.equal(await store.documentVersion(), undefined);
-    releases[0]();
-    await first;
-    assert.equal(await store.documentVersion(), undefined);
-    releases[1]();
-    await second;
-    const after = await store.documentVersion();
-    assert.notEqual(after, before);
-    internal.run = run;
-    await assert.rejects(
-      store.upsert(
-        doc('3', { source: null as unknown as string }),
-        quantize([1, 0])
-      ),
-      /SQLITE_CONSTRAINT/
-    );
-    assert.notEqual(await store.documentVersion(), after);
-  } finally {
-    await store.close();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-it('rejects unsafe versions on a racing write, DB error, close, or reopen', async () => {
-  const { directory, filename, store } = await versionTestStore();
-  let reopened: SmartStore | undefined;
-  let closed = false;
-  try {
-    const initial = await store.documentVersion();
-    const internal = store as unknown as VersionTestInternals;
-    const all = internal.all.bind(store);
-    let release: () => void = () => undefined;
-    let entered: () => void = () => undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    internal.all = async (...args) => {
-      const rows = await all(...args);
-      if (args[0] === 'PRAGMA data_version') {
-        entered();
-        await gate;
-      }
-      return rows;
-    };
-    const racing = store.documentVersion();
-    await started;
-    await store.upsert(doc('1'), quantize([1, 0]));
-    release();
-    assert.equal(await racing, undefined);
-    internal.all = async (...args) => {
-      if (args[0] === 'PRAGMA data_version')
-        throw new Error('Injected version read error');
-      return all(...args);
-    };
-    await assert.rejects(
-      store.documentVersion(),
-      /Injected version read error/
-    );
-    internal.all = all;
-    await store.close();
-    closed = true;
-    await assert.rejects(store.documentVersion(), /closing/);
-    reopened = new SmartStore(filename);
-    assert.notEqual(await reopened.documentVersion(), initial);
-  } finally {
-    if (!closed) await store.close();
-    await reopened?.close();
-    await rm(directory, { recursive: true, force: true });
-  }
 });
 
 it('keeps scored vectors and documents consistent while the index changes', async () => {
@@ -459,10 +328,10 @@ it('keeps scored vectors and documents consistent while the index changes', asyn
 });
 
 it('updates exact reusable neighbor pools from changed rows and rebuilds when history expires', async () => {
-  const { directory, filename, store } = await versionTestStore();
+  const { directory, filename, store } = await openTestStore();
   const other = new SmartStore(filename);
   try {
-    const internal = store as unknown as VersionTestInternals;
+    const internal = store as unknown as StoreTestInternals;
     const scanPlans: ('full' | 'subset')[] = [];
     const all = internal.all.bind(store);
     internal.all = async (...args) => {
@@ -520,7 +389,7 @@ it('updates exact reusable neighbor pools from changed rows and rebuilds when hi
 });
 
 it('reuses saved exact neighbors after restart and reconciles newer catalog changes', async () => {
-  const { directory, filename, store } = await versionTestStore();
+  const { directory, filename, store } = await openTestStore();
   const observer = new SmartStore(filename);
   const resumed = new SmartStore(filename);
   const vectors = [quantize([1, 0]), quantize([0, 1])];
@@ -538,7 +407,7 @@ it('reuses saved exact neighbors after restart and reconciles newer catalog chan
     await observer.upsert(doc('45'), quantize([0, 1]));
     await observer.remove('tmdb', 'movie', '40');
     await resumed.initialize();
-    const internal = resumed as unknown as VersionTestInternals;
+    const internal = resumed as unknown as StoreTestInternals;
     const original = internal.all.bind(resumed);
     internal.all = async (...args) => {
       if (args[0].startsWith('SELECT id, vector, voteCount'))
@@ -558,7 +427,7 @@ it('reuses saved exact neighbors after restart and reconciles newer catalog chan
 });
 
 it('keeps exact neighbor scores across metadata-only updates while returning fresh documents', async () => {
-  const { directory, filename, store } = await versionTestStore();
+  const { directory, filename, store } = await openTestStore();
   const other = new SmartStore(filename);
   const vector = quantize([1, 0]);
   let scans = 0;
@@ -630,14 +499,14 @@ it('keeps exact neighbor scores across metadata-only updates while returning fre
 });
 
 it('upgrades an existing neighbor trigger without rebuilding the index', async () => {
-  const { directory, filename, store } = await versionTestStore();
+  const { directory, filename, store } = await openTestStore();
   const resumed = new SmartStore(filename);
   const vector = quantize([1, 0]);
   let closed = false;
   try {
     await store.upsert(doc('1'), vector);
     await store.searchNeighbors([vector], {}, 1);
-    const internal = store as unknown as VersionTestInternals;
+    const internal = store as unknown as StoreTestInternals;
     await internal.run('DROP TRIGGER smart_neighbors_update');
     await internal.run(`CREATE TRIGGER smart_neighbors_update AFTER UPDATE ON smart_documents
       BEGIN INSERT INTO smart_neighbor_changes(id) VALUES (new.id); END`);
@@ -663,7 +532,7 @@ it('upgrades an existing neighbor trigger without rebuilding the index', async (
 });
 
 it('shares one retained scan between a concurrent shelf and expanded browse list', async () => {
-  const { directory, store } = await versionTestStore();
+  const { directory, store } = await openTestStore();
   let scans = 0;
   try {
     await store.upsertBatch(
@@ -862,8 +731,8 @@ it('reports an inaccessible snapshot without an unhandled SQLite error', async (
 });
 
 it('reuses one dense reader after rollback and discards it after a failed reset', async () => {
-  const { directory, store } = await versionTestStore();
-  const methods = store as unknown as VersionTestInternals;
+  const { directory, store } = await openTestStore();
+  const methods = store as unknown as StoreTestInternals;
   const run = methods.run.bind(store);
   const readers: unknown[] = [];
   let failReset = false;
@@ -1072,7 +941,7 @@ it('finds language-filtered text matches even when a title has no embedding', as
         vector,
       },
     ]);
-    const internal = store as unknown as VersionTestInternals & {
+    const internal = store as unknown as StoreTestInternals & {
       readSearchRows: (
         sql: string,
         params: (string | number)[],
@@ -1491,7 +1360,7 @@ it('verifies whole shared themes and applies language, votes and source filters'
 });
 
 it('uses stemmed keyword frequencies to retain distinctive compound themes', async (t) => {
-  const { directory, store } = await versionTestStore();
+  const { directory, store } = await openTestStore();
   t.after(async () => {
     await store.close();
     await rm(directory, { recursive: true, force: true });
@@ -1675,7 +1544,7 @@ it('continues past fragment-only matches to find whole multilingual words', asyn
 });
 
 it('retrieves compound keywords, prioritizes multiple matching terms and honors filters', async () => {
-  const { directory, store } = await versionTestStore();
+  const { directory, store } = await openTestStore();
   const vector = quantize([1, 0]);
   try {
     await store.upsertBatch(
@@ -1732,7 +1601,7 @@ it('retrieves compound keywords, prioritizes multiple matching terms and honors 
 });
 
 it('enriches high-vote titles without updating vectors, and maintains keyword coverage through refresh and deletion', async () => {
-  const { directory, store } = await versionTestStore();
+  const { directory, store } = await openTestStore();
   const vector = quantize([1, 0]);
   const pending = async () =>
     (await store.nextKeywordEnrichment('tmdb', 16)).map(
@@ -1750,10 +1619,8 @@ it('enriches high-vote titles without updating vectors, and maintains keyword co
     );
     assert.deepEqual(await pending(), ['2', '1']);
     assert.equal((await store.nextKeywordEnrichment('tmdb', 1)).length, 1);
-    const before = await store.documentVersion();
     await store.setKeywords('tmdb', 'movie', '2', ['barber', 'murder']);
     await store.setKeywords('tmdb', 'movie', '1', []);
-    assert.equal(await store.documentVersion(), before);
     assert.deepEqual((await store.find('tmdb', 'movie', '2'))?.vector, vector);
     assert.deepEqual(await pending(), []);
     assert.equal(
@@ -1798,8 +1665,8 @@ it('enriches high-vote titles without updating vectors, and maintains keyword co
 });
 
 it('interrupts an aborted lexical read on its own connection', async () => {
-  const { directory, store } = await versionTestStore();
-  const internal = store as unknown as VersionTestInternals & {
+  const { directory, store } = await openTestStore();
+  const internal = store as unknown as StoreTestInternals & {
     db: unknown;
   };
   const original = internal.all.bind(store);
@@ -1840,7 +1707,6 @@ it('interrupts an aborted lexical read on its own connection', async () => {
     assert.ok(reader);
     assert.notEqual(reader, internal.db);
     assert.equal(interrupts, 1);
-    assert.ok(await store.documentVersion());
   } finally {
     release();
     await store.close();
@@ -1849,7 +1715,7 @@ it('interrupts an aborted lexical read on its own connection', async () => {
 });
 
 it('keeps the catalog count across writes and reopens without a full scan', async () => {
-  const { directory, filename, store } = await versionTestStore();
+  const { directory, filename, store } = await openTestStore();
   const reopened = new SmartStore(filename);
   try {
     await store.upsert(doc('1'), quantize([1, 0]));
@@ -1857,7 +1723,7 @@ it('keeps the catalog count across writes and reopens without a full scan', asyn
     await store.upsert(doc('1', { title: 'Updated title' }), quantize([1, 0]));
     await store.upsert(doc('3'), quantize([1, 1]));
     await store.remove('tmdb', 'movie', '3');
-    const internals = reopened as unknown as VersionTestInternals;
+    const internals = reopened as unknown as StoreTestInternals;
     const all = internals.all.bind(reopened);
     const counts: string[] = [];
     internals.all = (sql, params, db) => {
@@ -1882,7 +1748,7 @@ it('keeps the catalog count across writes and reopens without a full scan', asyn
 });
 
 it('serves the old plot index through a cancelled upgrade and atomically publishes the replacement', async () => {
-  const { directory, filename, store: existing } = await versionTestStore();
+  const { directory, filename, store: existing } = await openTestStore();
   const vector = quantize([1, 0]);
   const original = doc('22', {
     title: 'Moonlit Bakery',
@@ -1900,7 +1766,7 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
     release = resolve;
   });
   const plotDefinition = async () => {
-    const [row] = (await (reader as unknown as VersionTestInternals).all(
+    const [row] = (await (reader as unknown as StoreTestInternals).all(
       "SELECT sql FROM sqlite_schema WHERE name='smart_fts'"
     )) as {
       sql: string;
@@ -1909,8 +1775,14 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
   };
   try {
     await existing.upsert(original, vector);
-    await existing.upsert(doc('23', { title: 'Glass Lighthouse' }), vector);
-    const old = existing as unknown as VersionTestInternals;
+    await existing.upsert(
+      doc('23', {
+        title: 'Glass Lighthouse',
+        overview: 'A retired inventor studies tides',
+      }),
+      vector
+    );
+    const old = existing as unknown as StoreTestInternals;
     for (const sql of [
       'DROP TRIGGER smart_fts_insert',
       'DROP TRIGGER smart_fts_update',
@@ -1926,7 +1798,7 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
     await existing.close();
 
     store = new SmartStore(filename);
-    const internals = store as unknown as VersionTestInternals;
+    const internals = store as unknown as StoreTestInternals;
     const run = internals.run.bind(store);
     internals.run = async (sql, params, db) => {
       if (sql.includes("VALUES ('rebuild')")) {
@@ -1940,10 +1812,6 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
     assert.doesNotMatch(await plotDefinition(), /smart_plot_content/);
     assert.equal(store.lexicalStatus().indexed, 1);
     assert.equal(store.lexicalStatus().total, 2);
-    assert.equal(
-      (await store.searchLexical('Moonlit Bakery'))[0]?.document.sourceId,
-      '22'
-    );
     assert.equal(
       (await store.searchLexical('village'))[0]?.document.sourceId,
       '22'
@@ -1961,14 +1829,10 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
     assert.equal(store.lexicalStatus().complete, true);
     assert.equal(store.lexicalStatus().indexed, 2);
     assert.equal(
-      (await store.searchLexical('Glass Lighthouse'))[0]?.document.sourceId,
+      (await store.searchLexical('tides'))[0]?.document.sourceId,
       '23'
     );
     assert.deepEqual((await store.find('tmdb', 'movie', '22'))?.vector, vector);
-    assert.equal(
-      (await store.searchLexical('Moonlit Bakery'))[0]?.document.sourceId,
-      '22'
-    );
     assert.equal(
       (await store.searchLexical('village'))[0]?.document.sourceId,
       '22'
@@ -1983,10 +1847,6 @@ it('serves the old plot index through a cancelled upgrade and atomically publish
       vector
     );
     assert.equal((await store.searchLexical('Moonlit Bakery')).length, 0);
-    assert.equal(
-      (await store.searchLexical('The Observatory'))[0]?.document.sourceId,
-      '22'
-    );
     assert.equal((await store.searchLexical('village')).length, 0);
     assert.equal(
       (await store.searchLexical('comet'))[0]?.document.sourceId,
@@ -2054,7 +1914,7 @@ it(
       filename,
       path.join(directory, 'missing.dylib')
     );
-    const nativeMethods = native as unknown as VersionTestInternals;
+    const nativeMethods = native as unknown as StoreTestInternals;
     const nativeRun = nativeMethods.run.bind(native);
     const measured = new WeakSet<sqlite3.Database>();
     let extensionLoads = 0;

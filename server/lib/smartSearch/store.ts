@@ -1,5 +1,5 @@
 import type { MatchExplanation } from '@server/models/Search';
-import { createHash, randomUUID } from 'crypto';
+import { createHash } from 'crypto';
 import { LRUCache } from 'lru-cache';
 import { endianness } from 'node:os';
 import path from 'node:path';
@@ -387,10 +387,6 @@ export class SmartStore {
     string,
     { limit: number; promise: Promise<SmartMatch[][]> }
   >();
-  private readonly documentVersionId = randomUUID();
-  private documentRevision = 0;
-  private documentWriteEpoch = 0;
-  private activeDocumentWrites = 0;
   private canLoadVectorExtension = true;
   private vectorExtensionLoaded = false;
   private nativeVoteRanking?: boolean;
@@ -1115,7 +1111,7 @@ export class SmartStore {
     // Plot search uses whole terms; title typo/substring matching has its own
     // index. Prefix expansion of common words can stall SQLite for minutes.
     const { clauses, values } = metadataConditions(filters);
-    const match = "smart_fts MATCH ? AND smart_fts.rank MATCH 'bm25(3.0, 1.0)'";
+    const match = "smart_fts MATCH ? AND smart_fts.rank MATCH 'bm25()'";
     const shortReleaseRange =
       !!filters.language &&
       filters.yearFrom !== undefined &&
@@ -1161,9 +1157,9 @@ export class SmartStore {
           ...(filters.minVotes !== undefined ? [filters.minVotes] : []),
         ]
       : [];
-    const expression = ftsTerms(words);
+    const expression = `overview : (${ftsTerms(words)})`;
     // FTS ranking can be expensive for broad terms. Isolate it so it cannot
-    // delay indexing or the dense search's document-version checks.
+    // delay indexing or other search reads.
     const rows = await this.readSearchRows<{ document: string; rank: number }>(
       eligibleIndex
         ? `WITH allowed AS MATERIALIZED (
@@ -1171,7 +1167,7 @@ export class SmartStore {
             WHERE ${eligibility.join(' AND ')}
           ), ranked AS MATERIALIZED (
             SELECT smart_fts.rowid AS id,
-              ${shortReleaseRange ? 'bm25(smart_fts, 3.0, 1.0)' : 'smart_fts.rank'} AS rank
+              ${shortReleaseRange ? 'bm25(smart_fts)' : 'smart_fts.rank'} AS rank
             FROM smart_fts CROSS JOIN allowed a ON a.id = smart_fts.rowid
             WHERE ${shortReleaseRange ? 'smart_fts MATCH ?' : match}
             ORDER BY ${shortReleaseRange ? 'rank, smart_fts.rowid' : 'smart_fts.rank'} LIMIT ?
@@ -1190,7 +1186,7 @@ export class SmartStore {
             CROSS JOIN smart_documents d ON d.id = r.id
             ORDER BY r.rank`
           : `WITH ranked AS MATERIALIZED (
-              SELECT rowid AS id, bm25(smart_fts, 3.0, 1.0) AS score
+              SELECT rowid AS id, bm25(smart_fts) AS score
               FROM smart_fts WHERE smart_fts MATCH ?
               ORDER BY score, rowid LIMIT ?
             )
@@ -1212,7 +1208,7 @@ export class SmartStore {
         methods: ['lexical'] as SmartMatch['methods'],
       }))
       .filter(({ document }) => {
-        const text = foldText(`${document.title} ${document.overview}`);
+        const text = foldText(document.overview);
         return terms.filter((word) => text.includes(word)).length >= minimum;
       });
   }
@@ -2423,40 +2419,6 @@ export class SmartStore {
     );
   }
 
-  /**
-   * Opaque cache token for document contents and vectors. A local write that
-   * is in flight (or overlaps the PRAGMA) makes the version unavailable.
-   * SQLite's data_version observes commits on other connections; our local
-   * revision covers this connection, whose own commits do not change it.
-   */
-  async documentVersion(): Promise<string | undefined> {
-    if (this.closing) throw new Error('Search index is closing');
-    if (this.activeDocumentWrites) return undefined;
-    const epoch = this.documentWriteEpoch;
-    const rows = await this.all<{ data_version: number }>(
-      'PRAGMA data_version'
-    );
-    if (this.closing) throw new Error('Search index is closing');
-    if (this.activeDocumentWrites || epoch !== this.documentWriteEpoch)
-      return undefined;
-    const externalVersion = rows[0]?.data_version;
-    if (!Number.isSafeInteger(externalVersion))
-      throw new Error('Unable to read search index version');
-    return `${this.documentVersionId}:${this.documentRevision}:${externalVersion}`;
-  }
-
-  private async writeDocuments(write: () => Promise<number>): Promise<void> {
-    this.activeDocumentWrites++;
-    this.documentWriteEpoch++;
-    try {
-      if (await write()) this.documentRevision++;
-    } catch (error) {
-      this.documentRevision++;
-      throw error;
-    } finally {
-      this.activeDocumentWrites--;
-    }
-  }
   async existing(
     source: string,
     type: SmartMediaType,
@@ -2512,9 +2474,8 @@ export class SmartStore {
       vector,
       JSON.stringify(document),
     ]);
-    await this.writeDocuments(() =>
-      this.run(
-        `WITH incoming(source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, vector, document) AS (VALUES ${values}),
+    await this.run(
+      `WITH incoming(source, sourceId, mediaType, language, year, voteAverage, voteCount, genres, hash, vector, document) AS (VALUES ${values}),
       enriched AS (
         SELECT i.source, i.sourceId, i.mediaType, i.language, i.year, i.voteAverage, i.voteCount, i.genres, i.hash, i.vector,
           CASE WHEN json_type(i.document, '$.runtime') IS NULL AND json_type(d.document, '$.runtime') IS NOT NULL
@@ -2531,8 +2492,7 @@ export class SmartStore {
         OR (json_type(i.document, '$.keywords') = 'array'
           AND (SELECT keywords FROM smart_keywords WHERE rowid = i.previousId)
             IS NOT ${storedKeywords('i.document')})`,
-        params
-      )
+      params
     );
   }
   async remove(
@@ -2548,12 +2508,10 @@ export class SmartStore {
     ids: string[]
   ): Promise<void> {
     if (!ids.length) return;
-    await this.writeDocuments(() =>
-      this.run(
-        `DELETE FROM smart_documents WHERE source = ? AND mediaType = ?
+    await this.run(
+      `DELETE FROM smart_documents WHERE source = ? AND mediaType = ?
         AND sourceId IN (${ids.map(() => '?').join(',')})`,
-        [source, type, ...ids]
-      )
+      [source, type, ...ids]
     );
   }
   private async countLexical(): Promise<number> {

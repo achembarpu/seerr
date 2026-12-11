@@ -246,7 +246,7 @@ it('uses ratings for comparably relevant results without burying a stronger plot
   });
 });
 
-it('includes title matches alongside semantic plot matches', async () => {
+it('retrieves plot matches without a lexical title match', async () => {
   await withCatalog(async (service, store) => {
     await store.upsertBatch([
       {
@@ -265,26 +265,10 @@ it('includes title matches alongside semantic plot matches', async () => {
         vector: quantize([1, 0]),
       },
       { document: movie(3, { voteCount: 10000 }), vector: quantize([0.65, 1]) },
-      {
-        document: movie(4, {
-          title: 'A distant island',
-          voteCount: 1500,
-          card: { id: 4, originalTitle: '遠い島' },
-        }),
-        vector: quantize([0.65, 1]),
-      },
     ]);
     const named = await service.search('Scary Movie', {});
     assert.ok(
-      named.matches.some(
-        ({ document, methods }) =>
-          document.sourceId === '1' && methods?.includes('lexical')
-      )
-    );
-    assert.ok(named.matches.length > 1);
-    const original = await service.search('遠い島', {});
-    assert.ok(
-      original.matches.some(({ document }) => document.sourceId === '4')
+      named.matches.every(({ methods }) => !methods?.includes('lexical'))
     );
     assert.equal(
       (await service.search('a woman seeks an antidote', {})).matches[0]
@@ -294,7 +278,7 @@ it('includes title matches alongside semantic plot matches', async () => {
   });
 });
 
-it('ranks a selective whole-title match alongside semantic candidates', async () => {
+it('ranks semantic evidence ahead of a whole-title spelling match', async () => {
   await withCatalog(async (service, store) => {
     await store.upsertBatch([
       {
@@ -314,9 +298,9 @@ it('ranks a selective whole-title match alongside semantic candidates', async ()
     const { matches } = await service.search(query, {});
     assert.deepEqual(
       matches.map(({ document }) => document.sourceId),
-      ['1', '2']
+      ['2', '1']
     );
-    assert.ok(matches[0].methods?.includes('lexical'));
+    assert.ok(matches.every(({ methods }) => !methods?.includes('lexical')));
     const filtered = await service.search(query, { genre: 28 });
     assert.equal(filtered.matches[0]?.document.sourceId, '2');
   });
@@ -614,7 +598,7 @@ async function withCatalog(
   }
 }
 
-it('keeps a requested exact title visible even when its audience rating is poor', async () => {
+it('does not excuse weak audience evidence for an exact title spelling', async () => {
   await withCatalog(async (service, store) => {
     await store.upsertBatch([
       {
@@ -637,7 +621,7 @@ it('keeps a requested exact title visible even when its audience rating is poor'
       },
     ]);
     const result = await service.search('The Lantern Hour', {});
-    assert.equal(result.matches[0]?.document.sourceId, '1');
-    assert.ok(result.matches.some(({ document }) => document.sourceId === '2'));
+    assert.equal(result.matches[0]?.document.sourceId, '2');
+    assert.ok(result.matches.some(({ document }) => document.sourceId === '1'));
   });
 });
