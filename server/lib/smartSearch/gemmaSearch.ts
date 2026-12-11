@@ -138,6 +138,60 @@ function modelCard(
     .join(' | ');
 }
 
+async function requestRanking(
+  request: ReturnType<typeof gemmaChat>,
+  size: number,
+  signal?: AbortSignal
+): Promise<number[]> {
+  if (!hostInferenceConfigured()) throw new Error('Host inference is missing');
+  const response = await fetch(hostInferenceUrl() + '/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + inferenceKey(),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(request),
+    signal,
+  });
+  if (!response.ok)
+    throw new Error('Host inference returned HTTP ' + response.status);
+  const completion = (await response.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  return gemmaRankingOrder(
+    JSON.parse(completion.choices?.[0]?.message?.content ?? 'null'),
+    size
+  );
+}
+
+export async function warmGemmaRanking(signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  const cards = Array.from(
+    { length: gemmaSlateSize },
+    (_, index) =>
+      `Sample film ${index + 1} | movie family/adventure | A traveler takes a delayed train, meets a stranger, and helps a small village prepare for a festival. The unlikely friends share a quiet journey along the coast. | travel, returning home, unlikely friendship`
+  );
+  const warmup = new AbortController();
+  const stop = () => warmup.abort(signal.reason);
+  const timeout = setTimeout(() => warmup.abort(), 30_000);
+  timeout.unref();
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    await requestRanking(
+      gemmaChat({
+        query: 'Quiet stories about unexpected friendship',
+        filters: '{}',
+        cards,
+      }),
+      cards.length,
+      warmup.signal
+    );
+  } finally {
+    signal.removeEventListener('abort', stop);
+    clearTimeout(timeout);
+  }
+}
+
 export async function rankWithGemma(
   query: string,
   filters: SmartFilters,
@@ -153,26 +207,7 @@ export async function rankWithGemma(
     cards: slate.map((match) => modelCard(match, queryTerms)),
   });
   try {
-    if (!hostInferenceConfigured())
-      throw new Error('Native inference is missing');
-    const response = await fetch(hostInferenceUrl() + '/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer ' + inferenceKey(),
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(request),
-      signal,
-    });
-    if (!response.ok)
-      throw new Error('Native inference returned HTTP ' + response.status);
-    const completion = (await response.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const order = gemmaRankingOrder(
-      JSON.parse(completion.choices?.[0]?.message?.content ?? 'null'),
-      slate.length
-    );
+    const order = await requestRanking(request, slate.length, signal);
     const votes = new Map(
       order.map((index, rank) => [slate[index], (5 - rank) * 0.024])
     );

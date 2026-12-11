@@ -205,7 +205,11 @@ export class EmbeddingEngine {
     this.externalKey = key;
     this.externalModel = model.id;
     try {
-      await this.requestEmbeddings([queryEmbeddingText('test')], signal, 5000);
+      await this.requestEmbeddings(
+        [queryEmbeddingText('test')],
+        signal,
+        30_000
+      );
       signal.throwIfAborted();
       this.activeDevice ??= model.device || 'external';
       this.phase = 'ready';

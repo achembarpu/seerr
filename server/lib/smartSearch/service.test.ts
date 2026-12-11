@@ -419,6 +419,63 @@ it('signals readiness once both models have started', async () => {
   }
 });
 
+it('keeps Gemma search warming until a constrained ranking completes', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  await store.upsert(document, quantize([1, 0]));
+  const configuration = {
+    SEERR_SMART_SEARCH_GEMMA: '1',
+    SEERR_EMBEDDING_URL: 'http://localhost:46000',
+    SEERR_EMBEDDING_API_KEY: 'a'.repeat(32),
+  };
+  for (const [key, value] of Object.entries(configuration)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  let finish!: (response: Response) => void;
+  const chat = new Promise<Response>((resolve) => (finish = resolve));
+  const fetchChat = t.mock.method(globalThis, 'fetch', () => chat);
+  const engine = {
+    phase: 'idle' as 'idle' | 'ready',
+    downloadBytes: 0,
+    downloadTotal: 0,
+    async start() {
+      this.phase = 'ready';
+    },
+    stop() {},
+    async embed() {
+      return [[1, 0]];
+    },
+  };
+  const service = new SmartSearchService(
+    () => true,
+    engine,
+    undefined,
+    () => store
+  );
+  try {
+    const warming = service.warmUp();
+    await waitFor(() => fetchChat.mock.callCount() === 1);
+    assert.equal(service.searchNeedsWarmup(), true);
+    assert.equal(service.warmUp(), warming);
+    finish(
+      Response.json({
+        choices: [{ message: { content: '["A","B","C","D","E"]' } }],
+      })
+    );
+    await warming;
+    assert.equal(service.searchNeedsWarmup(), false);
+    await service.warmUp();
+    assert.equal(fetchChat.mock.callCount(), 1);
+  } finally {
+    await service.close();
+  }
+});
+
 it('returns catalog tags when the dense scan runs out of time', async () => {
   const match = { document, score: 0.8 };
   const engine = {
