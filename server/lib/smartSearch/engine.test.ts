@@ -139,7 +139,7 @@ describe('host inference', () => {
     const key = 'a'.repeat(32);
     let model = 'seerr-embeddinggemma-2-q8-2188ac1d';
     let offline = false;
-    const server = createServer((request, response) => {
+    const server = createServer(async (request, response) => {
       if (offline) {
         response.writeHead(503).end();
       } else if (request.headers.authorization !== `Bearer ${key}`) {
@@ -147,6 +147,12 @@ describe('host inference', () => {
       } else if (request.url === '/v1/models') {
         response.end(JSON.stringify({ data: [{ id: model }] }));
       } else {
+        let body = '';
+        for await (const chunk of request) body += chunk;
+        if (JSON.parse(body).model !== model) {
+          response.writeHead(400).end();
+          return;
+        }
         response.end(
           JSON.stringify({
             data: [{ index: 0, embedding: Array(768).fill(1) }],
@@ -159,8 +165,10 @@ describe('host inference', () => {
     );
     const oldUrl = process.env.SEERR_EMBEDDING_URL;
     const oldKey = process.env.SEERR_EMBEDDING_API_KEY;
+    const oldModel = process.env.SEERR_EMBEDDING_MODEL;
     process.env.SEERR_EMBEDDING_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     process.env.SEERR_EMBEDDING_API_KEY = key;
+    delete process.env.SEERR_EMBEDDING_MODEL;
     const engine = new EmbeddingEngine(() => 'external');
     try {
       await engine.start(new AbortController().signal);
@@ -175,6 +183,10 @@ describe('host inference', () => {
         engine.start(new AbortController().signal),
         /expected Seerr embedding model/
       );
+      process.env.SEERR_EMBEDDING_MODEL = model;
+      await engine.start(new AbortController().signal);
+      assert.equal((await engine.embed(['example']))[0].length, 256);
+      engine.stop();
       process.env.SEERR_EMBEDDING_URL = 'https://example.com';
       await assert.rejects(
         engine.start(new AbortController().signal),
@@ -186,6 +198,8 @@ describe('host inference', () => {
       else process.env.SEERR_EMBEDDING_URL = oldUrl;
       if (oldKey === undefined) delete process.env.SEERR_EMBEDDING_API_KEY;
       else process.env.SEERR_EMBEDDING_API_KEY = oldKey;
+      if (oldModel === undefined) delete process.env.SEERR_EMBEDDING_MODEL;
+      else process.env.SEERR_EMBEDDING_MODEL = oldModel;
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve()))
       );

@@ -57,6 +57,7 @@ export class EmbeddingEngine {
   private starting?: Promise<void>;
   private baseUrl = '';
   private externalKey?: string;
+  private externalModel?: string;
   get externalAvailable(): boolean {
     return hostInferenceConfigured();
   }
@@ -187,6 +188,7 @@ export class EmbeddingEngine {
   private async connectExternal(signal: AbortSignal): Promise<void> {
     const key = inferenceKey();
     const baseUrl = hostInferenceUrl();
+    const modelId = process.env.SEERR_EMBEDDING_MODEL || externalModelAlias;
     const response = await this.local.get<{
       data: { id: string; device?: string }[];
     }>(`${baseUrl}/v1/models`, {
@@ -194,15 +196,14 @@ export class EmbeddingEngine {
       timeout: 10000,
       signal,
     });
-    const model = response.data.data?.find(
-      ({ id }) => id === externalModelAlias
-    );
+    const model = response.data.data?.find(({ id }) => id === modelId);
     if (!model)
       throw new Error(
         'Host inference does not advertise the expected Seerr embedding model'
       );
     this.baseUrl = baseUrl;
     this.externalKey = key;
+    this.externalModel = model.id;
     try {
       await this.requestEmbeddings([queryEmbeddingText('test')], signal, 5000);
       signal.throwIfAborted();
@@ -210,6 +211,7 @@ export class EmbeddingEngine {
       this.phase = 'ready';
     } catch (error) {
       this.externalKey = undefined;
+      this.externalModel = undefined;
       throw error;
     }
   }
@@ -315,6 +317,7 @@ export class EmbeddingEngine {
     this.process?.kill();
     this.process = undefined;
     this.externalKey = undefined;
+    this.externalModel = undefined;
     this.activeDevice = undefined;
     this.phase = 'idle';
   }
@@ -360,7 +363,14 @@ export class EmbeddingEngine {
       this.local.post<{
         data: { embedding: number[]; index: number }[];
         device?: string;
-      }>(`${this.baseUrl}/v1/embeddings`, { input }, options);
+      }>(
+        `${this.baseUrl}/v1/embeddings`,
+        {
+          input,
+          ...(this.externalKey && { model: this.externalModel }),
+        },
+        options
+      );
     let response;
     try {
       response = await request(texts);
@@ -370,6 +380,7 @@ export class EmbeddingEngine {
       if (this.externalKey) {
         if (!signal?.aborted) {
           this.externalKey = undefined;
+          this.externalModel = undefined;
           this.activeDevice = undefined;
           this.phase = 'idle';
         }
