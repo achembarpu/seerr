@@ -205,7 +205,6 @@ const maxKeywords = 64;
 const maxKeywordLength = 120;
 const readMmapBytes = 0x7fff0000;
 const maxDenseReadAheadBytes = 2 * 1024 ** 3;
-const warmVectorRows = 8192;
 const plotStopwords = new Set([
   'the',
   'and',
@@ -393,7 +392,6 @@ export class SmartStore {
   private nativeBatchRanking?: boolean;
   private nativeRankedBatch?: boolean;
   private denseReadAhead?: Promise<void>;
-  private vectorPagesRead = false;
   private relatedMetadataAvailable = false;
   private textMetadataAvailable = false;
   private metadataIndexTask?: Promise<void>;
@@ -681,16 +679,6 @@ export class SmartStore {
         await this.metadataIndexTask;
     }
     this.resumeLexical();
-    if (
-      this.vectorExtension &&
-      process.platform === 'darwin' &&
-      !isTransientDatabase(this.filename)
-    ) {
-      this.denseReadAhead ??= this.read(async (reader) => {
-        if (await this.loadNativeReader(reader))
-          await this.readAheadDensePages(reader);
-      }).catch(() => undefined);
-    }
     return this.lexicalTotal;
   }
 
@@ -2623,33 +2611,6 @@ export class SmartStore {
       [readMmapBytes, maxDenseReadAheadBytes],
       reader
     ).catch(() => undefined);
-  }
-
-  async warmVectorPages(signal: AbortSignal): Promise<void> {
-    if (
-      this.vectorPagesRead ||
-      !this.vectorExtension ||
-      this.lexicalTotal < parallelSearchMinDocuments ||
-      isTransientDatabase(this.filename)
-    )
-      return;
-    signal.throwIfAborted();
-    // Prime the vector table with a fixed I/O budget. A full table walk
-    // competes with the first search and can leave hundreds of MiB resident
-    // after merely opening the search page.
-    await this.readSearch(
-      (reader) =>
-        this.all(
-          `SELECT sum(length(vector)) FROM
-            (SELECT vector FROM smart_vectors NOT INDEXED ORDER BY id LIMIT ?)`,
-          [warmVectorRows],
-          reader
-        ),
-      signal,
-      false,
-      false
-    );
-    this.vectorPagesRead = true;
   }
 
   /** Scan independent ranges of the same SQLite snapshot in parallel. */

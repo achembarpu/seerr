@@ -198,19 +198,12 @@ it('applies inferred, edited, and cleared genres before scanning vectors', async
   assert.deepEqual(ids(cleared), ['16', '18']);
 });
 
-it('coalesces page warmups, yields the read-ahead to searches, and stops on disable', async (t) => {
+it('coalesces warmup and stops both models when disabled', async () => {
   const store = new SmartStore(':memory:');
   await store.initialize();
   await store.upsert(document, quantize([1, 0]));
   let enabled = false;
   const started: AbortSignal[] = [];
-  let pageRead: AbortSignal | undefined;
-  t.mock.method(store, 'warmVectorPages', async (signal: AbortSignal) => {
-    pageRead = signal;
-    await new Promise<void>((resolve) =>
-      signal.addEventListener('abort', () => resolve(), { once: true })
-    );
-  });
   let stopped = 0;
   let finish: () => void = () => undefined;
   const pending = new Promise<void>((resolve) => {
@@ -267,10 +260,8 @@ it('coalesces page warmups, yields the read-ahead to searches, and stops on disa
     service.warmUp();
     assert.equal(started.length, 2);
     assert.ok(started.every((signal) => !signal.aborted));
-    assert.ok(pageRead && !pageRead.aborted);
     const { matches } = await service.search(document.overview, {});
     assert.equal(matches[0]?.document.sourceId, document.sourceId);
-    assert.ok(pageRead.aborted);
     assert.ok(started.every((signal) => !signal.aborted));
     enabled = false;
     service.start();
@@ -352,7 +343,7 @@ it('runs the submitted search during warmup and reuses it on the next request', 
   assert.deepEqual(otherLanguage.matches, []);
 });
 
-it('signals readiness once both models have started even while pages are warming', async (t) => {
+it('signals readiness once both models have started', async () => {
   const store = new SmartStore(':memory:');
   await store.initialize();
   await store.upsert(document, quantize([1, 0]));
@@ -360,16 +351,8 @@ it('signals readiness once both models have started even while pages are warming
   let finishDecision!: () => void;
   let decisionReady = false;
   const interpreted: [string, string | undefined][] = [];
-  let pageRead: AbortSignal | undefined;
   const embedding = new Promise<void>((resolve) => (finishEmbedding = resolve));
   const decision = new Promise<void>((resolve) => (finishDecision = resolve));
-  t.mock.method(store, 'warmVectorPages', async (signal: AbortSignal) => {
-    pageRead = signal;
-    if (!signal.aborted)
-      await new Promise<void>((resolve) =>
-        signal.addEventListener('abort', () => resolve(), { once: true })
-      );
-  });
   const engine = {
     phase: 'idle' as 'idle' | 'ready',
     downloadBytes: 0,
@@ -420,7 +403,7 @@ it('signals readiness once both models have started even while pages are warming
     const pending = service.warmUp();
     assert.equal(service.warmUp(document.title, 'fr'), pending);
     assert.equal(service.warmUp(document.title, 'fr'), pending);
-    await waitFor(() => pageRead !== undefined && interpreted.length > 0);
+    await waitFor(() => interpreted.length > 0);
     assert.deepEqual(interpreted, [[document.title, 'fr']]);
     finishEmbedding();
     await embedding;
@@ -428,9 +411,7 @@ it('signals readiness once both models have started even while pages are warming
     finishDecision();
     await pending;
     assert.equal(service.searchNeedsWarmup(), false);
-    assert.ok(pageRead && !pageRead.aborted);
     await service.search(document.overview, {});
-    assert.ok(pageRead.aborted);
   } finally {
     finishEmbedding();
     finishDecision();
