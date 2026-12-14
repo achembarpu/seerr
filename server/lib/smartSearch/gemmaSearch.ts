@@ -148,8 +148,7 @@ export async function warmGemmaRanking(signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   const cards = Array.from(
     { length: gemmaSlateSize },
-    (_, index) =>
-      `Sample film ${index + 1} | movie family/adventure | A traveler takes a delayed train, meets a stranger, and helps a small village prepare for a festival. The unlikely friends share a quiet journey along the coast. | travel, returning home, unlikely friendship`
+    (_, index) => `Sample film ${index + 1} | a quiet journey home`
   );
   const warmup = new AbortController();
   const stop = () => warmup.abort(signal.reason);
