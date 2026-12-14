@@ -222,31 +222,29 @@ static void batch_products(const Batch *batch, const int8_t *candidate,
     }
 }
 
-static void batch_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
-    (void)argc;
+static Batch *init_batch(sqlite3_context *ctx, sqlite3_value *query,
+                         int length, int capacity, sqlite3_value *vote_table) {
     Batch *batch = sqlite3_aggregate_context(ctx, sizeof(*batch));
-    if (!batch) { sqlite3_result_error_nomem(ctx); return; }
+    if (!batch) { sqlite3_result_error_nomem(ctx); return NULL; }
     if (!batch->vectors) {
-        int length = sqlite3_value_int(argv[1]);
-        int capacity = sqlite3_value_int(argv[2]);
-        int bytes = sqlite3_value_bytes(argv[0]);
+        int bytes = sqlite3_value_bytes(query);
         Search *first = &batch->queries[0];
         if (length < 1 || length > 4096 || capacity < 1 || capacity > 1024 ||
             bytes < length || bytes % length || bytes / length > MAX_BATCH_QUERIES ||
-            sqlite3_value_bytes(argv[6]) != sizeof(first->vote_bonuses)) {
+            sqlite3_value_bytes(vote_table) != sizeof(first->vote_bonuses)) {
             sqlite3_result_error(ctx, "Invalid batched search inputs", -1);
-            return;
+            return NULL;
         }
-        const void *vectors = sqlite3_value_blob(argv[0]);
-        const void *bonuses = sqlite3_value_blob(argv[6]);
-        if (!vectors || !bonuses) { sqlite3_result_error_nomem(ctx); return; }
+        const void *vectors = sqlite3_value_blob(query);
+        const void *bonuses = sqlite3_value_blob(vote_table);
+        if (!vectors || !bonuses) { sqlite3_result_error_nomem(ctx); return NULL; }
         memcpy(first->vote_bonuses, bonuses, sizeof(first->vote_bonuses));
         first->max_bonus = MAX_VOTE_BONUS;
         for (int i = 0; i < VOTE_BONUS_COUNT; ++i) {
             double bonus = first->vote_bonuses[i];
             if (!isfinite(bonus)) {
                 sqlite3_result_error(ctx, "Invalid vote bonus", -1);
-                return;
+                return NULL;
             }
             if (bonus > first->max_bonus) first->max_bonus = bonus;
         }
@@ -259,7 +257,7 @@ static void batch_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
             batch->vectors = NULL;
             batch->hits = NULL;
             sqlite3_result_error_nomem(ctx);
-            return;
+            return NULL;
         }
         memcpy(batch->vectors, vectors, bytes);
         batch->length = length;
@@ -273,11 +271,15 @@ static void batch_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
             products(search->query, search->query, length, &ignored, &search->norm);
         }
     }
+    return batch;
+}
+
+static void collect_candidate(Batch *batch, int8_t const *candidate,
+                              sqlite3_int64 id, sqlite3_value *votes,
+                              const char *packed_votes) {
     int norm = 0;
     int dot[MAX_BATCH_QUERIES] = {0};
-    if (sqlite3_value_bytes(argv[3]) == batch->length) {
-        const int8_t *candidate = sqlite3_value_blob(argv[3]);
-        if (!candidate) { sqlite3_result_error_nomem(ctx); return; }
+    if (candidate) {
         if (batch->size == 1)
             products(batch->queries[0].query, candidate, batch->length, dot, &norm);
         else
@@ -285,7 +287,6 @@ static void batch_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     }
     double upper = batch->queries[0].max_bonus;
     double bonus = 0;
-    sqlite3_int64 id = 0;
     int have_rank = 0;
     for (int q = 0; q < batch->size; ++q) {
         Search *search = &batch->queries[q];
@@ -293,12 +294,66 @@ static void batch_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         if (search->count == search->capacity && score + upper < search->hits[0].rank)
             continue;
         if (!have_rank) {
-            bonus = bonus_for_votes(fmax(0, sqlite3_value_double(argv[4])),
+            double count;
+            if (packed_votes && !packed_votes[4]) {
+                count = (packed_votes[0] - '0') * 1000 +
+                        (packed_votes[1] - '0') * 100 +
+                        (packed_votes[2] - '0') * 10 + packed_votes[3] - '0';
+            } else if (packed_votes) {
+                char text[33];
+                memcpy(text, packed_votes, 32);
+                text[32] = 0;
+                count = strtod(text, NULL);
+            } else {
+                count = fmax(0, sqlite3_value_double(votes));
+            }
+            bonus = bonus_for_votes(count,
                                     (const char *)batch->queries[0].vote_bonuses);
-            id = sqlite3_value_int64(argv[5]);
             have_rank = 1;
         }
         collect(search, (Hit){id, score, score + bonus});
+    }
+}
+
+static void batch_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    Batch *batch = init_batch(ctx, argv[0], sqlite3_value_int(argv[1]),
+                              sqlite3_value_int(argv[2]), argv[6]);
+    if (!batch) return;
+    const int8_t *candidate = NULL;
+    if (sqlite3_value_bytes(argv[3]) == batch->length) {
+        candidate = sqlite3_value_blob(argv[3]);
+        if (!candidate) { sqlite3_result_error_nomem(ctx); return; }
+    }
+    collect_candidate(batch, candidate, sqlite3_value_int64(argv[5]), argv[4], NULL);
+}
+
+/* Version 1 of the SQLite block format in packedVectors.ts. */
+static void packed_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    enum { dimensions = 256, slots = 96, metadata_size = 37 };
+    Batch *batch = init_batch(ctx, argv[0], dimensions, sqlite3_value_int(argv[1]), argv[2]);
+    if (!batch) return;
+    const unsigned char *metadata = sqlite3_value_blob(argv[4]);
+    const int8_t *vectors = sqlite3_value_blob(argv[5]);
+    if (!metadata || !vectors || sqlite3_value_bytes(argv[4]) != slots * metadata_size ||
+        sqlite3_value_bytes(argv[5]) != slots * dimensions) {
+        sqlite3_result_error(ctx, "Invalid packed vector block", -1);
+        return;
+    }
+    sqlite3_int64 block = sqlite3_value_int64(argv[3]);
+    uint32_t genre = (uint32_t)sqlite3_value_int64(argv[6]);
+    int media_type = sqlite3_value_int(argv[7]);
+    for (int i = 0; i < slots; ++i) {
+        const unsigned char *row = metadata + i * metadata_size;
+        if (!row[4] || (media_type && row[4] != media_type)) continue;
+        if (genre) {
+            uint32_t mask = ((uint32_t)row[0] << 24) | ((uint32_t)row[1] << 16) |
+                            ((uint32_t)row[2] << 8) | row[3];
+            if (!(mask & genre)) continue;
+        }
+        collect_candidate(batch, vectors + i * dimensions, block * slots + i + 1,
+                          NULL, (const char *)(row + 5));
     }
 }
 
@@ -433,6 +488,10 @@ int sqlite3_seerrvectors_init(sqlite3 *db, char **error,
     rc = sqlite3_create_function_v2(db, "seerr_top_batch_ranked", 7,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, NULL,
         batch_step, ranked_batch_final, NULL);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_create_function_v2(db, "seerr_top_blocks_v1", 8,
+        SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, NULL,
+        packed_step, ranked_batch_final, NULL);
     if (rc != SQLITE_OK) return rc;
     rc = sqlite3_create_function_v2(db, "seerr_read_ahead", 2,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, read_ahead, NULL, NULL, NULL);
