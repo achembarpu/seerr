@@ -38,6 +38,8 @@ const genreNames: Record<number, string> = {
 
 export class SmartRankingUnavailable extends Error {}
 
+export const gemmaSearchBudgetMs = 30_000;
+
 export function gemmaSearchEnabled(): boolean {
   return process.env.SEERR_SMART_SEARCH_GEMMA === '1';
 }
@@ -173,7 +175,7 @@ export async function warmGemmaRanking(signal: AbortSignal): Promise<void> {
   );
   const warmup = new AbortController();
   const stop = () => warmup.abort(signal.reason);
-  const timeout = setTimeout(() => warmup.abort(), 30_000);
+  const timeout = setTimeout(() => warmup.abort(), gemmaSearchBudgetMs);
   timeout.unref();
   signal.addEventListener('abort', stop, { once: true });
   try {
