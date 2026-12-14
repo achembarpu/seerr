@@ -278,7 +278,10 @@ static void batch_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     if (sqlite3_value_bytes(argv[3]) == batch->length) {
         const int8_t *candidate = sqlite3_value_blob(argv[3]);
         if (!candidate) { sqlite3_result_error_nomem(ctx); return; }
-        batch_products(batch, candidate, dot, &norm);
+        if (batch->size == 1)
+            products(batch->queries[0].query, candidate, batch->length, dot, &norm);
+        else
+            batch_products(batch, candidate, dot, &norm);
     }
     double upper = batch->queries[0].max_bonus;
     double bonus = 0;
@@ -353,6 +356,31 @@ static void vote_bonus(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     sqlite3_result_double(ctx, bonus_for_votes(votes, values));
 }
 
+/* SmartStore writes compact arrays of numeric TMDB IDs. NULL requests
+   the SQLite JSON predicate for any other representation. */
+static void has_genre(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    if (sqlite3_value_type(argv[1]) != SQLITE_INTEGER) return;
+    const unsigned char *input = sqlite3_value_text(argv[0]);
+    if (!input || *input != '[') return;
+    const unsigned char *p = input + 1;
+    const unsigned char *target = sqlite3_value_text(argv[1]);
+    if (!target) return;
+    int length = sqlite3_value_bytes(argv[1]);
+    int found = 0;
+    while (*p != ']') {
+        const unsigned char *start = p;
+        if (*p < '0' || *p > '9') return;
+        if (*p == '0') p++;
+        else while (*p >= '0' && *p <= '9') p++;
+        if (p - start == length && !memcmp(start, target, length)) found = 1;
+        if (*p == ']') break;
+        if (*p++ != ',' || *p == ']') return;
+    }
+    if (p - input + 1 != sqlite3_value_bytes(argv[0])) return;
+    sqlite3_result_int(ctx, found);
+}
+
 static void read_ahead(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc;
     sqlite3_int64 start = sqlite3_value_int64(argv[0]);
@@ -386,7 +414,11 @@ int sqlite3_seerrvectors_init(sqlite3 *db, char **error,
                             const sqlite3_api_routines *api) {
     (void)error;
     SQLITE_EXTENSION_INIT2(api);
-    int rc = sqlite3_create_function_v2(db, "seerr_votes", 2,
+    int rc = sqlite3_create_function_v2(db, "seerr_has_genre", 2,
+        SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY, NULL,
+        has_genre, NULL, NULL, NULL);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_create_function_v2(db, "seerr_votes", 2,
         SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY, NULL,
         vote_bonus, NULL, NULL, NULL);
     if (rc != SQLITE_OK) return rc;

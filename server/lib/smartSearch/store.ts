@@ -391,6 +391,7 @@ export class SmartStore {
   private nativeVoteRanking?: boolean;
   private nativeBatchRanking?: boolean;
   private nativeRankedBatch?: boolean;
+  private nativeGenreFilter?: boolean;
   private denseReadAhead?: Promise<void>;
   private relatedMetadataAvailable = false;
   private textMetadataAvailable = false;
@@ -3124,9 +3125,25 @@ export class SmartStore {
       params.push(filters.minVotes);
     }
     if (filters.genre !== undefined) {
+      const jsonGenre =
+        'EXISTS (SELECT 1 FROM json_each(genres) WHERE value = ?)';
+      const reader = !transient && (await this.loadNativeReader(snapshot));
+      if (reader)
+        this.nativeGenreFilter ??=
+          (
+            await this.all(
+              "SELECT 1 FROM pragma_function_list WHERE name = 'seerr_has_genre'",
+              [],
+              snapshot
+            ).catch(() => [])
+          ).length > 0;
+      const useNativeGenre = reader && this.nativeGenreFilter;
       conditions.push(
-        'EXISTS (SELECT 1 FROM json_each(genres) WHERE value = ?)'
+        useNativeGenre
+          ? `COALESCE(seerr_has_genre(genres, ?), ${jsonGenre})`
+          : jsonGenre
       );
+      if (useNativeGenre) params.push(filters.genre);
       params.push(filters.genre);
     }
     if (ids) {

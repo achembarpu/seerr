@@ -1945,6 +1945,7 @@ it(
           document: doc(String(index), {
             originalLanguage: index % 2 ? 'en' : 'fr',
             voteCount: (index % 7) * 123,
+            genreIds: index % 4 === 1 ? [12] : [112],
           }),
           vector: vectors[index % vectors.length],
         }))
@@ -1969,6 +1970,22 @@ it(
         expected
       );
       assert.equal(unavailable.vectorBackend, 'javascript');
+
+      const portableMethods = portable as unknown as StoreTestInternals;
+      await portableMethods.run(
+        "UPDATE smart_vectors SET genres = '[ 1.2e1 ]' WHERE id = (SELECT id FROM smart_documents WHERE sourceId = '1')",
+        []
+      );
+      const genreFilter = { genre: 12, language: 'en' };
+      const genreResults = await portable.search(vectors[1], genreFilter, 50);
+      assert.ok(genreResults.some(({ document }) => document.sourceId === '1'));
+      assert.ok(
+        genreResults.every(({ document }) => document.genreIds.includes(12))
+      );
+      assert.deepEqual(
+        await native.search(vectors[1], genreFilter, 50),
+        genreResults
+      );
 
       const tiedVector = quantize([1, 0, 1]);
       await portable.upsertBatch([
