@@ -6,6 +6,7 @@ import {
   plotSearchWords,
   ratingEvidence,
   searchAudienceBonus,
+  shortFilmByRuntime,
   type SmartMatch,
   type SmartStore,
 } from './store';
@@ -170,7 +171,10 @@ export async function rankCatalogMatches(
   add(tagNeighbors, undefined, 'tmdb-keyword');
   add(shortTags, undefined, 'tmdb-keyword');
   add(remote, 'tags', 'tmdb-keyword');
-  const items = [...candidates.values()];
+  const grouped = [...candidates.values()];
+  const items = intent.wantsShorts
+    ? grouped.filter(({ document }) => shortFilmByRuntime(document) !== false)
+    : grouped;
   const scoreRemainingVectors = async () => {
     if (!store || !vector) return;
     // Compare text-only and tag-only candidates using the same vector score.

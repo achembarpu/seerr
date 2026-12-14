@@ -179,7 +179,14 @@ it('filters inferred and explicit shorts and honors an explicit movie type', asy
       await store.setKeywords('tmdb', 'movie', '4', ['short film']);
       // A real runtime takes precedence over a contradictory catalog label.
       await store.setKeywords('tmdb', 'movie', '1', ['short film']);
+      const readRatings = store.hydrateRatings.bind(store);
+      let ratingsRequested: string[] = [];
+      store.hydrateRatings = async (documents, signal) => {
+        ratingsRequested = documents.map(({ sourceId }) => sourceId);
+        await readRatings(documents, signal);
+      };
       const inferred = await service.search('cozy animated short films', {});
+      assert.deepEqual(ratingsRequested.sort(), ['2', '4', '5']);
       const explicit = await service.search(
         'cozy animated',
         {},
