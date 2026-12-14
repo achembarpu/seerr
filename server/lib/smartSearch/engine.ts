@@ -189,35 +189,54 @@ export class EmbeddingEngine {
     const key = inferenceKey();
     const baseUrl = hostInferenceUrl();
     const modelId = process.env.SEERR_EMBEDDING_MODEL || externalModelAlias;
-    const response = await this.local.get<{
-      data: { id: string; device?: string }[];
-    }>(`${baseUrl}/v1/models`, {
-      headers: { Authorization: `Bearer ${key}` },
-      timeout: 10000,
-      signal,
-    });
+    const deadline = performance.now() + 30_000;
+    const models = (timeout: number) =>
+      this.local.get<{ data: { id: string; device?: string }[] }>(
+        `${baseUrl}/v1/models`,
+        {
+          headers: { Authorization: `Bearer ${key}` },
+          timeout,
+          signal,
+        }
+      );
+    let response: Awaited<ReturnType<typeof models>>;
+    let backoff = 250;
+    for (;;) {
+      signal.throwIfAborted();
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0)
+        throw new Error('Host inference did not become reachable');
+      try {
+        response = await models(Math.min(10_000, remaining));
+        break;
+      } catch (error) {
+        if (
+          !axios.isAxiosError(error) ||
+          (error.code !== 'ECONNREFUSED' &&
+            ![502, 503].includes(error.response?.status ?? 0))
+        )
+          throw error;
+        await delay(
+          Math.min(backoff, Math.max(0, deadline - performance.now())),
+          undefined,
+          {
+            signal,
+          }
+        );
+        backoff = Math.min(backoff * 2, 1_000);
+      }
+    }
     const model = response.data.data?.find(({ id }) => id === modelId);
     if (!model)
       throw new Error(
         'Host inference does not advertise the expected Seerr embedding model'
       );
+    signal.throwIfAborted();
     this.baseUrl = baseUrl;
     this.externalKey = key;
     this.externalModel = model.id;
-    try {
-      await this.requestEmbeddings(
-        [queryEmbeddingText('test')],
-        signal,
-        30_000
-      );
-      signal.throwIfAborted();
-      this.activeDevice ??= model.device || 'external';
-      this.phase = 'ready';
-    } catch (error) {
-      this.externalKey = undefined;
-      this.externalModel = undefined;
-      throw error;
-    }
+    this.activeDevice = model.device || 'external';
+    this.phase = 'ready';
   }
 
   private async launchProcess(

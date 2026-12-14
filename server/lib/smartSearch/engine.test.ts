@@ -138,15 +138,19 @@ describe('host inference', () => {
   it('checks the model identity and authenticates embedding requests', async () => {
     const key = 'a'.repeat(32);
     let model = 'seerr-embeddinggemma-2-q8-2188ac1d';
-    let offline = false;
+    let offline = true;
+    const firstRefusal = Promise.withResolvers<void>();
+    let embeddingRequests = 0;
     const server = createServer(async (request, response) => {
       if (offline) {
         response.writeHead(503).end();
+        firstRefusal.resolve();
       } else if (request.headers.authorization !== `Bearer ${key}`) {
         response.writeHead(401).end();
       } else if (request.url === '/v1/models') {
         response.end(JSON.stringify({ data: [{ id: model }] }));
       } else {
+        embeddingRequests++;
         let body = '';
         for await (const chunk of request) body += chunk;
         if (JSON.parse(body).model !== model) {
@@ -171,9 +175,14 @@ describe('host inference', () => {
     delete process.env.SEERR_EMBEDDING_MODEL;
     const engine = new EmbeddingEngine(() => 'external');
     try {
-      await engine.start(new AbortController().signal);
+      const starting = engine.start(new AbortController().signal);
+      await firstRefusal.promise;
+      offline = false;
+      await starting;
       assert.equal(engine.activeDevice, 'external');
+      assert.equal(embeddingRequests, 0);
       assert.equal((await engine.embed(['example']))[0].length, 256);
+      assert.equal(embeddingRequests, 1);
       offline = true;
       await assert.rejects(engine.embed(['example']));
       assert.equal(engine.phase, 'idle');

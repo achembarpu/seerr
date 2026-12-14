@@ -237,15 +237,18 @@ searchRoutes.get(
         ...(req.query.mediaType === 'short' && { shortFilmsOnly: true }),
       };
       if (smartSearch.searchNeedsWarmup()) {
-        void smartSearch.warmUp(query.slice(0, 500), language, {
+        const warming = smartSearch.warmUp(query.slice(0, 500), language, {
           filters,
           options,
           deadline,
         });
-        return res.set('Cache-Control', 'no-store').status(202).json({
-          enabled: true,
-          warming: true,
-        });
+        if (!gemmaSearchEnabled())
+          return res.set('Cache-Control', 'no-store').status(202).json({
+            enabled: true,
+            warming: true,
+          });
+        await warming;
+        signal.throwIfAborted();
       }
       const ranked = await smartSearch
         .search(

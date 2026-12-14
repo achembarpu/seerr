@@ -419,10 +419,14 @@ it('signals readiness once both models have started', async () => {
   }
 });
 
-it('keeps Gemma search warming until a constrained ranking completes', async (t) => {
+it('uses the first real ranking and reuses a query submitted before readiness', async (t) => {
   const store = new SmartStore(':memory:');
   await store.initialize();
   await store.upsert(document, quantize([1, 0]));
+  await store.upsert(
+    { ...document, sourceId: '34', title: 'Another mystery' },
+    quantize([1, 0])
+  );
   const configuration = {
     SEERR_SMART_SEARCH_GEMMA: '1',
     SEERR_EMBEDDING_URL: 'http://localhost:46000',
@@ -436,42 +440,70 @@ it('keeps Gemma search warming until a constrained ranking completes', async (t)
       else process.env[key] = previous;
     });
   }
-  let finish!: (response: Response) => void;
-  const chat = new Promise<Response>((resolve) => (finish = resolve));
-  const fetchChat = t.mock.method(globalThis, 'fetch', () => chat);
+  const embedding = Promise.withResolvers<void>();
+  const embeddingStarted = Promise.withResolvers<void>();
+  const chat = Promise.withResolvers<Response>();
+  const fetchChat = t.mock.method(globalThis, 'fetch', () => chat.promise);
+  let embedded = 0;
+  const actualTime = performance.now.bind(performance);
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => actualTime() + elapsed);
   const engine = {
     phase: 'idle' as 'idle' | 'ready',
     downloadBytes: 0,
     downloadTotal: 0,
     async start() {
+      embeddingStarted.resolve();
+      await embedding.promise;
       this.phase = 'ready';
     },
     stop() {},
     async embed() {
+      embedded++;
       return [[1, 0]];
     },
   };
   const service = new SmartSearchService(
     () => true,
     engine,
-    undefined,
+    {
+      id: 'tmdb',
+      fetchOne: async () => undefined,
+      fetchPage: async () => ({ documents: [], totalPages: 0 }),
+    },
     () => store
   );
   try {
-    const warming = service.warmUp();
-    await waitFor(() => fetchChat.mock.callCount() === 1);
+    const warming = service.warmUp(document.overview, 'en', {
+      filters: {},
+      options: {},
+      deadline: performance.now() + 30_000,
+    });
+    await embeddingStarted.promise;
+    assert.equal(fetchChat.mock.callCount(), 0);
     assert.equal(service.searchNeedsWarmup(), true);
     assert.equal(service.warmUp(), warming);
-    finish(
+    elapsed = 8_000;
+    embedding.resolve();
+    await warming;
+    await waitFor(() => fetchChat.mock.callCount() === 1);
+    assert.equal(service.searchNeedsWarmup(), false);
+    const request = fetchChat.mock.calls[0].arguments[1] as RequestInit;
+    assert.match(String(request.body), /Request: A mystery/);
+    const result = service.search(document.overview, {}, 'en', undefined, {});
+    chat.resolve(
       Response.json({
-        choices: [{ message: { content: '["A","B","C","D","E"]' } }],
+        choices: [{ message: { content: '["A","B"]' } }],
       })
     );
-    await warming;
-    assert.equal(service.searchNeedsWarmup(), false);
-    await service.warmUp();
+    const ranked = await result;
+    assert.equal(ranked.ranking, 'gemma');
+    assert.equal(ranked.matches.length, 2);
+    assert.equal(embedded, 1);
     assert.equal(fetchChat.mock.callCount(), 1);
   } finally {
+    embedding.resolve();
+    chat.resolve(Response.json({}));
     await service.close();
   }
 });

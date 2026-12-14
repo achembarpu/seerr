@@ -183,18 +183,33 @@ it('passes explicit filters and controls for inferred filters to local search', 
   });
 });
 
-it('allows time for a queued Gemma ranking', async () => {
+it('keeps the first real Gemma request open while the catalog starts', async (t) => {
   const previous = process.env.SEERR_SMART_SEARCH_GEMMA;
   process.env.SEERR_SMART_SEARCH_GEMMA = '1';
+  const warm = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  t.mock.method(smartSearch, 'searchNeedsWarmup', () => true);
+  t.mock.method(smartSearch, 'warmUp', () => {
+    entered.resolve();
+    return warm.promise;
+  });
+  const before = search.mock.callCount();
+  const started = performance.now();
+  const pending = request(app)
+    .get('/api/v1/search/smart')
+    .query({ query: 'quiet movies about friendship' })
+    .expect(200)
+    .then(() => undefined);
   try {
-    const started = performance.now();
-    await request(app)
-      .get('/api/v1/search/smart')
-      .query({ query: 'quiet movies about friendship' })
-      .expect(200);
+    await entered.promise;
+    assert.equal(search.mock.callCount(), before);
+    warm.resolve();
+    await pending;
+    assert.equal(search.mock.callCount(), before + 1);
     const deadline = search.mock.calls.at(-1)?.arguments[5];
     assert.ok(typeof deadline === 'number' && deadline >= started + 30_000);
   } finally {
+    warm.resolve();
     if (previous === undefined) delete process.env.SEERR_SMART_SEARCH_GEMMA;
     else process.env.SEERR_SMART_SEARCH_GEMMA = previous;
   }

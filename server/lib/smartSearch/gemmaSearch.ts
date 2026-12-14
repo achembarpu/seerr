@@ -144,33 +144,6 @@ async function requestRanking(
   );
 }
 
-export async function warmGemmaRanking(signal: AbortSignal): Promise<void> {
-  signal.throwIfAborted();
-  const cards = Array.from(
-    { length: gemmaSlateSize },
-    (_, index) => `Sample film ${index + 1} | a quiet journey home`
-  );
-  const warmup = new AbortController();
-  const stop = () => warmup.abort(signal.reason);
-  const timeout = setTimeout(() => warmup.abort(), gemmaSearchBudgetMs);
-  timeout.unref();
-  signal.addEventListener('abort', stop, { once: true });
-  try {
-    await requestRanking(
-      gemmaChat({
-        query: 'Quiet stories about unexpected friendship',
-        filters: '{}',
-        cards,
-      }),
-      cards.length,
-      warmup.signal
-    );
-  } finally {
-    signal.removeEventListener('abort', stop);
-    clearTimeout(timeout);
-  }
-}
-
 export async function rankWithGemma(
   query: string,
   filters: SmartFilters,
