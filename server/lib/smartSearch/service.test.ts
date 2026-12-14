@@ -74,7 +74,7 @@ it('requires both retrieval agreement and plot evidence to skip fallback', () =>
   );
 });
 
-it('starts required fallback before the vector scan finishes', async () => {
+it('starts required fallback before local retrieval finishes for short descriptions', async () => {
   let finishDense: () => void = () => undefined;
   const pendingDense = new Promise<void>((resolve) => {
     finishDense = resolve;
@@ -112,17 +112,17 @@ it('starts required fallback before the vector scan finishes', async () => {
     searchDense: () => Promise<SmartMatch[]>;
   };
   internal.open = async () => ({
-    searchLexical: async () => [],
+    searchLexical: async () => {
+      await pendingDense;
+      return [];
+    },
     searchKeywords: async () => [],
   });
   internal.searchDense = async () => {
     await pendingDense;
     return [];
   };
-  const search = service.search(
-    'a detective searches for a missing traveller',
-    {}
-  );
+  const search = service.search('a missing traveller', {});
   try {
     await waitFor(() => started);
     finishDense();
