@@ -41,6 +41,7 @@ export function gemmaSearchEnabled(): boolean {
 
 const clean = (text: string) => text.replace(/\s+/gu, ' ').trim();
 const synopsisLimit = 103;
+const evidenceWord = /\p{L}{4,}/gu;
 const commonSearchWords = new Set(
   'with about a an of in where the include through want that after this what movies shows films series movie film show are feature for time during from television really genre'.split(
     ' '
@@ -48,7 +49,7 @@ const commonSearchWords = new Set(
 );
 
 function evidenceTerms(text: string): Set<string> {
-  const words = text.toLowerCase().match(/\p{L}{4,}/gu) ?? [];
+  const words = text.toLowerCase().match(evidenceWord) ?? [];
   return new Set(words.filter((word) => !commonSearchWords.has(word)));
 }
 
@@ -64,21 +65,41 @@ function synopsisExcerpt(
   if (synopsis.length <= synopsisLimit) return synopsis;
 
   const words = synopsis.split(' ');
-  let best = '';
+  const lengths = words.map((word) => Math.min(word.length, synopsisLimit));
+  const matches = words.map((word) =>
+    (
+      word.slice(0, synopsisLimit).toLowerCase().match(evidenceWord) ?? []
+    ).filter((term) => queryTerms.has(term))
+  );
+  const counts = new Map<string, number>();
+  let end = 0;
+  let length = 0;
+  let bestStart = 0;
+  let bestEnd = 1;
   let bestOverlap = -1;
-  for (const [start, word] of words.entries()) {
-    let excerpt = word.slice(0, synopsisLimit);
-    for (let end = start + 1; end < words.length; end++) {
-      if (excerpt.length + 1 + words[end].length > synopsisLimit) break;
-      excerpt += ' ' + words[end];
+  for (let start = 0; start < words.length; start++) {
+    while (end < words.length) {
+      const nextLength = length + Number(end > start) + lengths[end];
+      if (nextLength > synopsisLimit) break;
+      length = nextLength;
+      for (const term of matches[end]) {
+        counts.set(term, (counts.get(term) ?? 0) + 1);
+      }
+      end++;
     }
-    const overlap = termOverlap(excerpt, queryTerms);
-    if (overlap > bestOverlap) {
-      best = excerpt;
-      bestOverlap = overlap;
+    if (counts.size > bestOverlap) {
+      bestStart = start;
+      bestEnd = end;
+      bestOverlap = counts.size;
+    }
+    length -= lengths[start] + Number(end > start + 1);
+    for (const term of matches[start]) {
+      const remaining = counts.get(term)! - 1;
+      if (remaining === 0) counts.delete(term);
+      else counts.set(term, remaining);
     }
   }
-  return best;
+  return words.slice(bestStart, bestEnd).join(' ').slice(0, synopsisLimit);
 }
 
 function modelCard(
