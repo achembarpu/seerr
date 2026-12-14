@@ -214,18 +214,29 @@ it('keeps both host models authenticated and works from automatic device selecti
       overview: 'Beautiful scenery. '.repeat(6) + 'Her ship discovers a comet.',
       originalLanguage: 'en',
       year: 2001,
+      runtime: 24,
       genreIds: [99],
       voteAverage: 7,
       voteCount: 30,
       popularity: 2,
       card: {},
     };
-    await rankWithGemma('movies about a comet', {}, [
+    const cometMatches = [
       { document: documentary, score: 1 },
       { document: { ...documentary, sourceId: '2', overview: '' }, score: 0.9 },
-    ]);
+    ];
+    await rankWithGemma('movies about a comet', {}, cometMatches);
     assert.match(lastPrompt, /Her ship discovers a comet\./);
-    assert.doesNotMatch(lastPrompt, /(?:Beautiful scenery\. ){6}/);
+    const [firstCard] = lastPrompt.split('\n');
+    const [, metadata, plot] = firstCard.split(' | ');
+    assert.ok(plot.split(' ').length <= 9);
+    assert.doesNotMatch(metadata, /\b(?:2001|24m)\b/);
+    await rankWithGemma(
+      'short films about a comet',
+      { yearFrom: 2001 },
+      cometMatches
+    );
+    assert.match(lastPrompt.split('\n')[0], /\b2001\b.*\b24m\b/);
     await embedding.start(AbortSignal.timeout(2000));
     assert.equal(embedding.activeDevice, 'external');
     assert.deepEqual(await embedding.embed(['query']), [
