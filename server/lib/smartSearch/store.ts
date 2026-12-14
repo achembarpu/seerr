@@ -287,10 +287,17 @@ const ftsTerms = (words: readonly string[], allowPrefixes = false): string =>
     )
     .join(' OR ');
 
-export function isShortFilm(document: SmartDocument): boolean {
+export function shortFilmByRuntime(
+  document: SmartDocument
+): boolean | undefined {
   if (document.mediaType !== 'movie') return false;
   if (typeof document.runtime === 'number' && document.runtime > 0)
     return document.runtime <= 40;
+}
+
+export function isShortFilm(document: SmartDocument): boolean {
+  const known = shortFilmByRuntime(document);
+  if (known !== undefined) return known;
   const tags = new Set(document.keywords?.map(catalogTagKey));
   if (tags.has('shortcompilation')) return false;
   return (
