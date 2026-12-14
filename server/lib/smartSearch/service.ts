@@ -32,7 +32,6 @@ import {
   gemmaSearchBudgetMs,
   gemmaSearchEnabled,
   rankWithGemma,
-  registerGemmaRankingPrefixes,
   warmGemmaRanking,
 } from './gemmaSearch';
 import { HistoryReconciliation } from './historyReconciliation';
@@ -394,14 +393,6 @@ export class SmartSearchService {
     }
     if (this.runtimeController.signal.aborted)
       this.runtimeController = new AbortController();
-    const signal = this.runtimeController.signal;
-    void registerGemmaRankingPrefixes(signal).catch((error: unknown) => {
-      if (!signal.aborted)
-        logger.debug('Could not register Smart Search prompt prefixes', {
-          label: 'Smart Search',
-          errorMessage: String(error),
-        });
-    });
     this.store?.resumeLexical();
     this.scheduleTagRefresh(5_000);
     this.prepareSearchKeywords();

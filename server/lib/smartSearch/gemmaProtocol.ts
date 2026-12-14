@@ -33,8 +33,6 @@ const rankingPrefix = (number: string) =>
   number +
   ' different candidate letters in order.';
 
-export const gemmaRankingPrefixes = counts.slice(2).map(rankingPrefix);
-
 export function gemmaChat({
   query,
   filters,
