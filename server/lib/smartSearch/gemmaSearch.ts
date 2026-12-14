@@ -41,6 +41,7 @@ export function gemmaSearchEnabled(): boolean {
 
 const clean = (text: string) => text.replace(/\s+/gu, ' ').trim();
 const synopsisLimit = 103;
+const synopsisWords = 9;
 const evidenceWord = /\p{L}{4,}/gu;
 const commonSearchWords = new Set(
   'with about a an of in where the include through want that after this what movies shows films series movie film show are feature for time during from television really genre'.split(
@@ -62,9 +63,9 @@ function synopsisExcerpt(
   queryTerms: ReadonlySet<string>
 ): string {
   const synopsis = clean(overview).slice(0, 185);
-  if (synopsis.length <= synopsisLimit) return synopsis;
-
   const words = synopsis.split(' ');
+  if (synopsis.length <= synopsisLimit && words.length <= synopsisWords)
+    return synopsis;
   const lengths = words.map((word) => Math.min(word.length, synopsisLimit));
   const matches = words.map((word) =>
     (
@@ -78,7 +79,7 @@ function synopsisExcerpt(
   let bestEnd = 1;
   let bestOverlap = -1;
   for (let start = 0; start < words.length; start++) {
-    while (end < words.length) {
+    while (end < words.length && end - start < synopsisWords) {
       const nextLength = length + Number(end > start) + lengths[end];
       if (nextLength > synopsisLimit) break;
       length = nextLength;
@@ -104,13 +105,15 @@ function synopsisExcerpt(
 
 function modelCard(
   { document, topics }: SmartMatch,
-  queryTerms: ReadonlySet<string>
+  queryTerms: ReadonlySet<string>,
+  includeYear: boolean,
+  includeRuntime: boolean
 ): string {
   const labels = [
     isShortFilm(document) ? 'short' : document.mediaType,
-    document.year,
+    includeYear ? document.year : undefined,
     document.originalLanguage,
-    document.runtime ? document.runtime + 'm' : undefined,
+    includeRuntime && document.runtime ? document.runtime + 'm' : undefined,
     document.genreIds
       .map((id) => genreNames[id])
       .filter(Boolean)
@@ -174,10 +177,22 @@ export async function rankWithGemma(
   const slate = matches.slice(0, gemmaSlateSize);
   if (slate.length < 2) return matches;
   const queryTerms = evidenceTerms(query);
+  const includeYear =
+    filters.yearFrom !== undefined ||
+    filters.yearTo !== undefined ||
+    /\b(?:\d{4}|\d{2}s|century|decade|recent|classics?|older|newest|latest)\b/iu.test(
+      query
+    );
+  const includeRuntime =
+    /\b(?:shorts?|shorter|long(?:er)?|runtime|minutes?|hours?|feature(?:s|[- ]length)?)\b/iu.test(
+      query
+    );
   const request = gemmaChat({
     query,
     filters: JSON.stringify(filters),
-    cards: slate.map((match) => modelCard(match, queryTerms)),
+    cards: slate.map((match) =>
+      modelCard(match, queryTerms, includeYear, includeRuntime)
+    ),
   });
   try {
     const order = await requestRanking(request, slate.length, signal);
