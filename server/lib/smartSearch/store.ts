@@ -6,6 +6,11 @@ import path from 'node:path';
 import sqlite3 from 'sqlite3';
 import { documentEmbeddingText } from './embeddingModel';
 import {
+  installPackedVectors,
+  packedVectorDimensions,
+  packedVectorFilters,
+} from './packedVectors';
+import {
   hydrateCatalogRatings,
   ratingSnapshotName,
   ratingSnapshotVersion,
@@ -391,6 +396,7 @@ export class SmartStore {
   private nativeVoteRanking?: boolean;
   private nativeBatchRanking?: boolean;
   private nativeRankedBatch?: boolean;
+  private packedVectors = false;
   private nativeGenreFilter?: boolean;
   private denseReadAhead?: Promise<void>;
   private relatedMetadataAvailable = false;
@@ -585,8 +591,7 @@ export class SmartStore {
       'CREATE INDEX IF NOT EXISTS smart_original_language ON smart_documents(language)'
     );
     await this.installVectorTable();
-    // These indexes contain metadata and row IDs only; vectors remain stored
-    // exactly once in smart_vectors.
+    // Keep selective lookups on the row-oriented vector table indexed.
     await this.run(
       'CREATE INDEX IF NOT EXISTS smart_vector_language ON smart_vectors(language, id)'
     );
@@ -626,6 +631,20 @@ export class SmartStore {
     await this.installNeighborUpdateTrigger();
     await this.installNeighborLineage();
     await this.installVectorIngest();
+    if (
+      littleEndian &&
+      !isTransientDatabase(this.filename) &&
+      (await this.loadNativeReader(this.db))
+    ) {
+      const [packed] = await this.all(
+        "SELECT 1 FROM pragma_function_list WHERE name = 'seerr_top_blocks_v1'"
+      );
+      if (packed) {
+        if ((await this.getState('packedVectorGeneration')) === undefined)
+          await this.execTransaction(this.db, installPackedVectors);
+        this.packedVectors = true;
+      }
+    }
     const plotIndex = await this.plotDefinition();
     if (!plotIndex) await this.installPlotIndex(this.db);
     this.lexicalComplete = !plotIndex || plotIndex.includes(plotContent);
@@ -2627,12 +2646,13 @@ export class SmartStore {
     params: (string | number)[],
     limit: number,
     signal?: AbortSignal,
-    ranking: VectorRanking = 'neighbors'
+    ranking: VectorRanking = 'neighbors',
+    packed?: ReturnType<typeof packedVectorFilters>
   ): Promise<DenseHit[][] | undefined> {
     if (
       !this.vectorExtension ||
       !littleEndian ||
-      this.lexicalTotal < parallelSearchMinDocuments ||
+      (!packed && this.lexicalTotal < parallelSearchMinDocuments) ||
       !vectors.length ||
       vectors.length > 8 ||
       limit > 1024 ||
@@ -2653,11 +2673,21 @@ export class SmartStore {
     const headQuery = `SELECT
       (SELECT value FROM smart_state WHERE key='compactEpoch') AS epoch,
       COALESCE((SELECT MAX(seq) FROM smart_neighbor_changes), 0) AS sequence,
-      COALESCE((SELECT token FROM smart_neighbor_lineage WHERE seq=(SELECT MAX(seq) FROM smart_neighbor_changes)), '') AS token`;
-    type Head = { epoch: string; sequence: number; token: string };
+      COALESCE((SELECT token FROM smart_neighbor_lineage WHERE seq=(SELECT MAX(seq) FROM smart_neighbor_changes)), '') AS token
+      ${packed ? ", (SELECT value FROM smart_state WHERE key='packedVectorGeneration') AS generation" : ''}`;
+    type Head = {
+      epoch: string;
+      sequence: number;
+      token: string;
+      generation?: string;
+    };
     const [head] = await this.all<Head>(headQuery, [], snapshot);
+    signal?.throwIfAborted();
     const readers: sqlite3.Database[] = [];
-    const interrupt = () => readers.forEach((reader) => reader.interrupt());
+    const interrupt = () => {
+      readers.forEach((reader) => reader.interrupt());
+      if (packed) snapshot.interrupt();
+    };
     signal?.addEventListener('abort', interrupt, { once: true });
     const settle = async <T>(tasks: Promise<T>[]): Promise<T[]> => {
       const results = await Promise.allSettled(tasks);
@@ -2668,7 +2698,9 @@ export class SmartStore {
       );
     };
     try {
-      for (let i = 0; i < vectorPartitions; i++) {
+      const partitions =
+        this.lexicalTotal >= parallelSearchMinDocuments ? vectorPartitions : 1;
+      for (let i = 0; i < partitions && partitions > 1; i++) {
         const reader = await new Promise<sqlite3.Database>(
           (resolve, reject) => {
             const connection: sqlite3.Database = new sqlite3.Database(
@@ -2696,44 +2728,61 @@ export class SmartStore {
           async (reader) => (await this.all<Head>(headQuery, [], reader))[0]
         )
       );
-      if (
-        !head?.epoch ||
-        heads.some(
+      const sameSnapshot =
+        head?.epoch &&
+        !heads.some(
           (current) =>
             !current ||
             current.epoch !== head.epoch ||
             current.sequence !== head.sequence ||
-            current.token !== head.token
-        )
-      )
-        return undefined;
+            current.token !== head.token ||
+            current.generation !== head.generation
+        );
+      if (!sameSnapshot && !packed) return undefined;
+      const scanReaders = sameSnapshot && readers.length ? readers : [snapshot];
       const [{ id: maximum }] = await this.all<{ id: number | null }>(
-        'SELECT MAX(id) AS id FROM smart_vectors',
+        packed
+          ? 'SELECT MAX(block) + 1 AS id FROM smart_vector_blocks'
+          : 'SELECT MAX(id) AS id FROM smart_vectors',
         [],
-        readers[0]
+        scanReaders[0]
       );
       if (maximum === null) return vectors.map(() => []);
       if (!Number.isSafeInteger(maximum) || maximum < 0) return undefined;
+      signal?.throwIfAborted();
       const query = Buffer.concat(vectors);
       const rows = await settle(
-        readers.map(
-          async (reader, index) =>
-            (
-              await this.all<{ hits: Buffer | null }>(
-                `SELECT seerr_top_batch_ranked(?, ?, ?, vector, ${voteColumn}, id, ?) AS hits FROM smart_vectors ${scanIndex} WHERE id > ? AND id <= ?${conditions.length ? ` AND ${conditions.join(' AND ')}` : ''}`,
-                [
-                  query,
-                  vectors[0].length,
-                  limit,
-                  voteTable,
-                  Math.floor((maximum * index) / vectorPartitions),
-                  Math.floor((maximum * (index + 1)) / vectorPartitions),
-                  ...params,
-                ],
-                reader
-              )
-            )[0]
-        )
+        scanReaders.map(async (reader, index) => {
+          const first = Math.floor((maximum * index) / scanReaders.length);
+          const end = Math.floor((maximum * (index + 1)) / scanReaders.length);
+          return (
+            await this.all<{ hits: Buffer | null }>(
+              packed
+                ? 'SELECT seerr_top_blocks_v1(?, ?, ?, block, metadata, vectors, ?, ?) AS hits FROM smart_vector_blocks WHERE block >= ? AND block < ?'
+                : `SELECT seerr_top_batch_ranked(?, ?, ?, vector, ${voteColumn}, id, ?) AS hits FROM smart_vectors ${scanIndex} WHERE id > ? AND id <= ?${conditions.length ? ` AND ${conditions.join(' AND ')}` : ''}`,
+              packed
+                ? [
+                    query,
+                    limit,
+                    voteTable,
+                    packed.genre,
+                    packed.mediaType,
+                    first,
+                    end,
+                  ]
+                : [
+                    query,
+                    vectors[0].length,
+                    limit,
+                    voteTable,
+                    first,
+                    end,
+                    ...params,
+                  ],
+              reader
+            )
+          )[0];
+        })
       );
       const groups: (DenseHit & { rank: number })[][] = vectors.map(() => []);
       for (const { hits } of rows) {
@@ -2771,8 +2820,9 @@ export class SmartStore {
           .slice(0, limit)
           .map(({ id, score }) => ({ id, score }))
       );
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted();
+      if (packed) throw error;
       return undefined;
     } finally {
       signal?.removeEventListener('abort', interrupt);
@@ -3156,6 +3206,12 @@ export class SmartStore {
       : await this.languageScanIndex(snapshot, filters, signal);
     if (!transient) {
       if (!ids) {
+        const packed =
+          this.packedVectors &&
+          ranking === 'catalog' &&
+          vectors.every((vector) => vector.length === packedVectorDimensions)
+            ? packedVectorFilters(filters)
+            : undefined;
         const parallel = await this.scanParallel(
           snapshot,
           vectors,
@@ -3164,7 +3220,8 @@ export class SmartStore {
           params,
           limit,
           signal,
-          ranking
+          ranking,
+          packed
         );
         if (parallel) return parallel;
       }

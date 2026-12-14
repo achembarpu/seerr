@@ -42,6 +42,7 @@ type StoreTestInternals = {
     db?: unknown
   ) => Promise<void>;
   lexicalTask?: Promise<void>;
+  lexicalTotal?: number;
 };
 
 const openTestStore = async () => {
@@ -1898,6 +1899,89 @@ it('returns the same filtered rankings for separate and batched query vectors', 
     await store.close();
   }
 });
+
+it(
+  'publishes packed vectors with catalog inserts, updates and deletes from another writer',
+  { skip: !process.env.SEERR_TEST_VECTOR_EXTENSION },
+  async (t) => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'smart-blocks-'));
+    const filename = path.join(directory, 'store.sqlite3');
+    const writer = new SmartStore(filename, '');
+    const reader = new SmartStore(
+      filename,
+      process.env.SEERR_TEST_VECTOR_EXTENSION
+    );
+    t.after(async () => {
+      await Promise.all([reader.close(), writer.close()]);
+      await rm(directory, { recursive: true, force: true });
+    });
+    const vector = (offset: number) =>
+      quantize(Array.from({ length: 256 }, (_, i) => Number(i === offset)));
+    const seed = vector(0);
+    const filters = { genre: 12, mediaType: 'movie' as const };
+    const search = (store: SmartStore) =>
+      store.search(seed, filters, 12, undefined, true);
+    await writer.initialize();
+    await writer.upsertBatch(
+      Array.from({ length: 98 }, (_, i) => ({
+        document: doc(String(i + 1), { genreIds: [12], voteCount: i + 0.125 }),
+        vector: vector(i),
+      }))
+    );
+    await writer.remove('tmdb', 'movie', '2');
+    await reader.initialize();
+
+    const internals = reader as unknown as StoreTestInternals;
+    const query = internals.all.bind(reader);
+    let packedReads = 0;
+    let afterHead: (() => Promise<void>) | undefined;
+    let afterScan: (() => Promise<void>) | undefined;
+    internals.all = async (sql, params, db) => {
+      const result = await query(sql, params, db);
+      if (sql.includes(' AS generation')) await afterHead?.();
+      if (sql.includes('seerr_top_blocks_v1(')) {
+        packedReads++;
+        await afterScan?.();
+      }
+      return result;
+    };
+    const initial = await search(writer);
+    assert.deepEqual(await search(reader), initial);
+    assert.equal(packedReads, 1);
+    assert.equal(initial[0]?.document.sourceId, '1');
+
+    afterScan = async () => {
+      await writer.remove('tmdb', 'movie', '1');
+      await writer.upsert(doc('97', { genreIds: [18], voteCount: 900 }), seed);
+      await writer.upsert(doc('99', { genreIds: [12], voteCount: 1000 }), seed);
+    };
+    assert.deepEqual(await search(reader), initial);
+    afterScan = undefined;
+
+    const updated = await search(reader);
+    assert.deepEqual(updated, await search(writer));
+    assert.equal(updated[0]?.document.sourceId, '99');
+    assert.ok(
+      updated.every(({ document }) => !['1', '97'].includes(document.sourceId))
+    );
+    assert.equal(packedReads, 3);
+
+    // Exercise the parallel admission boundary without seeding 100,000 titles.
+    internals.lexicalTotal = 100_000;
+    afterHead = async () => {
+      afterHead = undefined;
+      const { run } = writer as unknown as StoreTestInternals;
+      await run.call(
+        writer,
+        "UPDATE smart_vectors SET genres = '[18]' WHERE id = (SELECT id FROM smart_documents WHERE sourceId = '99')"
+      );
+    };
+    assert.deepEqual(await search(reader), updated);
+    assert.equal(packedReads, 4);
+    assert.deepEqual(await search(reader), await search(writer));
+    assert.equal(packedReads, 10);
+  }
+);
 
 it(
   'uses native SQLite ranking with the same scores, filters and stable ties',
