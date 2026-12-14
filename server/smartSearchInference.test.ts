@@ -227,10 +227,11 @@ it('keeps both host models authenticated and works from automatic device selecti
     assert.match(lastPrompt, /Her ship discovers a comet\./);
     assert.doesNotMatch(lastPrompt, /(?:Beautiful scenery\. ){6}/);
     await embedding.start(AbortSignal.timeout(2000));
-    assert.equal(embedding.activeDevice, 'MTL0');
+    assert.equal(embedding.activeDevice, 'external');
     assert.deepEqual(await embedding.embed(['query']), [
       vector.slice(0, embeddingModel.retained),
     ]);
+    assert.equal(embedding.activeDevice, 'MTL0');
     const result = await decisions.decideWithText('cozy movie', {
       format: { type: 'text', instructions: 'Select the format phrase.' },
     });

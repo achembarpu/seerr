@@ -86,41 +86,6 @@ const SmartSearchForm = () => {
   const [attempt, setAttempt] = useState(0);
   const [warming, setWarming] = useState(true);
 
-  useEffect(() => {
-    if (!warming) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const ready = () => {
-      if (controller.signal.aborted) return;
-      setAttempt((previous) => previous + 1);
-      setWarming(false);
-    };
-    const prepare = async () => {
-      try {
-        const { status } = await axios.post(
-          '/api/v1/search/smart/warmup',
-          null,
-          {
-            signal: controller.signal,
-          }
-        );
-        if (controller.signal.aborted) return;
-        if (status === 202) {
-          timer = setTimeout(() => void prepare(), 250);
-          return;
-        }
-        ready();
-      } catch {
-        if (!controller.signal.aborted) timer = setTimeout(ready, 500);
-      }
-    };
-    void prepare();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [warming]);
-
   const ignoredKeys = ignored?.query === query ? ignored.keys : [];
   useEffect(() => {
     setIgnored((previous) =>
@@ -147,7 +112,7 @@ const SmartSearchForm = () => {
       !filters.yearTo ||
       filters.yearFrom <= filters.yearTo);
   const descriptionKey =
-    query && validYears && !warming
+    query && validYears
       ? `/api/v1/search/smart?${serializeSmartSearchParams(params)}`
       : null;
   const response = useSearchResponse<SmartSearchResponse>(
@@ -158,10 +123,42 @@ const SmartSearchForm = () => {
   const waiting = data?.warming === true;
   const results = data && 'results' in data ? data : undefined;
   const isSearching = !!descriptionKey && !response;
-  const isPreparing = warming || waiting;
+  const hasSearch = descriptionKey !== null;
+  const isPreparing = (!hasSearch && warming) || waiting;
   useEffect(() => {
-    if (waiting) setWarming(true);
-  }, [waiting]);
+    if (hasSearch ? !waiting : !warming) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const ready = () => {
+      if (controller.signal.aborted) return;
+      if (waiting) setAttempt((previous) => previous + 1);
+      setWarming(false);
+    };
+    const prepare = async () => {
+      try {
+        const { status } = await axios.post(
+          '/api/v1/search/smart/warmup',
+          null,
+          {
+            signal: controller.signal,
+          }
+        );
+        if (controller.signal.aborted) return;
+        if (status === 202) {
+          timer = setTimeout(() => void prepare(), 250);
+          return;
+        }
+        ready();
+      } catch {
+        if (!controller.signal.aborted) timer = setTimeout(ready, 500);
+      }
+    };
+    void prepare();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [hasSearch, waiting, warming]);
   useEffect(() => {
     if (results?.ready) setInferred({ query, values: results.inferredFilters });
   }, [query, results]);
