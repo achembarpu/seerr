@@ -61,13 +61,15 @@ const insert = `
     ${replaceSlot(`zeroblob(${metadataBytes * packedVectorRows})`, metadataBytes, 'new', metadata('new'))},
     ${replaceSlot(`zeroblob(${packedVectorDimensions * packedVectorRows})`, packedVectorDimensions, 'new', vector('new'))}
   WHERE new.id > 0
-  ON CONFLICT(block) DO UPDATE SET rows = rows + 1,
+  ON CONFLICT(block) DO UPDATE SET
+    rows = rows + (substr(metadata, ${slot('new')} * ${metadataBytes} + 5, 1) = x'00'),
     metadata = ${replaceSlot('metadata', metadataBytes, 'new', metadata('new'))},
     vectors = ${replaceSlot('vectors', packedVectorDimensions, 'new', vector('new'))};`;
 const remove = `
   DELETE FROM smart_vector_blocks WHERE old.id > 0 AND block = ${block('old')} AND rows = 1;
   UPDATE smart_vector_blocks SET rows = rows - 1,
-    metadata = ${replaceSlot('metadata', metadataBytes, 'old', `zeroblob(${metadataBytes})`)}
+    metadata = ${replaceSlot('metadata', metadataBytes, 'old', `zeroblob(${metadataBytes})`)},
+    vectors = ${replaceSlot('vectors', packedVectorDimensions, 'old', `zeroblob(${packedVectorDimensions})`)}
   WHERE old.id > 0 AND block = ${block('old')};`;
 const advance = `UPDATE smart_state SET value = value + 1 WHERE key = 'packedVectorGeneration';`;
 

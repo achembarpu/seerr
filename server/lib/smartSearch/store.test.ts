@@ -1980,6 +1980,19 @@ it(
     assert.equal(packedReads, 4);
     assert.deepEqual(await search(reader), await search(writer));
     assert.equal(packedReads, 10);
+
+    const writerDb = writer as unknown as StoreTestInternals;
+    await writerDb.run(
+      'INSERT OR REPLACE INTO smart_vectors SELECT * FROM smart_vectors WHERE id = 98'
+    );
+    for (const id of ['97', '98', '99'])
+      await writer.remove('tmdb', 'movie', id);
+    assert.deepEqual(
+      await writerDb.all(
+        'SELECT block FROM smart_vector_blocks WHERE block > 0'
+      ),
+      []
+    );
   }
 );
 
