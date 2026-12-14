@@ -107,6 +107,11 @@ const shiftDay = (date: string, days: number) =>
     .toISOString()
     .slice(0, 10);
 const searchFallbackTimeout = 550;
+const minimumPlotEvidenceTerms = 5;
+
+const plotEvidenceTerms = (query: string) => [
+  ...new Set(plotSearchWords(query).map(foldText)),
+];
 
 const matchKey = ({ document }: SmartMatch) =>
   `${document.mediaType}:${document.source}:${document.sourceId}`;
@@ -116,9 +121,10 @@ export function localSearchEvidence(
   lexical: SmartMatch[],
   keywords: SmartMatch[]
 ): Set<string> {
-  const terms = [...new Set(plotSearchWords(query).map(foldText))];
+  const terms = plotEvidenceTerms(query);
   const evidence = new Set<string>();
-  if (terms.length < 5 || !lexical.length) return evidence;
+  if (terms.length < minimumPlotEvidenceTerms || !lexical.length)
+    return evidence;
   const keywordHead = new Set(keywords.slice(0, 5).map(matchKey));
   lexical.slice(0, 15).forEach((item, position) => {
     const key = matchKey(item);
@@ -1570,6 +1576,27 @@ export class SmartSearchService {
         );
       };
       const constraints = intent.filters;
+      const canUseFallback = () =>
+        !!this.source.searchRelated &&
+        getSettings().main.smartSearchLiveKeywords !== false &&
+        this.source.canSearchRelated?.(topic) !== false;
+      const upstream = () =>
+        this.startSearchFallback(
+          topic,
+          constraints,
+          language,
+          signal,
+          deadline === undefined
+            ? searchFallbackTimeout
+            : Math.min(400, Math.floor(deadline - performance.now() - 140))
+        );
+      // These descriptions cannot supply enough plot evidence to veto the
+      // provider lookup. Give that required request the entire local search.
+      const requiredFallback =
+        plotEvidenceTerms(topic).length < minimumPlotEvidenceTerms &&
+        canUseFallback()
+          ? upstream()
+          : undefined;
       const localText = Promise.all([
         store
           ? retrieve(
@@ -1640,30 +1667,20 @@ export class SmartSearchService {
         .catch(() => undefined);
       const [lexical, tags, shortTags] = await localText;
       signal?.throwIfAborted();
-      const evidence = localSearchEvidence(topic, lexical ?? [], tags ?? []);
-      const allowFallback =
-        !!this.source.searchRelated &&
-        getSettings().main.smartSearchLiveKeywords !== false &&
-        this.source.canSearchRelated?.(topic) !== false;
-      const upstream = () =>
-        this.startSearchFallback(
-          topic,
-          constraints,
-          language,
-          signal,
-          deadline === undefined
-            ? searchFallbackTimeout
-            : Math.min(400, Math.floor(deadline - performance.now() - 140))
-        );
+      const allowFallback = !!requiredFallback || canUseFallback();
+      const evidence = requiredFallback
+        ? undefined
+        : localSearchEvidence(topic, lexical ?? [], tags ?? []);
       const earlyFallback =
-        allowFallback && !evidence.size ? upstream() : undefined;
+        requiredFallback ??
+        (allowFallback && !evidence?.size ? upstream() : undefined);
       const semantic = await pendingSemantic;
       signal?.throwIfAborted();
       const vector = semantic?.vector;
       const dense = semantic?.dense ?? [];
       const fallback =
         earlyFallback ??
-        (allowFallback && !hasStrongLocalResults(dense, evidence)
+        (allowFallback && evidence && !hasStrongLocalResults(dense, evidence)
           ? upstream()
           : undefined);
       const { documents, failed } = (await fallback) ?? {
