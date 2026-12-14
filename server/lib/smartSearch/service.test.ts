@@ -8,7 +8,9 @@ import os from 'os';
 import path from 'path';
 import {
   SmartSearchService,
+  hasStrongLocalKeywords,
   hasStrongLocalResults,
+  localKeywordEvidence,
   localSearchEvidence,
 } from './service';
 import type { SmartMatch } from './store';
@@ -74,7 +76,7 @@ it('requires both retrieval agreement and plot evidence to skip fallback', () =>
   );
 });
 
-it('starts required fallback before local retrieval finishes for short descriptions', async () => {
+it('starts required fallback before local retrieval finishes for a one-term description', async () => {
   let finishDense: () => void = () => undefined;
   const pendingDense = new Promise<void>((resolve) => {
     finishDense = resolve;
@@ -122,7 +124,7 @@ it('starts required fallback before local retrieval finishes for short descripti
     await pendingDense;
     return [];
   };
-  const search = service.search('a missing traveller', {});
+  const search = service.search('traveller', {});
   try {
     await waitFor(() => started);
     finishDense();
@@ -132,6 +134,141 @@ it('starts required fallback before local retrieval finishes for short descripti
     finishDense();
     await search.catch(() => undefined);
     await service.close();
+  }
+});
+
+it('skips the live provider when exact local tags and semantic search agree', async () => {
+  const dense = Array.from({ length: 10 }, (_, i) => ({
+    document: { ...document, sourceId: String(i + 30) },
+    score: 0.7 - 0.005 * i,
+  }));
+  const tags = dense.slice(0, 2).map((match) => ({
+    ...match,
+    document: { ...match.document, keywords: ['hidden valley'] },
+  }));
+  let keywordResults = tags;
+  let calls = 0;
+  const service = new SmartSearchService(
+    () => true,
+    {
+      phase: 'ready',
+      downloadBytes: 0,
+      downloadTotal: 1,
+      async start() {},
+      stop() {},
+      async embed() {
+        return [[1, 0]];
+      },
+    },
+    {
+      id: 'tmdb',
+      async fetchOne() {
+        return undefined;
+      },
+      async fetchPage() {
+        return { documents: [], totalPages: 0 };
+      },
+      async searchRelated() {
+        calls++;
+        return [];
+      },
+    }
+  );
+  const internal = service as unknown as {
+    open: () => Promise<{
+      searchLexical: () => Promise<SmartMatch[]>;
+      searchKeywords: () => Promise<SmartMatch[]>;
+    }>;
+    searchDense: () => Promise<SmartMatch[]>;
+  };
+  internal.open = async () => ({
+    searchLexical: async () => [],
+    searchKeywords: async () => keywordResults,
+  });
+  internal.searchDense = async () => dense;
+  try {
+    assert.equal(
+      hasStrongLocalKeywords(
+        dense,
+        localKeywordEvidence('hidden valley', tags)
+      ),
+      true
+    );
+    await service.search('hidden valley', {});
+    assert.equal(calls, 0);
+    keywordResults = tags.map((match) => ({
+      ...match,
+      document: { ...match.document, keywords: ['hidden valleys'] },
+    }));
+    await service.search('hidden valley', {});
+    assert.equal(calls, 1);
+  } finally {
+    await service.close();
+  }
+});
+
+it('backfills an indexed search result below the regular keyword vote floor', async (t) => {
+  const settings = getSettings().main;
+  const refresh = settings.smartSearchRefreshInterval;
+  settings.smartSearchRefreshInterval = 'daily';
+  t.after(() => {
+    settings.smartSearchRefreshInterval = refresh;
+  });
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  await store.upsert({ ...document, voteCount: 12 }, quantize([1, 0]));
+  const fetched: string[] = [];
+  const service = new SmartSearchService(
+    () => true,
+    {
+      phase: 'ready',
+      downloadBytes: 0,
+      downloadTotal: 1,
+      async start() {},
+      stop() {},
+      async embed() {
+        return [[1, 0]];
+      },
+    },
+    {
+      id: 'tmdb',
+      async fetchOne() {
+        return undefined;
+      },
+      async fetchPage() {
+        return { documents: [], totalPages: 0 };
+      },
+      async fetchKeywords(_type, id) {
+        fetched.push(id);
+        return ['hidden valley'];
+      },
+    }
+  );
+  const worker = service as unknown as {
+    open: () => Promise<SmartStore>;
+    searchDense: () => Promise<SmartMatch[]>;
+    enrichKeywords: () => void;
+    keywordWork?: Promise<void>;
+  };
+  worker.open = async () => store;
+  worker.searchDense = async () => store.search(quantize([1, 0]));
+  try {
+    assert.deepEqual(await store.nextKeywordEnrichment('tmdb', 8), []);
+    assert.equal(
+      (await service.search('hidden valley', {})).matches[0]?.document.sourceId,
+      document.sourceId
+    );
+    assert.deepEqual(fetched, []);
+    worker.enrichKeywords();
+    await worker.keywordWork;
+    assert.deepEqual(fetched, [document.sourceId]);
+    assert.equal(
+      (await store.searchKeywords('hidden valley'))[0]?.document.sourceId,
+      document.sourceId
+    );
+  } finally {
+    await service.close();
+    await store.close();
   }
 });
 

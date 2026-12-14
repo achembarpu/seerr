@@ -1826,18 +1826,23 @@ export class SmartStore {
             ])
           );
           signal?.throwIfAborted();
-          return head.flatMap(({ id, matches, audience }): SmartMatch[] => {
-            const document = docs.get(id);
-            return document
-              ? [
-                  {
-                    document,
-                    score: matches + 0.15 * audience,
-                    methods: ['tmdb-keyword'],
-                  },
-                ]
-              : [];
-          });
+          return head.flatMap(
+            ({ id, matches, audience, keywords }): SmartMatch[] => {
+              const document = docs.get(id);
+              return document
+                ? [
+                    {
+                      document: {
+                        ...document,
+                        keywords: keywords ? keywords.split('\n') : [],
+                      },
+                      score: matches + 0.15 * audience,
+                      methods: ['tmdb-keyword'],
+                    },
+                  ]
+                : [];
+            }
+          );
         };
         const batchSize = Math.max(splitWords.length ? 256 : 100, limit * 4);
         const maxScanned = splitWords.length
@@ -1974,20 +1979,49 @@ export class SmartStore {
 
   async nextKeywordEnrichment(
     source: string,
-    limit: number
+    limit: number,
+    preferred: readonly Pick<SmartDocument, 'mediaType' | 'sourceId'>[] = []
   ): Promise<{ id: number; mediaType: SmartMediaType; sourceId: string }[]> {
     limit = Math.min(128, Math.floor(limit));
     if (!(limit > 0)) return [];
-    return this.read((connection) =>
-      this.all(
-        `SELECT d.id, d.mediaType, d.sourceId
+    return this.read(
+      async (connection) => {
+        type Entry = {
+          id: number;
+          mediaType: SmartMediaType;
+          sourceId: string;
+        };
+        const priority = preferred.length
+          ? await this.all<Entry>(
+              `SELECT d.id, d.mediaType, d.sourceId
+             FROM json_each(?) w CROSS JOIN smart_documents d
+               ON d.source = ? AND d.mediaType = json_extract(w.value, '$.mediaType')
+               AND d.sourceId = json_extract(w.value, '$.sourceId')
+             WHERE NOT EXISTS (SELECT 1 FROM smart_keywords k WHERE k.rowid = d.id)
+             ORDER BY w.key LIMIT ?`,
+              [JSON.stringify(preferred), source, limit],
+              connection
+            )
+          : [];
+        if (priority.length === limit) return priority;
+        const regular = await this.all<Entry>(
+          `SELECT d.id, d.mediaType, d.sourceId
         FROM smart_documents d INDEXED BY smart_keyword_enrichment
         WHERE d.source = ? AND d.voteCount >= ${minKeywordEnrichmentVotes}
         AND NOT EXISTS (SELECT 1 FROM smart_keywords k WHERE k.rowid = d.id)
+        AND d.id NOT IN (SELECT value FROM json_each(?))
         ORDER BY d.voteCount DESC, d.id LIMIT ?`,
-        [source, limit],
-        connection
-      )
+          [
+            source,
+            JSON.stringify(priority.map(({ id }) => id)),
+            limit - priority.length,
+          ],
+          connection
+        );
+        return [...priority, ...regular];
+      },
+      false,
+      true
     );
   }
 
@@ -1995,7 +2029,8 @@ export class SmartStore {
     source: string,
     mediaType: SmartMediaType,
     sourceId: string,
-    keywords: string[]
+    keywords: string[],
+    onlyMissing = false
   ): Promise<void> {
     const text = keywords
       .slice(0, maxKeywords)
@@ -2005,8 +2040,10 @@ export class SmartStore {
       `INSERT INTO smart_keyword_inputs(id, keywords)
       SELECT d.id, ? FROM smart_documents d
       WHERE d.source = ? AND d.mediaType = ? AND d.sourceId = ?
-        AND (SELECT keywords FROM smart_keywords WHERE rowid = d.id) IS NOT ?`,
-      [text, source, mediaType, sourceId, text]
+        AND (SELECT keywords FROM smart_keywords WHERE rowid = d.id) IS ${onlyMissing ? 'NULL' : 'NOT ?'}`,
+      onlyMissing
+        ? [text, source, mediaType, sourceId]
+        : [text, source, mediaType, sourceId, text]
     );
   }
 

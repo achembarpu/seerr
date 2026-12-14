@@ -1619,6 +1619,26 @@ it('enriches high-vote titles without updating vectors, and maintains keyword co
       ].map((document) => ({ document, vector }))
     );
     assert.deepEqual(await pending(), ['2', '1']);
+    const preferred = [
+      { mediaType: 'movie' as const, sourceId: '3' },
+      { mediaType: 'movie' as const, sourceId: '4' },
+    ];
+    assert.deepEqual(
+      (await store.nextKeywordEnrichment('tmdb', 3, preferred)).map(
+        ({ sourceId }) => sourceId
+      ),
+      ['3', '2', '1']
+    );
+    await store.setKeywords('tmdb', 'movie', '3', ['valley'], true);
+    await store.setKeywords('tmdb', 'movie', '3', ['obsolete'], true);
+    await store.setKeywords('tmdb', 'movie', '4', ['obsolete'], true);
+    assert.deepEqual(
+      (await store.searchKeywords('valley')).map(
+        ({ document }) => document.sourceId
+      ),
+      ['3']
+    );
+    assert.deepEqual(await store.searchKeywords('obsolete'), []);
     assert.equal((await store.nextKeywordEnrichment('tmdb', 1)).length, 1);
     await store.setKeywords('tmdb', 'movie', '2', ['barber', 'murder']);
     await store.setKeywords('tmdb', 'movie', '1', []);

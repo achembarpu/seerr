@@ -108,6 +108,9 @@ const shiftDay = (date: string, days: number) =>
     .slice(0, 10);
 const searchFallbackTimeout = 550;
 const minimumPlotEvidenceTerms = 5;
+const searchKeywordBackfillLimit = 64;
+const searchKeywordBackfillBatch = 8;
+const keywordBatchInterval = 15_000;
 
 const plotEvidenceTerms = (query: string) => [
   ...new Set(plotSearchWords(query).map(foldText)),
@@ -157,6 +160,55 @@ export function hasStrongLocalResults(
         item.score - strongestOutsideHead >= 0.045 &&
         evidence.has(matchKey(item))
     );
+}
+
+export function localKeywordEvidence(query: string, matches: SmartMatch[]) {
+  const terms = plotEvidenceTerms(query);
+  const evidence = new Map<string, number>();
+  if (terms.length < 2) return evidence;
+  for (const [rank, match] of matches.slice(0, 30).entries()) {
+    const words = new Set(
+      foldText(match.document.keywords?.join(' ') ?? '').match(
+        /[\p{L}\p{M}\p{N}]+/gu
+      ) ?? []
+    );
+    if (
+      terms.filter((term) => words.has(term)).length >=
+      Math.ceil(terms.length * 0.75)
+    )
+      evidence.set(matchKey(match), rank);
+  }
+  return evidence;
+}
+
+export function hasStrongLocalKeywords(
+  dense: SmartMatch[],
+  evidence: ReadonlyMap<string, number>
+): boolean {
+  if (dense.length < 10 || !evidence.size) return false;
+  // Dense retrieval includes a bounded audience bonus; check the raw cosine
+  // too. A single corroborating title needs the stronger semantic margin.
+  const head = dense
+    .slice(0, 20)
+    .filter(
+      (match) =>
+        match.score >= 0.6 &&
+        dense[0].score - match.score <= 0.07 &&
+        evidence.has(matchKey(match))
+    );
+  const sharedHead = dense
+    .slice(0, 10)
+    .some(
+      (match) =>
+        head.includes(match) && (evidence.get(matchKey(match)) ?? Infinity) < 20
+    );
+  return (
+    sharedHead &&
+    head.some((match) => dense[0].score - match.score <= 0.02) &&
+    (head.length >= 2 ||
+      (head.length === 1 &&
+        hasStrongLocalResults(dense, new Set(evidence.keys()))))
+  );
 }
 
 /** Keep offline upstream discovery from blocking the local index indefinitely. */
@@ -261,6 +313,11 @@ export class SmartSearchService {
   private keywordTimer?: NodeJS.Timeout;
   private keywordController?: AbortController;
   private keywordWork?: Promise<void>;
+  private keywordWorkerIdle = false;
+  private readonly keywordBackfill = new Map<
+    string,
+    Pick<SmartDocument, 'mediaType' | 'sourceId'>
+  >();
   private tagRefreshTimer?: NodeJS.Timeout;
   private tagRefreshController?: AbortController;
   private tagRefreshWork?: Promise<void>;
@@ -604,6 +661,31 @@ export class SmartSearchService {
     if (this.keywordTimer) clearTimeout(this.keywordTimer);
     this.keywordTimer = undefined;
     this.keywordController?.abort();
+    this.keywordBackfill.clear();
+    this.keywordWorkerIdle = false;
+  }
+
+  private queueSearchKeywordBackfill(matches: SmartMatch[]): void {
+    if (
+      !this.source.fetchKeywords ||
+      this.closing ||
+      getSettings().main.smartSearchRefreshInterval === 'manual'
+    )
+      return;
+    for (const match of matches.slice(0, searchKeywordBackfillBatch)) {
+      const { source, mediaType, sourceId, keywords } = match.document;
+      if (source !== this.source.id || keywords !== undefined) continue;
+      if (this.keywordBackfill.size >= searchKeywordBackfillLimit) break;
+      this.keywordBackfill.set(matchKey(match), { mediaType, sourceId });
+    }
+    if (this.keywordBackfill.size) {
+      if (this.keywordWorkerIdle && this.keywordTimer) {
+        clearTimeout(this.keywordTimer);
+        this.keywordTimer = undefined;
+        this.keywordWorkerIdle = false;
+      }
+      this.scheduleKeywordEnrichment(keywordBatchInterval);
+    }
   }
 
   private enrichKeywords(): void {
@@ -612,6 +694,7 @@ export class SmartSearchService {
       return;
     if (this.keywordTimer) clearTimeout(this.keywordTimer);
     this.keywordTimer = undefined;
+    this.keywordWorkerIdle = false;
     const controller = new AbortController();
     this.keywordController = controller;
     const { signal } = controller;
@@ -619,10 +702,17 @@ export class SmartSearchService {
     let retryAfter = retryInterval;
     this.keywordWork = (async () => {
       const store = await this.open();
+      const preferred = [...this.keywordBackfill].slice(
+        0,
+        searchKeywordBackfillBatch
+      );
       const entries = await store.nextKeywordEnrichment(
         this.source.id,
-        batchSize
+        batchSize,
+        preferred.map(([, title]) => title)
       );
+      this.keywordWorkerIdle = entries.length === 0;
+      for (const [key] of preferred) this.keywordBackfill.delete(key);
       let stored = 0;
       for (let offset = 0; offset < entries.length; offset += 4) {
         signal.throwIfAborted();
@@ -637,7 +727,8 @@ export class SmartSearchService {
                 this.source.id,
                 mediaType,
                 sourceId,
-                keywords
+                keywords,
+                true
               );
               stored++;
             })
@@ -645,7 +736,11 @@ export class SmartSearchService {
         if (results.every((result) => result.status === 'rejected')) break;
       }
       if (stored) this.relatedContent.clear();
-      if (entries.length === batchSize && stored > 0) retryAfter = 15000;
+      if (
+        stored > 0 &&
+        (entries.length === batchSize || this.keywordBackfill.size)
+      )
+        retryAfter = keywordBatchInterval;
     })()
       .catch((error) => {
         if (!signal.aborted)
@@ -1590,13 +1685,35 @@ export class SmartSearchService {
             ? searchFallbackTimeout
             : Math.min(400, Math.floor(deadline - performance.now() - 140))
         );
-      // These descriptions cannot supply enough plot evidence to veto the
-      // provider lookup. Give that required request the entire local search.
+      const canUsePlotEvidence =
+        plotEvidenceTerms(topic).length >= minimumPlotEvidenceTerms;
+      const canUseKeywordEvidence =
+        !intent.wantsShorts && plotEvidenceTerms(keywordTopic).length >= 2;
       const requiredFallback =
-        plotEvidenceTerms(topic).length < minimumPlotEvidenceTerms &&
-        canUseFallback()
+        !canUseKeywordEvidence && !canUsePlotEvidence && canUseFallback()
           ? upstream()
           : undefined;
+      const localKeywords = store
+        ? retrieve(
+            (stage) =>
+              store.searchKeywords(keywordTopic, constraints, 100, stage),
+            0,
+            coldRetrievalMaximum
+          )
+        : Promise.resolve([]);
+      const keywordCheck = localKeywords.then((tags) => {
+        const evidence = canUseKeywordEvidence
+          ? localKeywordEvidence(keywordTopic, tags ?? [])
+          : new Map<string, number>();
+        // If plot evidence cannot change the decision, there is no need to
+        // finish the lexical scan before starting a required provider lookup.
+        const fallback =
+          requiredFallback ??
+          (!canUsePlotEvidence && !evidence.size && canUseFallback()
+            ? upstream()
+            : undefined);
+        return { evidence, fallback };
+      });
       const localText = Promise.all([
         store
           ? retrieve(
@@ -1605,14 +1722,7 @@ export class SmartSearchService {
               coldRetrievalMaximum
             )
           : [],
-        store
-          ? retrieve(
-              (stage) =>
-                store.searchKeywords(keywordTopic, constraints, 100, stage),
-              0,
-              coldRetrievalMaximum
-            )
-          : [],
+        localKeywords,
         store && intent.wantsShorts
           ? retrieve((stage) =>
               store.searchCatalogTags(['short film'], constraints, stage, 250)
@@ -1667,20 +1777,24 @@ export class SmartSearchService {
         .catch(() => undefined);
       const [lexical, tags, shortTags] = await localText;
       signal?.throwIfAborted();
-      const allowFallback = !!requiredFallback || canUseFallback();
-      const evidence = requiredFallback
-        ? undefined
-        : localSearchEvidence(topic, lexical ?? [], tags ?? []);
+      const { evidence: keywordEvidence, fallback: keywordFallback } =
+        await keywordCheck;
+      const allowFallback = !!keywordFallback || canUseFallback();
+      const evidence = localSearchEvidence(topic, lexical ?? [], tags ?? []);
       const earlyFallback =
-        requiredFallback ??
-        (allowFallback && !evidence?.size ? upstream() : undefined);
+        keywordFallback ??
+        (allowFallback && !evidence.size && !keywordEvidence.size
+          ? upstream()
+          : undefined);
       const semantic = await pendingSemantic;
       signal?.throwIfAborted();
       const vector = semantic?.vector;
       const dense = semantic?.dense ?? [];
       const fallback =
         earlyFallback ??
-        (allowFallback && evidence && !hasStrongLocalResults(dense, evidence)
+        (allowFallback &&
+        !hasStrongLocalResults(dense, evidence) &&
+        !hasStrongLocalKeywords(dense, keywordEvidence)
           ? upstream()
           : undefined);
       const { documents, failed } = (await fallback) ?? {
@@ -1752,6 +1866,7 @@ export class SmartSearchService {
             )
           : ordered;
       signal?.throwIfAborted();
+      if (store) this.queueSearchKeywordBackfill(ranked);
       return {
         matches: ranked.slice(0, searchShortlistSize),
         ranking: gemmaRanking ? 'gemma' : undefined,
