@@ -3,7 +3,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { it } from 'node:test';
+import { serialize } from 'node:v8';
 import { CatalogTagIndex } from './catalogTagIndex';
+import { embeddingModel } from './embeddingModel';
 import { SmartStore } from './store';
 import type { SmartDocument } from './types';
 import { quantize } from './vectors';
@@ -25,6 +27,80 @@ const film = (
   popularity: 2,
   card: { id: Number(sourceId) },
   ...overrides,
+});
+
+it('restores a legacy tag snapshot without re-encoding its tags', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  const { signal } = new AbortController();
+  const vector = quantize([1, 0]);
+  const document = film('1', { keywords: ['rainy'] });
+  await store.upsert(document, vector);
+  const current = new CatalogTagIndex();
+  await current.refresh(store, async () => [[1, 0]], signal);
+  const expected = await current.search(store, { vector }, {});
+  assert.equal(expected.length, 1);
+  const id = expected[0].document.sourceId;
+  assert.equal(id, '1');
+  const [stored] = (await store.catalogTagRows(signal)).rows;
+  const {
+    keywords: _keywords,
+    synopsis: _synopsis,
+    genres: _genres,
+    ...metadata
+  } = stored;
+  const legacy = {
+    labels: new Map([
+      [
+        'rainy',
+        {
+          id: 0,
+          vector: {
+            values: Int8Array.from(vector),
+            squaredNorm: vector[0] ** 2,
+          },
+          frequency: 1,
+          seedWeight: 1,
+        },
+      ],
+    ]),
+    documents: [
+      {
+        ...metadata,
+        genreIds: [16],
+        tagIds: Uint16Array.of(0),
+        synopsis: Int8Array.from(vector),
+        synopsisInverseNorm: 1 / vector[0],
+        quality: 0,
+        audience: 0,
+      },
+    ],
+    genreAdjustments: new Map(),
+  };
+  await store.publishCatalogTagSnapshot(
+    `tag-snapshot-1:${embeddingModel.hash}:${embeddingModel.retained}`,
+    await store.catalogTagRevision(signal),
+    serialize(legacy),
+    signal
+  );
+  const restored = new CatalogTagIndex();
+  assert.equal(
+    await restored.refresh(
+      store,
+      async () => assert.fail('encoded restored tags'),
+      signal
+    ),
+    true
+  );
+  const [result] = await restored.search(store, { vector }, {});
+  assert.equal(result.document.sourceId, id);
+  assert.equal(result.relevanceScore, expected[0].relevanceScore);
+  const packedFormat = `tag-snapshot-2:${embeddingModel.hash}:${embeddingModel.retained}`;
+  assert.equal(
+    (await store.readCatalogTagSnapshot(packedFormat, signal))?.format,
+    packedFormat
+  );
 });
 
 it('does not reuse tag similarities after changing catalogs', async (t) => {

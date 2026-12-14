@@ -2067,12 +2067,16 @@ export class SmartStore {
     return row.value;
   }
 
-  async readCatalogTagSnapshot(format: string, signal: AbortSignal) {
+  async readCatalogTagSnapshot(
+    format: string,
+    signal: AbortSignal,
+    legacyFormat = format
+  ) {
     const [row] = await this.readSearch(
       (connection) =>
-        this.all<{ revision: string; data: Buffer }>(
-          'SELECT revision, data FROM smart_tag_snapshot WHERE id = 1 AND format = ?',
-          [format],
+        this.all<{ format: string; revision: string; data: Buffer }>(
+          'SELECT format, revision, data FROM smart_tag_snapshot WHERE id = 1 AND format IN (?, ?)',
+          [format, legacyFormat],
           connection
         ),
       signal,
