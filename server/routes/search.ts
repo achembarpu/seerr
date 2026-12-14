@@ -16,6 +16,7 @@ import {
 } from '@server/lib/smartSearch/explanation';
 import {
   SmartRankingUnavailable,
+  gemmaSearchBudgetMs,
   gemmaSearchEnabled,
 } from '@server/lib/smartSearch/gemmaSearch';
 import {
@@ -163,9 +164,10 @@ const boundedSmartRead =
       signal: AbortSignal,
       deadline: number
     ) => Promise<unknown>,
-    budget = smartReadBudget
+    readBudget = () => smartReadBudget
   ): RequestHandler =>
   async (req, res, next) => {
+    const budget = readBudget();
     const controller = new AbortController();
     const deadline = performance.now() + budget;
     const timer = setTimeout(() => {
@@ -286,7 +288,7 @@ searchRoutes.get(
         ready: smartSearch.status().count > 0,
       });
     },
-    gemmaSearchEnabled() ? 5000 : smartReadBudget
+    () => (gemmaSearchEnabled() ? gemmaSearchBudgetMs : smartReadBudget)
   )
 );
 

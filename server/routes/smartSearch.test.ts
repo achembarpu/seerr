@@ -183,6 +183,23 @@ it('passes explicit filters and controls for inferred filters to local search', 
   });
 });
 
+it('allows time for a queued Gemma ranking', async () => {
+  const previous = process.env.SEERR_SMART_SEARCH_GEMMA;
+  process.env.SEERR_SMART_SEARCH_GEMMA = '1';
+  try {
+    const started = performance.now();
+    await request(app)
+      .get('/api/v1/search/smart')
+      .query({ query: 'quiet movies about friendship' })
+      .expect(200);
+    const deadline = search.mock.calls.at(-1)?.arguments[5];
+    assert.ok(typeof deadline === 'number' && deadline >= started + 30_000);
+  } finally {
+    if (previous === undefined) delete process.env.SEERR_SMART_SEARCH_GEMMA;
+    else process.env.SEERR_SMART_SEARCH_GEMMA = previous;
+  }
+});
+
 it('accepts Short films as an explicit type on Smart Search', async () => {
   await request(app)
     .get('/api/v1/search/smart')

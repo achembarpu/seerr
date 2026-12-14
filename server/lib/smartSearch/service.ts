@@ -29,6 +29,7 @@ import {
 import { EmbeddingEngine } from './engine';
 import { planGemmaSearch } from './gemmaPlan';
 import {
+  gemmaSearchBudgetMs,
   gemmaSearchEnabled,
   rankWithGemma,
   registerGemmaRankingPrefixes,
@@ -1545,13 +1546,14 @@ export class SmartSearchService {
           throw new Error('Local embedding model is unavailable');
         signal?.throwIfAborted();
         const vectors = await optional(
-          (stage) =>
+          (stage, milliseconds) =>
             this.engine.embed(
               [queryEmbeddingText(topic)],
-              stage ?? AbortSignal.timeout(3000),
-              3000
+              stage ?? AbortSignal.timeout(milliseconds),
+              milliseconds
             ),
           [],
+          gemma ? gemmaSearchBudgetMs : 3000,
           750
         );
         return vectors.map(quantize);
