@@ -34,9 +34,19 @@ type CatalogTagDocument = Pick<
   id: number;
   audience: number;
   quality: number;
+};
+type UnpackedTagDocument = CatalogTagDocument & {
   tagIds: Uint16Array;
   synopsis?: Int8Array;
   synopsisInverseNorm: number;
+};
+type PackedDocuments = {
+  metadata: CatalogTagDocument[];
+  tags: Uint16Array;
+  tagOffsets: Uint32Array;
+  synopses: Int8Array;
+  synopsisOffsets: Uint32Array;
+  synopsisScales: Float64Array;
 };
 
 type CatalogTagHit = Pick<
@@ -58,7 +68,7 @@ type CatalogLabel = {
 
 type Snapshot = {
   labels: Map<string, CatalogLabel>;
-  documents: CatalogTagDocument[];
+  documents: PackedDocuments;
   labelsById: CatalogLabel[];
   titleOrder: Uint32Array;
   genreAdjustments: Map<number, Float64Array>;
@@ -68,6 +78,9 @@ type StoredSnapshot = Pick<
   Snapshot,
   'labels' | 'documents' | 'genreAdjustments'
 >;
+type LegacySnapshot = Omit<StoredSnapshot, 'documents'> & {
+  documents: UnpackedTagDocument[];
+};
 
 export interface CatalogTagEvidence {
   strength: number;
@@ -82,7 +95,8 @@ export const directTagBoost = (similarity: number): number =>
 const vocabularySize = 20_000;
 const embedBatchSize = 16;
 const refreshInterval = 2 * 60 * 1000;
-const snapshotFormat = `tag-snapshot-1:${embeddingModel.hash}:${embeddingModel.retained}`;
+const snapshotFormat = `tag-snapshot-2:${embeddingModel.hash}:${embeddingModel.retained}`;
+const legacySnapshotFormat = `tag-snapshot-1:${embeddingModel.hash}:${embeddingModel.retained}`;
 
 type CatalogTitle = Pick<SmartDocument, 'source' | 'sourceId' | 'mediaType'>;
 
@@ -104,32 +118,69 @@ function titleOrder(documents: CatalogTagDocument[]): Uint32Array {
 }
 
 function tagsForTitle(snapshot: Snapshot, title: CatalogTitle) {
-  const { documents, titleOrder } = snapshot;
+  const { metadata, tags, tagOffsets } = snapshot.documents;
+  const { titleOrder } = snapshot;
   let low = 0;
   let high = titleOrder.length;
   while (low < high) {
     const middle = Math.floor((low + high) / 2);
-    if (compareTitle(documents[titleOrder[middle]], title) <= 0)
+    if (compareTitle(metadata[titleOrder[middle]], title) <= 0)
       low = middle + 1;
     else high = middle;
   }
-  const document = documents[titleOrder[low - 1]];
+  const row = titleOrder[low - 1];
+  const document = metadata[row];
   return document && compareTitle(document, title) === 0
-    ? document.tagIds
+    ? tags.subarray(tagOffsets[row], tagOffsets[row + 1])
     : undefined;
 }
 
+function packDocuments(rows: UnpackedTagDocument[]): PackedDocuments {
+  const tagOffsets = new Uint32Array(rows.length + 1);
+  const synopsisOffsets = new Uint32Array(rows.length + 1);
+  const synopsisScales = new Float64Array(rows.length);
+  for (const [i, row] of rows.entries()) {
+    tagOffsets[i + 1] = tagOffsets[i] + row.tagIds.length;
+    synopsisOffsets[i + 1] = synopsisOffsets[i] + (row.synopsis?.length ?? 0);
+    synopsisScales[i] = row.synopsis ? row.synopsisInverseNorm : NaN;
+  }
+  const tags = new Uint16Array(tagOffsets[rows.length]);
+  const synopses = new Int8Array(synopsisOffsets[rows.length]);
+  const metadata = rows.map(
+    ({ tagIds, synopsis, synopsisInverseNorm: _scale, ...document }, i) => {
+      tags.set(tagIds, tagOffsets[i]);
+      if (synopsis) synopses.set(synopsis, synopsisOffsets[i]);
+      return document;
+    }
+  );
+  return {
+    metadata,
+    tags,
+    tagOffsets,
+    synopses,
+    synopsisOffsets,
+    synopsisScales,
+  };
+}
+
 function restoreSnapshot(data: Buffer): Snapshot {
-  const { labels, documents, genreAdjustments } = deserialize(
-    data
-  ) as StoredSnapshot;
+  const { labels, documents, genreAdjustments } = deserialize(data) as
+    | StoredSnapshot
+    | LegacySnapshot;
+  const packed = Array.isArray(documents)
+    ? packDocuments(documents)
+    : documents;
   return {
     labels,
-    documents,
+    documents: packed,
     genreAdjustments,
     labelsById: [...labels.values()],
-    titleOrder: titleOrder(documents),
+    titleOrder: titleOrder(packed.metadata),
   };
+}
+
+function saveSnapshot({ labels, documents, genreAdjustments }: Snapshot) {
+  return serialize({ labels, documents, genreAdjustments });
 }
 
 const signed = (vector: Buffer) =>
@@ -160,11 +211,13 @@ function queryWeights(vector: Buffer): Float64Array {
 function fieldSimilarity(
   query: Float64Array,
   vector: Int8Array,
-  scale: number
+  scale: number,
+  start = 0,
+  length = vector.length
 ): number {
-  if (query.length !== vector.length) return 0;
+  if (query.length !== length) return 0;
   let dot = 0;
-  for (let i = 0; i < vector.length; i++) dot += query[i] * vector[i];
+  for (let i = 0; i < length; i++) dot += query[i] * vector[start + i];
   return dot * scale;
 }
 
@@ -183,9 +236,14 @@ function individualScores(
   return scores;
 }
 
-function bestTag(ids: Uint16Array, scores: Float64Array): number {
+function bestTag(
+  ids: Uint16Array,
+  scores: Float64Array,
+  start: number,
+  end: number
+): number {
   let best = 0;
-  for (const id of ids) best = Math.max(best, scores[id]);
+  for (let i = start; i < end; i++) best = Math.max(best, scores[ids[i]]);
   return best;
 }
 
@@ -232,6 +290,7 @@ export class CatalogTagIndex {
   private store?: SmartStore;
   private snapshot?: Snapshot;
   private revision?: string;
+  private snapshotFormat?: string;
   private nextRefreshAt = 0;
   private pending?: Promise<boolean>;
   private restoring?: Promise<boolean>;
@@ -250,7 +309,7 @@ export class CatalogTagIndex {
     if (this.snapshot) return Promise.resolve(false);
     if (this.restoring) return this.restoring;
     const restoring = store
-      .readCatalogTagSnapshot(snapshotFormat, signal)
+      .readCatalogTagSnapshot(snapshotFormat, signal, legacySnapshotFormat)
       .then((saved) => {
         signal.throwIfAborted();
         if (!saved || this.restoring !== restoring || this.snapshot)
@@ -259,6 +318,7 @@ export class CatalogTagIndex {
           this.snapshot = restoreSnapshot(saved.data);
           this.labelScores = new WeakMap();
           this.revision = saved.revision;
+          this.snapshotFormat = saved.format;
           return true;
         } catch {
           // A snapshot from an incompatible runtime can be rebuilt from the catalog.
@@ -278,6 +338,7 @@ export class CatalogTagIndex {
     this.snapshot = undefined;
     this.labelScores = new WeakMap();
     this.revision = undefined;
+    this.snapshotFormat = undefined;
     this.nextRefreshAt = 0;
     this.pending = undefined;
     this.restoring = undefined;
@@ -299,18 +360,28 @@ export class CatalogTagIndex {
         const revision = await store.catalogTagRevision(signal);
         if (this.pending !== pending) return false;
         if (this.revision === revision) {
-          upToDate = true;
+          if (this.snapshot && this.snapshotFormat === legacySnapshotFormat) {
+            upToDate = await store.publishCatalogTagSnapshot(
+              snapshotFormat,
+              revision,
+              saveSnapshot(this.snapshot),
+              signal
+            );
+            if (upToDate && !signal.aborted && this.pending === pending)
+              this.snapshotFormat = snapshotFormat;
+          } else {
+            upToDate = true;
+          }
           return restored;
         }
         const { rows, revision: source } = await store.catalogTagRows(signal);
         const snapshot = await this.build(store, rows, embed, signal);
         signal.throwIfAborted();
         if (this.pending !== pending) return false;
-        const { labels, documents, genreAdjustments } = snapshot;
         const published = await store.publishCatalogTagSnapshot(
           snapshotFormat,
           source,
-          serialize({ labels, documents, genreAdjustments }),
+          saveSnapshot(snapshot),
           signal
         );
         if (!published || signal.aborted || this.pending !== pending)
@@ -318,6 +389,7 @@ export class CatalogTagIndex {
         this.snapshot = snapshot;
         this.labelScores = new WeakMap();
         this.revision = source;
+        this.snapshotFormat = snapshotFormat;
         upToDate = true;
         return true;
       })
@@ -394,7 +466,7 @@ export class CatalogTagIndex {
           vector: labelVector(vector),
         });
     }
-    const documents: CatalogTagDocument[] = [];
+    const documents: UnpackedTagDocument[] = [];
     const genreAdjustments = new Map<number, Float64Array>();
     const labelsById = [...labels.values()];
     for (let i = 0; i < rows.length; i++) {
@@ -437,7 +509,7 @@ export class CatalogTagIndex {
     return {
       labels,
       labelsById,
-      documents,
+      documents: packDocuments(documents),
       titleOrder: titleOrder(documents),
       genreAdjustments,
     };
@@ -562,12 +634,20 @@ export class CatalogTagIndex {
     });
     const active = queries.filter(({ weights }) => weights !== undefined);
     if (!active.length) return targets.map(() => []);
-    for (let i = 0; i < snapshot.documents.length; i++) {
+    const {
+      metadata,
+      tags,
+      tagOffsets,
+      synopses,
+      synopsisOffsets,
+      synopsisScales,
+    } = snapshot.documents;
+    for (let i = 0; i < metadata.length; i++) {
       if (i % 4096 === 0) {
         signal?.throwIfAborted();
         await setImmediate();
       }
-      const document = snapshot.documents[i];
+      const document = metadata[i];
       if (!matchesFilters(document, filters)) continue;
       for (const { seed, weights, scores, ranked } of active) {
         if (
@@ -579,7 +659,12 @@ export class CatalogTagIndex {
                 document.mediaType === seed.mediaType)))
         )
           continue;
-        const relevanceScore = bestTag(document.tagIds, scores);
+        const relevanceScore = bestTag(
+          tags,
+          scores,
+          tagOffsets[i],
+          tagOffsets[i + 1]
+        );
         if (relevanceScore <= (seed ? 0 : 0.38)) continue;
         const overlap =
           seed?.genreIds.filter((genre) => document.genreIds.includes(genre))
@@ -591,11 +676,13 @@ export class CatalogTagIndex {
         // For search, combine evidence before truncating the tagged candidates.
         // A title can be strong in two fields without leading either field alone.
         const combined =
-          !seed && document.synopsis
+          !seed && !Number.isNaN(synopsisScales[i])
             ? fieldSimilarity(
                 weights,
-                document.synopsis,
-                document.synopsisInverseNorm
+                synopses,
+                synopsisScales[i],
+                synopsisOffsets[i],
+                synopsisOffsets[i + 1] - synopsisOffsets[i]
               ) + directTagBoost(relevanceScore)
             : relevanceScore;
         const score = combined + geometry + document.quality;
