@@ -1916,7 +1916,8 @@ export class SmartSearchService {
   async indexedTitleCards(
     type: SmartMediaType,
     ids: string[],
-    locale: string
+    locale: string,
+    signal?: AbortSignal
   ): Promise<SmartDocument[]> {
     if (
       !this.enabled() ||
@@ -1925,7 +1926,7 @@ export class SmartSearchService {
       !/^en(?:-us)?$/i.test(locale)
     )
       return [];
-    return this.store.findDocuments('tmdb', type, ids);
+    return this.store.findDocuments('tmdb', type, ids, signal);
   }
 
   private async seed(

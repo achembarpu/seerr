@@ -2641,12 +2641,14 @@ export class SmartStore {
   async findDocuments(
     source: string,
     type: SmartMediaType,
-    ids: string[]
+    ids: string[],
+    signal?: AbortSignal
   ): Promise<SmartDocument[]> {
     if (!ids.length) return [];
-    const rows = await this.all<{ document: string }>(
+    const rows = await this.readSearchRows<{ document: string }>(
       `SELECT document FROM smart_documents WHERE source = ? AND mediaType = ? AND sourceId IN (${ids.map(() => '?').join(',')})`,
-      [source, type, ...ids]
+      [source, type, ...ids],
+      signal
     );
     return rows.map(({ document }) => JSON.parse(document) as SmartDocument);
   }

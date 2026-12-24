@@ -1,4 +1,4 @@
-import TheMovieDb from '@server/api/themoviedb';
+import type TheMovieDb from '@server/api/themoviedb';
 import type {
   TmdbMovieResult,
   TmdbPersonResult,
@@ -20,10 +20,12 @@ interface SearchProvider {
     id,
     language,
     query,
+    tmdb,
   }: {
     id: string;
     language?: string;
     query?: string;
+    tmdb: TheMovieDb;
   }) => Promise<TmdbSearchMultiResponse>;
 }
 
@@ -37,9 +39,7 @@ export const findSearchProvider = (
 
 searchProviders.push({
   pattern: new RegExp(/(?<=tmdb:)\d+/),
-  search: async ({ id, language }) => {
-    const tmdb = new TheMovieDb();
-
+  search: async ({ id, language, tmdb }) => {
     const responses = await Promise.allSettled([
       tmdb
         .getMovieSearchDetails({ movieId: parseInt(id), language })
@@ -67,9 +67,7 @@ searchProviders.push({
 
 searchProviders.push({
   pattern: new RegExp(/(?<=imdb:)(tt|nm)\d+/),
-  search: async ({ id, language }) => {
-    const tmdb = new TheMovieDb();
-
+  search: async ({ id, language, tmdb }) => {
     const responses = await tmdb.getByExternalId({
       externalId: id,
       type: 'imdb',
@@ -105,9 +103,7 @@ searchProviders.push({
 
 searchProviders.push({
   pattern: new RegExp(/(?<=tvdb:)\d+/),
-  search: async ({ id, language }) => {
-    const tmdb = new TheMovieDb();
-
+  search: async ({ id, language, tmdb }) => {
     const responses = await tmdb.getByExternalId({
       externalId: parseInt(id),
       type: 'tvdb',
@@ -143,15 +139,17 @@ searchProviders.push({
 
 searchProviders.push({
   pattern: new RegExp(/(?<=year:)\d{4}/),
-  search: async ({ id: year, query }) => {
-    const tmdb = new TheMovieDb();
+  search: async ({ id: year, query, language, tmdb }) => {
+    const title = query?.replace(/year:\d{4}/i, '').trim() ?? '';
 
     const moviesPromise = tmdb.searchMovies({
-      query: query?.replace(new RegExp(/year:\d{4}/), '') ?? '',
+      query: title,
+      language,
       year: parseInt(year),
     });
     const tvShowsPromise = tmdb.searchTvShows({
-      query: query?.replace(new RegExp(/year:\d{4}/), '') ?? '',
+      query: title,
+      language,
       year: parseInt(year),
     });
 

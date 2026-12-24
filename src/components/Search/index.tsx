@@ -3,7 +3,7 @@ import Button from '@app/components/Common/Button';
 import Header from '@app/components/Common/Header';
 import ListView from '@app/components/Common/ListView';
 import PageTitle from '@app/components/Common/PageTitle';
-import useDiscover from '@app/hooks/useDiscover';
+import useDiscover, { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import { Permission, useUser } from '@app/hooks/useUser';
 import defineMessages from '@app/utils/defineMessages';
 import { ChevronDownIcon, ChevronUpIcon } from '@heroicons/react/24/outline';
@@ -111,18 +111,19 @@ const SearchResults = ({
       hideBlocklisted: false,
       hideRequested: false,
       initialSize: 1,
+      continueThroughHiddenPages: true,
     }
   );
   const suggestionKey =
     !directLookup && filters.type !== 'person' && Array.from(query).length >= 2
-      ? `/api/v1/search/suggestions?query=${encodeURIComponent(query)}`
+      ? `/api/v1/search/suggestions?query=${encodeURIExtraParams(query)}`
       : null;
   const latestSuggestion = useSearchResponse<{
     results: SearchItem[];
     incomplete?: boolean;
   }>(suggestionKey);
   const fuzzy = latestSuggestion?.data;
-  const fuzzyError = latestSuggestion?.error;
+  const unavailable = !!(error || latestSuggestion?.error || fuzzy?.incomplete);
   const fuzzyLoading = !!suggestionKey && !latestSuggestion;
   const canViewBlocklisted = hasPermission(
     [Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST],
@@ -166,12 +167,12 @@ const SearchResults = ({
           {intl.formatMessage(messages.matches)}
         </h3>
       </div>
-      {(error || fuzzyError || fuzzy?.incomplete) && (
+      {unavailable && (
         <Alert type="warning">
           {intl.formatMessage(messages.titleUnavailable)}
         </Alert>
       )}
-      {!shownTitles.length && !titlesLoading && (
+      {!shownTitles.length && !titlesLoading && !unavailable && (
         <p className="text-sm text-gray-400">
           {intl.formatMessage(messages.noTitleMatches)}
         </p>

@@ -238,27 +238,19 @@ class TheMovieDb extends ExternalAPI implements TvShowProvider {
     this.originalLanguage = originalLanguage;
   }
 
-  public searchMulti = async ({
-    query,
-    page = 1,
-    includeAdult = false,
-    language = this.locale,
-  }: SearchOptions): Promise<TmdbSearchMultiResponse> => {
-    try {
-      const data = await this.get<TmdbSearchMultiResponse>('/search/multi', {
-        params: { query, page, include_adult: includeAdult, language },
-      });
-
-      return data;
-    } catch {
-      return {
-        page: 1,
-        results: [],
-        total_pages: 1,
-        total_results: 0,
-      };
-    }
-  };
+  public searchMulti = (
+    {
+      query,
+      page = 1,
+      includeAdult = false,
+      language = this.locale,
+    }: SearchOptions,
+    signal?: AbortSignal
+  ): Promise<TmdbSearchMultiResponse> =>
+    this.get<TmdbSearchMultiResponse>('/search/multi', {
+      params: { query, page, include_adult: includeAdult, language },
+      signal,
+    });
 
   public searchMovies = async ({
     query,

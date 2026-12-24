@@ -315,6 +315,21 @@ describe('local title suggestions', () => {
       .expect(200);
     assert.equal(indexMock.mock.callCount(), calls);
   });
+
+  it('uses the year to filter fuzzy results and keeps it out of the index query', async () => {
+    const calls = indexMock.mock.callCount();
+    const response = await request(app)
+      .get('/search/suggestions')
+      .query({ query: 'mandla (2020)' })
+      .expect(200);
+    assert.deepEqual(response.body.results, []);
+    assert.equal(indexMock.mock.calls[calls].arguments[0], 'mandla');
+    const matching = await request(app)
+      .get('/search/suggestions')
+      .query({ query: 'mandla (2021)' })
+      .expect(200);
+    assert.equal(matching.body.results[0].id, 806067);
+  });
 });
 
 it('passes normal search and pagination directly to TMDB, including people', async () => {
@@ -344,15 +359,56 @@ it('passes normal search and pagination directly to TMDB, including people', asy
     assert.equal(response.body.page, 3);
     assert.equal(response.body.results[0].mediaType, 'person');
     assert.equal(get.mock.callCount(), 1);
-    assert.deepEqual(get.mock.calls[0].arguments[1], {
-      params: {
-        query: 'example',
-        page: 3,
-        include_adult: false,
-        language: 'ta',
-      },
+    const config = get.mock.calls[0].arguments[1] as {
+      params: unknown;
+      signal?: AbortSignal;
+    };
+    assert.deepEqual(config.params, {
+      query: 'example',
+      page: 3,
+      include_adult: false,
+      language: 'ta',
     });
+    assert.ok(config.signal);
   } finally {
     get.mock.restore();
   }
+});
+
+it('reports a provider error separately from zero matches', async (t) => {
+  t.mock.method(
+    TheMovieDb.prototype as unknown as { get: () => Promise<unknown> },
+    'get',
+    async () => {
+      throw new Error('provider is offline');
+    }
+  );
+  await request(app)
+    .get('/search')
+    .query({ query: 'example' })
+    .expect('Retry-After', '1')
+    .expect(503);
+});
+
+it('cancels the provider if regular title search stalls', async (t) => {
+  let upstreamSignal: AbortSignal | undefined;
+  t.mock.method(
+    TheMovieDb.prototype as unknown as {
+      get: (path: string, config: { signal: AbortSignal }) => Promise<unknown>;
+    },
+    'get',
+    async (_path: string, { signal }: { signal: AbortSignal }) => {
+      upstreamSignal = signal;
+      await new Promise<void>((resolve) =>
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      );
+      throw new Error('provider request cancelled');
+    }
+  );
+  await request(app)
+    .get('/search')
+    .query({ query: 'example' })
+    .timeout(5000)
+    .expect(503);
+  assert.equal(upstreamSignal?.aborted, true);
 });

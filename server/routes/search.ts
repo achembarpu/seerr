@@ -9,6 +9,7 @@ import type { User } from '@server/entity/User';
 import { Watchlist } from '@server/entity/Watchlist';
 import plexWatchHistory from '@server/lib/plexWatchHistory';
 import { findSearchProvider } from '@server/lib/search';
+import { splitTitleYear } from '@server/lib/searchIndex/ranking';
 import searchIndex from '@server/lib/searchIndex/service';
 import {
   explainMatch,
@@ -153,13 +154,28 @@ const titleCards = new LRUCache<string, MediaCard | false>({
 const pendingTitleCards = new Map<string, Promise<MediaCard | false>>();
 
 const titleCardBudget = 1800;
-const titleSearchBudget = 2300;
+const suggestionBudget = 2300;
+const titleSearchBudget = 3000;
 
 // Reserve time for Express to serialize and flush the response. Late work
 // must not write headers or start a new fallback after this budget expires.
 const smartReadBudget = 1900;
 
-const boundedSmartRead =
+const smartReadTimeout = (res: Response) =>
+  res
+    .set('Cache-Control', 'no-store')
+    .set('Retry-After', '1')
+    .status(503)
+    .json({ message: 'Smart discovery took too long. Try again.' });
+
+const titleSearchUnavailable = (res: Response) =>
+  res
+    .set('Cache-Control', 'no-store')
+    .set('Retry-After', '1')
+    .status(503)
+    .json({ results: [], message: 'Title search is temporarily unavailable.' });
+
+const boundedSearchRead =
   (
     read: (
       req: Request,
@@ -167,7 +183,8 @@ const boundedSmartRead =
       signal: AbortSignal,
       deadline: number
     ) => Promise<unknown>,
-    readBudget = () => smartReadBudget
+    readBudget = () => smartReadBudget,
+    onTimeout = smartReadTimeout
   ): RequestHandler =>
   async (req, res, next) => {
     const budget = readBudget();
@@ -175,13 +192,7 @@ const boundedSmartRead =
     const deadline = performance.now() + budget;
     const timer = setTimeout(() => {
       controller.abort();
-      if (!res.headersSent && !res.destroyed) {
-        res.set('Cache-Control', 'no-store');
-        res.set('Retry-After', '1');
-        res
-          .status(503)
-          .json({ message: 'Smart discovery took too long. Try again.' });
-      }
+      if (!res.headersSent && !res.destroyed) onTimeout(res);
     }, budget);
     const disconnect = () => {
       clearTimeout(timer);
@@ -220,7 +231,7 @@ searchRoutes.post('/smart/warmup', async (req, res) => {
 
 searchRoutes.get(
   '/smart',
-  boundedSmartRead(
+  boundedSearchRead(
     async (req, res, signal, deadline) => {
       const query =
         typeof req.query.query === 'string' ? req.query.query.trim() : '';
@@ -300,7 +311,7 @@ searchRoutes.get(
 
 searchRoutes.get(
   '/smart/recommendations',
-  boundedSmartRead(async (req, res, signal, deadline) => {
+  boundedSearchRead(async (req, res, signal, deadline) => {
     if (!req.user)
       return res.status(401).json({ message: 'User missing from request.' });
     res.set('Cache-Control', 'private, no-store');
@@ -546,7 +557,7 @@ searchRoutes.put('/smart/recommendations/feedback', async (req, res, next) => {
 
 searchRoutes.get(
   '/smart/similar',
-  boundedSmartRead(async (req, res, signal) => {
+  boundedSearchRead(async (req, res, signal) => {
     const type = req.query.mediaType as SmartMediaType;
     const { preview, page, size, offset, limit } = recommendationWindow(
       req.query
@@ -574,7 +585,12 @@ searchRoutes.get(
   })
 );
 
-searchRoutes.get('/suggestions', async (req, res) => {
+const suggestTitles = async (
+  req: Request,
+  res: Response,
+  signal: AbortSignal,
+  deadline: number
+) => {
   const query =
     typeof req.query.query === 'string' ? req.query.query.trim() : '';
   if (
@@ -583,25 +599,22 @@ searchRoutes.get('/suggestions', async (req, res) => {
     findSearchProvider(query.toLowerCase())
   )
     return res.status(200).json({ results: [] });
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  const unavailable = () =>
-    res
-      .status(503)
-      .json({ results: [], message: 'Local title search is unavailable.' });
-  const timer = setTimeout(() => {
-    abort();
-    if (!res.headersSent && !res.destroyed) unavailable();
-  }, titleSearchBudget);
-  const cardDeadline = performance.now() + titleCardBudget;
-  const cardsExpired = delay(titleCardBudget, undefined, {
-    signal: controller.signal,
-  }).catch(() => undefined);
-  res.once('close', abort);
+  const cardDeadline = deadline - (suggestionBudget - titleCardBudget);
+  const cardTimer = new AbortController();
+  const stopCardTimer = () => cardTimer.abort();
+  signal.addEventListener('abort', stopCardTimer, { once: true });
+  const cardsExpired = delay(
+    Math.max(0, cardDeadline - performance.now()),
+    undefined,
+    {
+      signal: cardTimer.signal,
+    }
+  ).catch(() => undefined);
   try {
-    const matches = await searchIndex.search(query, 40, controller.signal);
-    controller.signal.throwIfAborted();
-    const tmdb = new TheMovieDb({ timeout: titleSearchBudget });
+    const { title, year } = splitTitleYear(query);
+    const matches = await searchIndex.search(title, 40, signal);
+    signal.throwIfAborted();
+    const tmdb = new TheMovieDb({ timeout: suggestionBudget });
     const language = (req.query.language as string) ?? req.locale;
     const getIndexedCards = async (type: 'movie' | 'tv') => {
       const ids = matches
@@ -609,7 +622,7 @@ searchRoutes.get('/suggestions', async (req, res) => {
         .map((match) => match.sourceId);
       const indexed = ids.length
         ? await smartSearch
-            .indexedTitleCards(type, ids, language ?? 'en')
+            .indexedTitleCards(type, ids, language ?? 'en', cardTimer.signal)
             .catch(() => [])
         : [];
       return new Map(
@@ -635,7 +648,7 @@ searchRoutes.get('/suggestions', async (req, res) => {
       offset < matches.length && results.length < 15 && !incomplete;
       offset += 20
     ) {
-      controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       const batch = matches.slice(offset, offset + 20);
       const resolved = batch
         .map(async (match): Promise<MediaCard | false | undefined> => {
@@ -648,7 +661,7 @@ searchRoutes.get('/suggestions', async (req, res) => {
             source !== 'imdb'
               ? (await indexedCards[mediaType]).get(sourceId)
               : undefined;
-          controller.signal.throwIfAborted();
+          cardTimer.signal.throwIfAborted();
           // The indexed card is already current enough for search and needs no
           // per-title request. Don't cache it independently of the index.
           if (local) return local;
@@ -708,9 +721,12 @@ searchRoutes.get('/suggestions', async (req, res) => {
         // Even after the deadline, take cards that have already resolved.
         // Iterating the original list keeps their relative rank intact.
         const card = await Promise.race([result, cardsExpired]);
-        controller.signal.throwIfAborted();
+        signal.throwIfAborted();
         if (card === undefined) incomplete = true;
         if (!card) continue;
+        const date =
+          card.mediaType === 'movie' ? card.releaseDate : card.firstAirDate;
+        if (year && date?.slice(0, 4) !== year) continue;
         const key = `${card.mediaType}:${card.id}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -720,9 +736,9 @@ searchRoutes.get('/suggestions', async (req, res) => {
       }
     }
 
-    if (incomplete && !results.length) return unavailable();
+    if (incomplete && !results.length) return titleSearchUnavailable(res);
     const cards = await attachMediaInfo(results, req.user);
-    controller.signal.throwIfAborted();
+    signal.throwIfAborted();
     if (incomplete) res.set('Cache-Control', 'no-store');
     return res.status(200).json({
       ...(incomplete && { incomplete: true }),
@@ -732,70 +748,81 @@ searchRoutes.get('/suggestions', async (req, res) => {
       })),
     });
   } catch (error) {
-    if (controller.signal.aborted) return;
+    if (signal.aborted) return;
     logger.warn('Unable to retrieve local search suggestions', {
       label: 'Search',
       errorMessage: error instanceof Error ? error.message : String(error),
     });
-    return unavailable();
+    return titleSearchUnavailable(res);
   } finally {
-    clearTimeout(timer);
-    controller.abort();
-    res.off('close', abort);
+    signal.removeEventListener('abort', stopCardTimer);
+    stopCardTimer();
   }
-});
+};
 
-searchRoutes.get('/', async (req, res, next) => {
-  const queryString = req.query.query as string;
-  const searchProvider = findSearchProvider(queryString.toLowerCase());
-  let results: TmdbSearchMultiResponse;
+searchRoutes.get(
+  '/suggestions',
+  boundedSearchRead(
+    suggestTitles,
+    () => suggestionBudget,
+    titleSearchUnavailable
+  )
+);
 
-  try {
-    if (searchProvider) {
-      const [id] = queryString
-        .toLowerCase()
-        .match(searchProvider.pattern) as RegExpMatchArray;
-      results = await searchProvider.search({
-        id,
-        language: (req.query.language as string) ?? req.locale,
-        query: queryString,
-      });
-    } else {
-      const tmdb = new TheMovieDb();
-
-      results = await tmdb.searchMulti({
-        query: queryString,
-        page: Number(req.query.page) || 1,
-        language: (req.query.language as string) ?? req.locale,
-      });
-    }
-
-    const media = await Media.getRelatedMedia(
-      req.user,
-      results.results.map((result) => ({
-        tmdbId: result.id,
-        mediaType: result.media_type,
-      }))
-    );
-
-    return res.status(200).json({
-      page: results.page,
-      totalPages: results.total_pages,
-      totalResults: results.total_results,
-      results: mapSearchResults(results.results, media),
-    });
-  } catch (e) {
-    logger.debug('Something went wrong retrieving search results', {
-      label: 'API',
-      errorMessage: e.message,
-      query: req.query.query,
-    });
-    return next({
-      status: 500,
-      message: 'Unable to retrieve search results.',
-    });
-  }
-});
+searchRoutes.get(
+  '/',
+  boundedSearchRead(
+    async (req, res, signal) => {
+      const query = ((req.query.query as string | undefined) ?? '').trim();
+      if (!query)
+        return res
+          .status(200)
+          .json({ page: 1, totalPages: 1, totalResults: 0, results: [] });
+      const providerQuery = query.toLowerCase();
+      const searchProvider = findSearchProvider(providerQuery);
+      const tmdb = new TheMovieDb({ timeout: titleSearchBudget - 500 });
+      const language = (req.query.language as string) ?? req.locale;
+      try {
+        let results: TmdbSearchMultiResponse;
+        if (searchProvider) {
+          const [id] = providerQuery.match(
+            searchProvider.pattern
+          ) as RegExpMatchArray;
+          results = await searchProvider.search({ id, language, query, tmdb });
+        } else {
+          results = await tmdb.searchMulti(
+            { query, page: Number(req.query.page) || 1, language },
+            signal
+          );
+        }
+        signal.throwIfAborted();
+        const media = await Media.getRelatedMedia(
+          req.user,
+          results.results.map((result) => ({
+            tmdbId: result.id,
+            mediaType: result.media_type,
+          }))
+        );
+        signal.throwIfAborted();
+        return res.status(200).json({
+          page: results.page,
+          totalPages: results.total_pages,
+          totalResults: results.total_results,
+          results: mapSearchResults(results.results, media),
+        });
+      } catch (error) {
+        if (signal.aborted) return;
+        logger.debug('Unable to retrieve title search results', {
+          label: 'Search',
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        return titleSearchUnavailable(res);
+      }
+    },
+    () => titleSearchBudget,
+    titleSearchUnavailable
+  )
+);
 
 searchRoutes.get('/keyword', async (req, res, next) => {
   const tmdb = new TheMovieDb();
