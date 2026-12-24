@@ -129,3 +129,18 @@ it('puts a sequel beside the original for a misspelled title', () => {
     [original, sequel, other]
   );
 });
+
+it('uses a parenthesized release year to distinguish films with similar titles', () => {
+  const original = movie(557, 'Spider-Man', { releaseDate: '2002-05-03' });
+  const sequel = movie(558, 'Spider-Man 2', { releaseDate: '2004-06-30' });
+  const ranked = rankTitleResults(
+    'Spidr-Man (2002)',
+    [original],
+    [sequel, original],
+    filters
+  );
+  assert.deepEqual(
+    ranked.map(({ item }) => item),
+    [original]
+  );
+});

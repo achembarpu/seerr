@@ -1,6 +1,7 @@
 import {
   normalizeTitle,
   prepareTitleSimilarity,
+  splitTitleYear,
   titleSimilarity,
 } from '@server/lib/searchIndex/ranking';
 import type {
@@ -92,12 +93,22 @@ export const rankTitleResults = (
   approximate: SearchItem[],
   filters: SearchFilters
 ) => {
-  const normalized = normalizeTitle(query);
+  const { title, year } = splitTitleYear(query);
+  if (
+    year &&
+    ((filters.yearFrom && Number(year) < Number(filters.yearFrom)) ||
+      (filters.yearTo && Number(year) > Number(filters.yearTo)))
+  )
+    return [];
+  const normalized = normalizeTitle(title);
   const matchTitle = prepareTitleSimilarity(normalized);
+  const searchFilters = year
+    ? { ...filters, yearFrom: year, yearTo: year }
+    : filters;
   const entries = new Map<string, TitleMatch>();
   for (const source of [regular, approximate]) {
     source.forEach((item, position) => {
-      if (!matchesFilters(item, filters)) return;
+      if (!matchesFilters(item, searchFilters)) return;
       const key = resultKey(item);
       const existing = entries.get(key);
       const names = titleNames(item);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { it } from 'node:test';
 
 import ExternalAPI from '@server/api/externalapi';
+import TheMovieDb from '@server/api/themoviedb';
 import { findSearchProvider } from './search';
 
 it('uses lightweight localized metadata for direct TMDB searches', async (t) => {
@@ -36,7 +37,11 @@ it('uses lightweight localized metadata for direct TMDB searches', async (t) => 
 
   const provider = findSearchProvider('tmdb:42');
   assert.ok(provider);
-  const result = await provider.search({ id: '42', language: 'fr' });
+  const result = await provider.search({
+    id: '42',
+    language: 'fr',
+    tmdb: new TheMovieDb(),
+  });
   assert.deepEqual(
     result.results.map((item) => item.media_type),
     ['movie', 'tv', 'person']
@@ -63,7 +68,11 @@ it('keeps successful direct results when one title type is unavailable', async (
   );
   const provider = findSearchProvider('tmdb:42');
   assert.ok(provider);
-  const result = await provider.search({ id: '42', language: 'en' });
+  const result = await provider.search({
+    id: '42',
+    language: 'en',
+    tmdb: new TheMovieDb(),
+  });
   assert.deepEqual(
     result.results.map((item) => item.media_type),
     ['movie', 'person']

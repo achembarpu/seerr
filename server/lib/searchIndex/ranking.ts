@@ -9,6 +9,13 @@ export const normalizeTitle = (value: string): string =>
     .trim()
     .replace(/\s+/g, ' ');
 
+export const splitTitleYear = (query: string) => {
+  const suffix = /\s+\(((?:18[7-9]|19\d|20\d|21\d)\d)\)$/.exec(query);
+  return suffix
+    ? { title: query.slice(0, suffix.index), year: suffix[1] }
+    : { title: query };
+};
+
 // Apply accent folding only to Latin letters; marks in other scripts can
 // distinguish entirely different words. Collapse repeated letters for common
 // spelling/transliteration variants, but keep the exact spelling as a signal.
