@@ -115,10 +115,9 @@ const SmartSearchForm = () => {
     query && validYears
       ? `/api/v1/search/smart?${serializeSmartSearchParams(params)}`
       : null;
-  const response = useSearchResponse<SmartSearchResponse>(
-    descriptionKey,
-    attempt
-  );
+  const response = useSearchResponse<SmartSearchResponse>(descriptionKey, {
+    attempt,
+  });
   const data = response?.data;
   const waiting = data?.warming === true;
   const results = data && 'results' in data ? data : undefined;

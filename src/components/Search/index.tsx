@@ -121,7 +121,7 @@ const SearchResults = ({
   const latestSuggestion = useSearchResponse<{
     results: SearchItem[];
     incomplete?: boolean;
-  }>(suggestionKey);
+  }>(suggestionKey, { retryUnavailable: true });
   const fuzzy = latestSuggestion?.data;
   const unavailable = !!(error || latestSuggestion?.error || fuzzy?.incomplete);
   const fuzzyLoading = !!suggestionKey && !latestSuggestion;
