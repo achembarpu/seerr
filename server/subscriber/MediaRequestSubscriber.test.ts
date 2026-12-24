@@ -75,7 +75,7 @@ function fakeTmdbShow(
 
 let getTvShowImpl: () => Promise<TmdbTvDetails> = async () => fakeTmdbShow(1);
 
-Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
+Object.defineProperty(TheMovieDb.prototype, 'getTvRequestDetails', {
   set() {},
   get() {
     return async () => getTvShowImpl();

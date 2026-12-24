@@ -93,6 +93,7 @@ for (const anime of [false, true]) {
       tmdbId: tvId,
       mediaType: MediaType.TV,
       status: MediaStatus.PENDING,
+      seasons: [],
     });
     const entity = new MediaRequest({
       id: 1,
@@ -105,7 +106,10 @@ for (const anime of [false, true]) {
       seasons: [new SeasonRequest({ seasonNumber: 1 })],
     });
     const manager = {
-      getRepository: () => ({ findOne: async () => media }),
+      getRepository: () => ({
+        findOne: async () => media,
+        save: async (value: unknown) => value,
+      }),
     } as unknown as EntityManager;
     await new MediaRequestSubscriber().sendToSonarr(entity, manager);
     assert.equal(upstreamCalls, 1);

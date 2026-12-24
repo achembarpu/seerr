@@ -3,6 +3,8 @@ import { MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import OverrideRule from '@server/entity/OverrideRule';
 import { User } from '@server/entity/User';
+import type { RadarrSettings, SonarrSettings } from '@server/lib/settings';
+import { getSettings } from '@server/lib/settings';
 import { setupTestDb } from '@server/test/db';
 import express from 'express';
 import assert from 'node:assert/strict';
@@ -14,6 +16,17 @@ setupTestDb();
 
 for (const type of [MediaType.MOVIE, MediaType.TV]) {
   it(`evaluates ${type} advanced request rules from compact metadata`, async (t) => {
+    const settings = getSettings();
+    const previousRadarr = settings.radarr;
+    const previousSonarr = settings.sonarr;
+    const server = { id: 5, isDefault: true, is4k: false, tags: [] };
+    if (type === MediaType.MOVIE)
+      settings.radarr = [server as unknown as RadarrSettings];
+    else settings.sonarr = [server as unknown as SonarrSettings];
+    t.after(() => {
+      settings.radarr = previousRadarr;
+      settings.sonarr = previousSonarr;
+    });
     const admin = await getRepository(User).findOneByOrFail({ id: 1 });
     await getRepository(OverrideRule).save(
       new OverrideRule({

@@ -95,12 +95,12 @@ Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
   configurable: true,
 });
 Object.defineProperty(TheMovieDb.prototype, 'getTvRequestDetails', {
-  value: getTvShowImpl,
+  value: (args: { tvId: number; language?: string }) => getTvShowImpl(args),
   writable: true,
   configurable: true,
 });
 Object.defineProperty(TheMovieDb.prototype, 'getTvBasicDetails', {
-  value: getTvShowImpl,
+  value: (args: { tvId: number; language?: string }) => getTvShowImpl(args),
   writable: true,
   configurable: true,
 });

@@ -34,7 +34,7 @@ type ServiceDefaults = {
 };
 
 export function mediaKeywords(
-  tmdbMedia: TmdbMovieDetails | TmdbTvDetails
+  tmdbMedia: Pick<TmdbMovieDetails | TmdbTvDetails, 'keywords'>
 ): TmdbKeyword[] {
   return 'results' in tmdbMedia.keywords
     ? tmdbMedia.keywords.results
@@ -42,7 +42,7 @@ export function mediaKeywords(
 }
 
 export function isAnimeMedia(
-  tmdbMedia: TmdbMovieDetails | TmdbTvDetails
+  tmdbMedia: Pick<TmdbMovieDetails | TmdbTvDetails, 'keywords'>
 ): boolean {
   return mediaKeywords(tmdbMedia).some(
     (keyword) => keyword.id === ANIME_KEYWORD_ID

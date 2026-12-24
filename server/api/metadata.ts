@@ -44,7 +44,7 @@ export const getMetadataProvider = async (
 };
 
 export const getTvMetadataProvider = async (
-  tmdbTv: TmdbTvDetails
+  tmdbTv: Pick<TmdbTvDetails, 'keywords'>
 ): Promise<TvShowProvider> =>
   getMetadataProvider(
     tmdbTv.keywords.results.some((keyword) => keyword.id === ANIME_KEYWORD_ID)
@@ -53,7 +53,7 @@ export const getTvMetadataProvider = async (
   );
 
 export const getProviderSeasons = async (
-  tmdbTv: TmdbTvDetails
+  tmdbTv: Pick<TmdbTvDetails, 'id' | 'keywords' | 'seasons'>
 ): Promise<TmdbTvSeasonResult[]> => {
   const metadataProvider = await getTvMetadataProvider(tmdbTv);
 

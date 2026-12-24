@@ -19,7 +19,7 @@ import request from 'supertest';
 import authRoutes from './auth';
 import overrideRuleRoutes from './overrideRule';
 
-Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
+Object.defineProperty(TheMovieDb.prototype, 'getMovieRequestDetails', {
   get() {
     return async ({ movieId }: { movieId: number }) =>
       ({
