@@ -113,3 +113,19 @@ it('recognizes a typo in the main title when the catalog title has a subtitle', 
   const ranked = rankTitleResults('sweeny todd', [result], [], filters);
   assert.equal(ranked[0].item, result);
 });
+
+it('puts a sequel beside the original for a misspelled title', () => {
+  const original = movie(350, 'The Devil Wears Prada');
+  const sequel = movie(1314481, 'The Devil Wears Prada 2');
+  const other = movie(489689, 'Devi Sri Prasad');
+  const ranked = rankTitleResults(
+    'devli wears prada',
+    [original, other],
+    [other, sequel, original],
+    filters
+  );
+  assert.deepEqual(
+    ranked.map(({ item }) => item),
+    [original, sequel, other]
+  );
+});

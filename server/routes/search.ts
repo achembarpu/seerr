@@ -152,6 +152,9 @@ const titleCards = new LRUCache<string, MediaCard | false>({
 // previous text. Share in-flight requests without holding on to completed ones.
 const pendingTitleCards = new Map<string, Promise<MediaCard | false>>();
 
+const titleCardBudget = 1800;
+const titleSearchBudget = 2300;
+
 // Reserve time for Express to serialize and flush the response. Late work
 // must not write headers or start a new fallback after this budget expires.
 const smartReadBudget = 1900;
@@ -582,11 +585,23 @@ searchRoutes.get('/suggestions', async (req, res) => {
     return res.status(200).json({ results: [] });
   const controller = new AbortController();
   const abort = () => controller.abort();
+  const unavailable = () =>
+    res
+      .status(503)
+      .json({ results: [], message: 'Local title search is unavailable.' });
+  const timer = setTimeout(() => {
+    abort();
+    if (!res.headersSent && !res.destroyed) unavailable();
+  }, titleSearchBudget);
+  const cardDeadline = performance.now() + titleCardBudget;
+  const cardsExpired = delay(titleCardBudget, undefined, {
+    signal: controller.signal,
+  }).catch(() => undefined);
   res.once('close', abort);
   try {
     const matches = await searchIndex.search(query, 40, controller.signal);
     controller.signal.throwIfAborted();
-    const tmdb = new TheMovieDb();
+    const tmdb = new TheMovieDb({ timeout: titleSearchBudget });
     const language = (req.query.language as string) ?? req.locale;
     const getIndexedCards = async (type: 'movie' | 'tv') => {
       const ids = matches
@@ -612,17 +627,18 @@ searchRoutes.get('/suggestions', async (req, res) => {
     const results: MediaCard[] = [];
     const scores: number[] = [];
     const seen = new Set<string>();
+    let incomplete = false;
     // Most requests resolve in one wave. Keep scanning past invalid mappings
     // and duplicates, preserving fuzzy rank regardless of response order.
     for (
       let offset = 0;
-      offset < matches.length && results.length < 15;
+      offset < matches.length && results.length < 15 && !incomplete;
       offset += 20
     ) {
       controller.signal.throwIfAborted();
       const batch = matches.slice(offset, offset + 20);
       const resolved = batch
-        .map(async (match): Promise<MediaCard | false> => {
+        .map(async (match): Promise<MediaCard | false | undefined> => {
           const { source, mediaType, sourceId } = match;
           const id = `${mediaType}:${sourceId}`;
           const key = JSON.stringify([language, source, id]);
@@ -638,6 +654,7 @@ searchRoutes.get('/suggestions', async (req, res) => {
           if (local) return local;
           const pending = pendingTitleCards.get(key);
           if (pending) return pending;
+          if (performance.now() >= cardDeadline) return undefined;
           const lookup = (async (): Promise<MediaCard | false> => {
             let card: MediaCard | false;
             if (source === 'imdb') {
@@ -688,8 +705,11 @@ searchRoutes.get('/suggestions', async (req, res) => {
         })
         .map((lookup) => lookup.catch(() => false as const));
       for (const [index, result] of resolved.entries()) {
-        const card = await result;
+        // Even after the deadline, take cards that have already resolved.
+        // Iterating the original list keeps their relative rank intact.
+        const card = await Promise.race([result, cardsExpired]);
         controller.signal.throwIfAborted();
+        if (card === undefined) incomplete = true;
         if (!card) continue;
         const key = `${card.mediaType}:${card.id}`;
         if (seen.has(key)) continue;
@@ -700,9 +720,12 @@ searchRoutes.get('/suggestions', async (req, res) => {
       }
     }
 
+    if (incomplete && !results.length) return unavailable();
     const cards = await attachMediaInfo(results, req.user);
     controller.signal.throwIfAborted();
+    if (incomplete) res.set('Cache-Control', 'no-store');
     return res.status(200).json({
+      ...(incomplete && { incomplete: true }),
       results: cards.map((card, index) => ({
         ...card,
         matchScore: scores[index],
@@ -714,10 +737,9 @@ searchRoutes.get('/suggestions', async (req, res) => {
       label: 'Search',
       errorMessage: error instanceof Error ? error.message : String(error),
     });
-    return res
-      .status(503)
-      .json({ results: [], message: 'Local title search is unavailable.' });
+    return unavailable();
   } finally {
+    clearTimeout(timer);
     controller.abort();
     res.off('close', abort);
   }

@@ -69,7 +69,8 @@ export const prepareTitleSimilarity = (
   const foldedQuery = foldLatin(query);
   const collapsedQuery = collapseRepeatedLetters(foldedQuery);
   const queryLength = Array.from(foldedQuery).length;
-  const wordCount = foldedQuery.split(' ').length;
+  const queryWords = foldedQuery.split(' ');
+  const wordCount = queryWords.length;
   return (title: string): number => {
     if (!query || !title) return 0;
     if (query === title) return 1;
@@ -84,13 +85,27 @@ export const prepareTitleSimilarity = (
     let score = jaro(foldedQuery, foldedTitle).similarity;
     if (foldedTitle.includes(foldedQuery)) score = Math.max(score, 0.9);
     if (wordCount > 1 && foldedQuery.length >= 7) {
-      // A misspelling in the main title should still match a longer subtitle.
-      const words = foldedTitle.split(' ', wordCount + 1);
-      if (words.length > wordCount) {
-        const prefix = words.slice(0, wordCount).join(' ');
-        const prefixScore = jaro(foldedQuery, prefix).similarity;
-        if (prefixScore >= 0.94)
-          score = Math.max(score, Math.min(prefixScore, 0.99));
+      // Match a misspelled phrase even when an article or sequel number
+      // surrounds it. Prefer a title that ends with the matched phrase.
+      const words = foldedTitle.split(' ');
+      for (
+        let start = 0;
+        words.length > wordCount && start + wordCount <= words.length;
+        start++
+      ) {
+        const end = start + wordCount;
+        if (
+          start > 0 &&
+          words[start] !== queryWords[0] &&
+          words[end - 1] !== queryWords[wordCount - 1]
+        )
+          continue;
+        const phrase = words.slice(start, end).join(' ');
+        const phraseScore = jaro(foldedQuery, phrase).similarity;
+        if (phraseScore >= 0.94) {
+          const suffixPenalty = end < words.length ? 0.01 : 0;
+          score = Math.max(score, Math.min(phraseScore, 0.99) - suffixPenalty);
+        }
       }
     }
     // A one-word title was already compared above; comparing it to itself

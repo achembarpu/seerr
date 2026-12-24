@@ -237,6 +237,28 @@ describe('local title search index', () => {
     assert.equal(normalizeTitle('മാവീരൻ'), 'മാവീരൻ');
   });
 
+  it('ranks a title and its sequel together for a misspelled phrase', async () => {
+    await index.beginImport('tmdb-movie');
+    await index.writeBatch([
+      movie('350', 'The Devil Wears Prada', undefined, 1000),
+      movie('1314481', 'The Devil Wears Prada 2', undefined, 200),
+      movie('505327', 'Devil Wears a Suit', undefined, 200),
+      movie('489689', 'Devi Sri Prasad', undefined, 200),
+    ]);
+    await index.finishImport('v1');
+
+    const matches = await index.search('devli wears prada');
+    assert.deepEqual(
+      matches.slice(0, 2).map(({ sourceId }) => sourceId),
+      ['350', '1314481']
+    );
+    assert.ok(matches[1].score >= 0.94);
+    assert.equal(
+      (await index.search('devli wears prada 2'))[0]?.sourceId,
+      '1314481'
+    );
+  });
+
   it('keeps mixed-script candidates and updates short Unicode matches on import', async () => {
     await index.beginImport('imdb');
     await index.writeBatch([

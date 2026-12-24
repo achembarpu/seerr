@@ -250,6 +250,63 @@ describe('local title suggestions', () => {
       .expect(200);
     assert.equal(indexMock.mock.callCount(), calls + 1);
   });
+
+  it('returns ready matches when a higher-ranked card stalls', async () => {
+    let release!: () => void;
+    const stalled = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const original = TheMovieDb.prototype.getByExternalId;
+    const remote = mock.method(
+      TheMovieDb.prototype,
+      'getByExternalId',
+      async function (
+        this: TheMovieDb,
+        ...args: Parameters<TheMovieDb['getByExternalId']>
+      ) {
+        if (args[0].externalId === 'tt10687070') await stalled;
+        return original.apply(this, args);
+      }
+    );
+    try {
+      const response = await request(app)
+        .get('/search/suggestions')
+        .query({ query: 'mandla', language: 'es' })
+        .timeout(4000)
+        .expect(200);
+      assert.equal(response.body.incomplete, true);
+      assert.equal(response.body.results.length, 1);
+      assert.equal(response.body.results[0].id, 806067);
+      assert.equal(remote.mock.callCount(), 2);
+    } finally {
+      release();
+      await delay(0);
+      remote.mock.restore();
+    }
+  });
+
+  it('ends a stalled title index request with a retryable error', async () => {
+    let release!: () => void;
+    const stalled = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const indexCall = indexMock.mock.callCount();
+    indexMock.mock.mockImplementationOnce(async () => {
+      await stalled;
+      return [];
+    }, indexCall);
+    try {
+      await request(app)
+        .get('/search/suggestions')
+        .query({ query: 'stalled index' })
+        .timeout(4000)
+        .expect(503);
+      assert.equal(indexMock.mock.calls[indexCall].arguments[2]?.aborted, true);
+    } finally {
+      release();
+    }
+  });
+
   it('does not call the index for short input', async () => {
     const calls = indexMock.mock.callCount();
     await request(app)

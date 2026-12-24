@@ -117,9 +117,10 @@ const SearchResults = ({
     !directLookup && filters.type !== 'person' && Array.from(query).length >= 2
       ? `/api/v1/search/suggestions?query=${encodeURIComponent(query)}`
       : null;
-  const latestSuggestion = useSearchResponse<{ results: SearchItem[] }>(
-    suggestionKey
-  );
+  const latestSuggestion = useSearchResponse<{
+    results: SearchItem[];
+    incomplete?: boolean;
+  }>(suggestionKey);
   const fuzzy = latestSuggestion?.data;
   const fuzzyError = latestSuggestion?.error;
   const fuzzyLoading = !!suggestionKey && !latestSuggestion;
@@ -165,7 +166,7 @@ const SearchResults = ({
           {intl.formatMessage(messages.matches)}
         </h3>
       </div>
-      {(error || fuzzyError) && (
+      {(error || fuzzyError || fuzzy?.incomplete) && (
         <Alert type="warning">
           {intl.formatMessage(messages.titleUnavailable)}
         </Alert>
