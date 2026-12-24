@@ -5952,7 +5952,7 @@ paths:
   /search/suggestions:
     get:
       summary: Search local title suggestions
-      description: Returns possible movie and TV title matches from the optional local index.
+      description: Returns possible movie and TV title matches from the optional local index. Returns available matches if some cards take too long to resolve.
       tags:
         - search
       parameters:
@@ -5973,12 +5973,17 @@ paths:
               schema:
                 type: object
                 properties:
+                  incomplete:
+                    type: boolean
+                    description: Some potential matches could not be resolved before the deadline.
                   results:
                     type: array
                     items:
                       anyOf:
                         - $ref: '#/components/schemas/MovieResult'
                         - $ref: '#/components/schemas/TvResult'
+        '503':
+          description: Local title search could not return matches in time or was unavailable.
   /search/keyword:
     get:
       summary: Search for keywords
