@@ -27,6 +27,7 @@ import {
   tagEmbeddingText,
 } from './embeddingModel';
 import { EmbeddingEngine } from './engine';
+import { filmAffinityFilename, readFilmAffinity } from './filmAffinity';
 import { planGemmaSearch } from './gemmaPlan';
 import {
   gemmaSearchBudgetMs,
@@ -100,6 +101,7 @@ const similarPreviewNeighbors = 80;
 const similarMovieTagNeighbors = 120;
 const similarMovieAudienceNeighbors = 180;
 const similarMovieAudienceBudget = 350;
+const filmAffinityBudget = 250;
 const relatedFallbackTimeout = 850;
 const interactiveSeedTimeout = 700;
 const partialContentTtl = 30_000;
@@ -2215,6 +2217,17 @@ export class SmartSearchService {
     );
     const similarMovie =
       mode === 'similar' && type === 'movie' && filters.mediaType === 'movie';
+    const filmAffinity = similarMovie
+      ? withDeadline(
+          readFilmAffinity(
+            path.join(appDataPath(), filmAffinityFilename),
+            store,
+            seed.document,
+            AbortSignal.timeout(filmAffinityBudget)
+          ),
+          filmAffinityBudget
+        ).catch(() => [])
+      : [];
     const tagNeighbors = this.tagNeighbors(
       store,
       seed.document,
@@ -2276,13 +2289,14 @@ export class SmartSearchService {
         : [];
       return { remote, vectors };
     })();
-    const [indexedNeighbors, local, catalog, content, audience] =
+    const [indexedNeighbors, local, catalog, content, audience, affinity] =
       await Promise.all([
         neighborhood,
         localNeighbors,
         localLinks,
         localText,
         audienceNeighbors,
+        filmAffinity,
       ]);
     const wider = (indexedNeighbors ?? [])
       .slice(similarPreviewNeighbors)
@@ -2298,6 +2312,7 @@ export class SmartSearchService {
       keywords: content.keywords.filter(({ document }) => eligible(document)),
       tagNeighbors: (await tagNeighbors).filter(keep),
       audienceNeighbors: audience.filter(keep),
+      filmAffinity: (affinity ?? []).filter(keep),
     };
     const [vectors, related] = await Promise.all([
       this.candidateVectors(store, [pool]).catch(
@@ -2407,6 +2422,7 @@ export class SmartSearchService {
       keywords,
       tagNeighbors,
       audienceNeighbors,
+      filmAffinity,
       wider,
     } of pools) {
       for (const { document } of local) add(document);
@@ -2417,6 +2433,7 @@ export class SmartSearchService {
       for (const { document } of keywords ?? []) add(document);
       for (const { document } of tagNeighbors ?? []) add(document);
       for (const { document } of audienceNeighbors ?? []) add(document);
+      for (const { document } of filmAffinity ?? []) add(document);
     }
     await Promise.all(
       (['movie', 'tv'] as const).map(async (type) => {
@@ -2472,6 +2489,10 @@ export class SmartSearchService {
         document: copy(match.document),
       })),
       audienceNeighbors: pool.audienceNeighbors?.map((match) => ({
+        ...match,
+        document: copy(match.document),
+      })),
+      filmAffinity: pool.filmAffinity?.map((match) => ({
         ...match,
         document: copy(match.document),
       })),

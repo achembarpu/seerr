@@ -306,6 +306,34 @@ it('recovers a compatible story beyond the synopsis shortlist', () => {
   );
 });
 
+it('admits a related feature with public audience evidence and checks story and format', () => {
+  const seed = document('seed', { runtime: 105 });
+  const connected = document('connected', { runtime: 94 });
+  const unrelated = document('unrelated', { runtime: 107 });
+  const short = document('companion', { runtime: 7 });
+  const pool = {
+    seed: { document: seed, vector: quantize([1, 0]) },
+    recency: 1,
+    local: [],
+    remote: [],
+    filmAffinity: [
+      { document: connected, score: 0.72 },
+      { document: unrelated, score: 0.98 },
+      { document: short, score: 0.92 },
+    ],
+  };
+  const vectors = new Map([
+    ['movie:connected', quantize([0.38, 0.925])],
+    ['movie:unrelated', quantize([0.14, 0.99])],
+    ['movie:companion', quantize([0.94, 0.34])],
+  ]);
+  const ranked = rankRecommendationPools([pool], vectors, 12, [], 'similar');
+  assert.deepEqual(
+    ranked.map(({ document }) => document.sourceId),
+    ['connected']
+  );
+});
+
 it('calibrates 19 and 20 similar neighbors consistently', () => {
   const vector = quantize([1, 0]);
   const pool = (

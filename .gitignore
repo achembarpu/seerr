@@ -79,6 +79,7 @@ tsconfig.tsbuildinfo
 
 # Local search index
 config/search-index.sqlite3*
+config/smart-film-affinity.sqlite3*
 
 # Config Cache Directory
 config/cache

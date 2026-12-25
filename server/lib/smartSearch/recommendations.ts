@@ -134,6 +134,8 @@ export interface RecommendationPool {
   /** Neighbors retrieved by actual catalog tags with cosine in relevanceScore. */
   tagNeighbors?: SmartMatch[];
   audienceNeighbors?: SmartMatch[];
+  /** Cohort-adjusted public audience affinity, normalized to [0, 1]. */
+  filmAffinity?: SmartMatch[];
   lexical?: SmartMatch[];
   discoveryOnly?: boolean;
   wider?: SmartMatch[];
@@ -473,6 +475,7 @@ function scoreRecommendationPools(
         keywords = [],
         tagNeighbors = [],
         audienceNeighbors = [],
+        filmAffinity = [],
         discoveryOnly = false,
         wider = [],
       },
@@ -504,6 +507,9 @@ function scoreRecommendationPools(
           documentKey(match.document),
           { match, rank },
         ])
+      );
+      const affinityField = new Map(
+        filmAffinity.map((match) => [documentKey(match.document), match])
       );
       const tagRankConfidence = unit((tagNeighbors.length - 1) / 11);
       const extended = new Map(
@@ -577,6 +583,7 @@ function scoreRecommendationPools(
         ...extended.keys(),
         ...tagField.keys(),
         ...audienceField.keys(),
+        ...affinityField.keys(),
       ])) {
         const match = nearest.get(id);
         const extra = extended.get(id);
@@ -587,6 +594,7 @@ function scoreRecommendationPools(
         const tagHit = tagField.get(id);
         const tagMatch = tagHit?.match;
         const audienceHit = audienceField.get(id);
+        const filmHit = affinityField.get(id);
 
         const document =
           match?.document ??
@@ -596,6 +604,7 @@ function scoreRecommendationPools(
           theme?.document ??
           extra?.document ??
           audienceHit?.match.document ??
+          filmHit?.document ??
           tagMatch!.document;
         const title = normalizeTitle(document.title);
         const vector = vectors.get(id);
@@ -607,6 +616,18 @@ function scoreRecommendationPools(
           audienceHit?.match.score ??
           (similarity && vector ? similarity(vector) : undefined);
         const semantic = raw === undefined ? undefined : normalize(raw);
+        const fit = storyPrior?.(document) ?? 0;
+        const peerSupport =
+          mode === 'similar' &&
+          seedMovie &&
+          filmHit &&
+          document.mediaType === 'movie' &&
+          isShortFilm(document) === seedIsShort &&
+          fit >= -0.075 &&
+          semantic !== undefined &&
+          semantic >= 0.25
+            ? unit(filmHit.score)
+            : 0;
         const plot =
           seed &&
           topic &&
@@ -614,7 +635,6 @@ function scoreRecommendationPools(
           semantic >= Math.max(0.25, (neighborhood ?? 0.45) - 0.2)
             ? topic.score * plotSupport(seed.document, document, topic.score)
             : 0;
-        const fit = storyPrior?.(document) ?? 0;
         const threshold = Math.max(0.24, (neighborhood ?? 0.45) - 0.21);
         const tagSupport =
           theme && semantic !== undefined && semantic >= threshold
@@ -662,6 +682,7 @@ function scoreRecommendationPools(
           !tagSupport &&
           !tagBonus &&
           !audienceSupport &&
+          !peerSupport &&
           !extra
         )
           continue;
@@ -777,11 +798,11 @@ function scoreRecommendationPools(
           semantic < neighborhood - 0.02 &&
           !synopsisSupport &&
           !specificity;
-        const affinity =
+        const storyAffinity =
           (semantic === undefined ? 0.42 : semantic - offset) +
           fit +
           detail +
-          audienceSupport +
+          Math.max(audienceSupport, 0.28 * peerSupport) +
           publicAffinity -
           contextualOverlap -
           (comedyMismatch ? 0.04 * confidence : 0) -
@@ -790,6 +811,12 @@ function scoreRecommendationPools(
           isShortFilm(document) !== seedIsShort
             ? 0.15
             : 0);
+        // A corroborated audience link can surface a story that sat below
+        // the text shortlist. Its evidence is bounded against strong plots.
+        const affinity = Math.max(
+          storyAffinity,
+          peerSupport ? 0.43 + 0.29 * peerSupport + Math.min(0, fit) : 0
+        );
         const downside = mode === 'catalog' ? 0 : audienceDownside(document);
         if (
           mode !== 'catalog' &&
@@ -872,7 +899,11 @@ function scoreRecommendationPools(
         const methods: SmartMatch['methods'] = [];
         if (
           mode !== 'catalog' &&
-          (match || extra || audienceSupport || (agrees && vector))
+          (match ||
+            extra ||
+            audienceSupport ||
+            peerSupport ||
+            (agrees && vector))
         )
           methods.push('semantic');
         if (plot) methods.push('lexical');
@@ -902,6 +933,7 @@ function scoreRecommendationPools(
               !plot &&
               !tagSupport &&
               !audienceSupport &&
+              !peerSupport &&
               !tagBonus),
           match: {
             document:

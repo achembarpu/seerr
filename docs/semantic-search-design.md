@@ -109,6 +109,29 @@ The December 25, 2026 comparison replayed both versions of the similarity servic
 
 Carousel hits rose from 3 to 5, top-five hits rose from 0 to 3, and mean reciprocal rank rose from 0.049 to 0.128, with absent picks scoring zero. Ten additional films served as checks on familiar matches. The Pianist stayed first for Schindler's List, the two immediate sequels still led The Fellowship of the Ring, and My Neighbor Totoro moved from second to first for Spirited Away. These are spot checks. The ten exact pairs were used during tuning, so their metrics measure progress on this benchmark.
 
+### Public audience affinity for films
+
+Movie More Like This can read `smart-film-affinity.sqlite3` from the configuration directory. The offline builder uses movie pairs rated by the same people and compares that overlap against people who used MovieLens during the same periods. It uses higher-than-usual ratings as additional evidence, discounts unusually prolific raters, and shrinks pairs with few shared viewers toward zero. It writes up to 220 film neighbors per source title with aggregate scores. The sidecar contains film IDs and titles. Requests send no viewing history to MovieLens.
+
+Seerr checks the movie's title and release year against the catalog and requires a compatible synopsis and viewing format before using the pair score. Audience affinity can bring a different kind of film into the candidate pool while the existing story and tag matches continue to compete. When a film has no entry in the sidecar, Seerr uses the existing catalog ranking. The MovieLens 32M snapshot contains ratings through October 2023, so newer films use that catalog ranking until there is newer pair data. [MovieLens 32M data and usage terms](https://grouplens.org/datasets/movielens/32m/) · [Harper and Konstan, 2015](https://doi.org/10.1145/2827872)
+
+For permitted research use, download the official MovieLens 32M ZIP and run the builder below. It publishes the completed file with an atomic rename. Use the same configuration directory as the Smart Search index. Cached lists pick up the file when they expire.
+
+```sh
+OPENBLAS_NUM_THREADS=3 uv run --python 3.14 --with 'numpy==2.5.5' --with 'scipy==1.18.1' \
+  scripts/build-movie-affinity.py /path/to/ml-32m.zip config/smart-film-affinity.sqlite3
+```
+
+The December 25 full sidecar contains 23,316 source films and 5,129,520 scored pairs. The file passed SQLite's integrity check. Both versions ran against the same captured catalog data. Add `--extended` and `--validation` to the benchmark command to reproduce the additional pair sets on an instance under test.
+
+| Benchmark | Carousel before | Carousel with affinity | Full list before | Full list with affinity |
+| --- | ---: | ---: | ---: | ---: |
+| Original post, 10 picks | 5 | 6 | 5 | 9 |
+| Comparison set, 32 picks | 6 | 16 | 15 | 25 |
+| Final validation, 16 picks | 4 | 4 | 6 | 9 |
+
+Shoplifters entered the carousel at #4. La Haine, Solaris and A Serious Man became discoverable in the full list at #16, #61 and #72. Good Time moved from #4 to #1 and Purple Noon moved from #2 to #4. The Novice was absent. The final validation pairs were selected after fixing the ranking parameters and were held out of tuning.
+
 The local store keeps a bounded set of exact title neighborhoods across restarts. It stores catalog result IDs and scores without user IDs. Each read checks the catalog revision and re-scores changed rows before returning a result. When the change history cannot prove the saved list remains correct, the store runs a full exact scan. Cached and incremental neighbor reads can run alongside an unrelated full scan.
 
 Recommendation retrieval reuses a small pool of SQLite readers. Discover looks up its seeds in one query, and the keyword shortlist reads full cards only after verifying exact topics. Plot retrieval reads the existing ranked shortlist before looking up documents by row ID. When a per-title Related request needs the provider, it fetches the provider and local matches at the same time. Browse requests rank the current page plus one result to check whether another page exists.
