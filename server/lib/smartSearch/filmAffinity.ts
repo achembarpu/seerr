@@ -41,7 +41,8 @@ export async function readFilmAffinity(
   filename: string,
   store: Pick<SmartStore, 'findDocuments'>,
   seed: SmartDocument,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  limit = maxNeighbors
 ): Promise<SmartMatch[]> {
   if (seed.source !== 'tmdb' || seed.mediaType !== 'movie') return [];
   const id = Number(seed.sourceId);
@@ -77,7 +78,7 @@ export async function readFilmAffinity(
     const best = neighbors.readFloatLE(4);
     if (!Number.isFinite(best) || best <= 0) return [];
     const candidates = new Map<number, number>();
-    for (let rank = 0; rank < count; rank++) {
+    for (let rank = 0; rank < Math.min(count, limit); rank++) {
       const offset = rank * recordBytes;
       const target = neighbors.readUInt32LE(offset);
       const affinity = neighbors.readFloatLE(offset + 4);

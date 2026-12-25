@@ -30,6 +30,9 @@ export interface RecommendationSeed {
   recordedAt?: number;
 }
 
+export const isPersonalRecommendation = (basis: RecommendationSeed['basis']) =>
+  basis === 'feedback' || basis === 'history';
+
 export const recommendationKey = (type: SmartMediaType, id: string) =>
   `${type}:${id}`;
 
@@ -134,8 +137,8 @@ export interface RecommendationPool {
   /** Neighbors retrieved by actual catalog tags with cosine in relevanceScore. */
   tagNeighbors?: SmartMatch[];
   audienceNeighbors?: SmartMatch[];
-  /** Cohort-adjusted public audience affinity, normalized to [0, 1]. */
-  filmAffinity?: SmartMatch[];
+  /** Public audience affinity, normalized to [0, 1]. */
+  audienceAffinity?: SmartMatch[];
   lexical?: SmartMatch[];
   discoveryOnly?: boolean;
   wider?: SmartMatch[];
@@ -422,7 +425,8 @@ function alignCosine(
 
 function recommendationCalibration(
   pools: RecommendationPool[],
-  mode: RecommendationMode
+  mode: RecommendationMode,
+  personal: boolean
 ) {
   const modelVectors = pools.some(
     ({ seed }) => seed?.vector.length === embeddingModel.retained
@@ -435,7 +439,8 @@ function recommendationCalibration(
       : identity,
     tag:
       modelVectors && titleRelated ? alignCosine(tagCosines, true) : identity,
-    qualityWeight: modelVectors && mode === 'discover' ? 1.8 : 1,
+    qualityWeight:
+      modelVectors && mode === 'discover' ? (personal ? 1.25 : 1.8) : 1,
   };
 }
 
@@ -475,7 +480,7 @@ function scoreRecommendationPools(
         keywords = [],
         tagNeighbors = [],
         audienceNeighbors = [],
-        filmAffinity = [],
+        audienceAffinity = [],
         discoveryOnly = false,
         wider = [],
       },
@@ -509,7 +514,7 @@ function scoreRecommendationPools(
         ])
       );
       const affinityField = new Map(
-        filmAffinity.map((match) => [documentKey(match.document), match])
+        audienceAffinity.map((match) => [documentKey(match.document), match])
       );
       const tagRankConfidence = unit((tagNeighbors.length - 1) / 11);
       const extended = new Map(
@@ -536,6 +541,29 @@ function scoreRecommendationPools(
           ? seed.document
           : undefined;
       const seedIsShort = seedMovie && isShortFilm(seedMovie);
+      const personalAffinity =
+        mode === 'discover' &&
+        !discoveryOnly &&
+        isPersonalRecommendation(basis);
+      const affinitySeed =
+        mode === 'similar' || personalAffinity ? seed?.document : undefined;
+      const affinityIsSeries = affinitySeed?.mediaType === 'tv';
+      const affinityIsShort =
+        affinitySeed?.mediaType === 'movie' && isShortFilm(affinitySeed);
+      const affinityWeight = affinityIsSeries
+        ? personalAffinity
+          ? 0.1
+          : 0.13
+        : personalAffinity
+          ? 0.19
+          : 0.28;
+      const affinityFloorWeight = affinityIsSeries
+        ? personalAffinity
+          ? 0.14
+          : 0.17
+        : personalAffinity
+          ? 0.21
+          : 0.29;
       const seedTitle = titleWords(normalizeTitle(seed?.document.title ?? ''));
       const seedTitleLength = seedTitle.trim().length;
       const exactSeedTitle = titleKey(seedTitle);
@@ -594,7 +622,7 @@ function scoreRecommendationPools(
         const tagHit = tagField.get(id);
         const tagMatch = tagHit?.match;
         const audienceHit = audienceField.get(id);
-        const filmHit = affinityField.get(id);
+        const affinityHit = affinityField.get(id);
 
         const document =
           match?.document ??
@@ -604,7 +632,7 @@ function scoreRecommendationPools(
           theme?.document ??
           extra?.document ??
           audienceHit?.match.document ??
-          filmHit?.document ??
+          affinityHit?.document ??
           tagMatch!.document;
         const title = normalizeTitle(document.title);
         const vector = vectors.get(id);
@@ -618,15 +646,14 @@ function scoreRecommendationPools(
         const semantic = raw === undefined ? undefined : normalize(raw);
         const fit = storyPrior?.(document) ?? 0;
         const peerSupport =
-          mode === 'similar' &&
-          seedMovie &&
-          filmHit &&
-          document.mediaType === 'movie' &&
-          isShortFilm(document) === seedIsShort &&
+          affinitySeed &&
+          affinityHit &&
+          document.mediaType === affinitySeed.mediaType &&
+          (affinityIsSeries || isShortFilm(document) === affinityIsShort) &&
           fit >= -0.075 &&
           semantic !== undefined &&
           semantic >= 0.25
-            ? unit(filmHit.score)
+            ? unit(affinityHit.score)
             : 0;
         const plot =
           seed &&
@@ -802,7 +829,7 @@ function scoreRecommendationPools(
           (semantic === undefined ? 0.42 : semantic - offset) +
           fit +
           detail +
-          Math.max(audienceSupport, 0.28 * peerSupport) +
+          Math.max(audienceSupport, affinityWeight * peerSupport) +
           publicAffinity -
           contextualOverlap -
           (comedyMismatch ? 0.04 * confidence : 0) -
@@ -815,7 +842,9 @@ function scoreRecommendationPools(
         // the text shortlist. Its evidence is bounded against strong plots.
         const affinity = Math.max(
           storyAffinity,
-          peerSupport ? 0.43 + 0.29 * peerSupport + Math.min(0, fit) : 0
+          peerSupport
+            ? 0.43 + affinityFloorWeight * peerSupport + Math.min(0, fit)
+            : 0
         );
         const downside = mode === 'catalog' ? 0 : audienceDownside(document);
         if (
@@ -989,7 +1018,13 @@ export function createRecommendationRanker(
   dismissed: readonly Buffer[] = [],
   mode: RecommendationMode = 'discover'
 ) {
-  const calibration = recommendationCalibration(pools, mode);
+  const personal =
+    mode === 'discover' &&
+    pools.some(
+      ({ basis, discoveryOnly }) =>
+        !discoveryOnly && isPersonalRecommendation(basis)
+    );
+  const calibration = recommendationCalibration(pools, mode, personal);
   const candidates = scoreRecommendationPools(
     pools,
     vectors,
@@ -1014,6 +1049,9 @@ export function createRecommendationRanker(
   const groupCoverage = new Map<number, number>();
   const facetCoverage = new Map<string, number>();
   const maxFacetWeight = Math.max(1, ...facetWeights.values());
+  const interestBonus = personal ? 0.14 : 0.092;
+  const repeatedInterestPenalty = personal ? 0.032 : 0.018;
+  const repeatedInterestLimit = personal ? 6 : 4;
   const selected: SmartMatch[] = [];
   const selectedFamilies = new Set<string>();
   const selectedTitles = new Set<string>();
@@ -1042,8 +1080,10 @@ export function createRecommendationRanker(
           const covered = groupCoverage.get(group) ?? 0;
           const coverageBonus =
             mode === 'discover'
-              ? (0.092 * (groupWeights.get(group) ?? 0.45)) / (1 + covered) -
-                0.018 * Math.min(4, covered)
+              ? (interestBonus * (groupWeights.get(group) ?? 0.45)) /
+                  (1 + covered) -
+                repeatedInterestPenalty *
+                  Math.min(repeatedInterestLimit, covered)
               : 0;
           const score =
             evidence.match.score +

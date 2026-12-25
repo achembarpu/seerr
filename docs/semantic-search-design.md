@@ -132,6 +132,21 @@ The December 25 full sidecar contains 23,316 source films and 5,129,520 scored p
 
 Shoplifters entered the carousel at #4. La Haine, Solaris and A Serious Man became discoverable in the full list at #16, #61 and #72. Good Time moved from #4 to #1 and Purple Noon moved from #2 to #4. The Novice was absent. The final validation pairs were selected after fixing the ranking parameters and were held out of tuning.
 
+### TV More Like This and personalized Discover benchmark
+
+The December 25, 2026 replay compared the normal recommendation service at `204c0e16` with the updated implementation. Both versions used the same public candidate data captured read-only from the 1,281,463-title catalog. TV used 22 seed series with two manually labelled matches each. Discover used ten synthetic profiles with two or three interests and two seeds per interest. The profiles mixed viewing and explicit positive feedback, with overlapping recency across interests. [Exact fixtures and ranks](benchmarks/tv-discover-2026-12-25.json)
+
+| Benchmark | Picks | Top 5 before → after | Carousel before → after | Full list before → after |
+| --- | ---: | ---: | ---: | ---: |
+| TV development | 28 | 3 → 6 | 7 → 7 | 15 → 16 |
+| TV validation | 16 | 2 → 3 | 3 → 3 | 6 → 7 |
+| Discover development | 39 | 4 → 5 | 6 → 10 | 11 → 18 |
+| Discover validation | 24 | 3 → 4 | 4 → 5 | 11 → 10 |
+
+TV now uses overlap between public recommendation lists already in Seerr's cache. At least two shared recommendations or shared source lists corroborate an indirect link, with less credit for highly connected series. Seerr checks synopsis and format fit and gives this evidence a smaller weight than movie audience affinity. Cyberpunk: Edgerunners moved from #19 to #3 for Arcane. The Bureau moved from #9 to #4 for Slow Horses. Feel Good fell from #11 to #17 for Fleabag.
+
+Personalized Discover now gives the first pick from an uncovered interest more weight and reduces the weight of repeatedly serving the same interest. It uses local audience affinity for at most five of the strongest personal seeds, whether the seed came from viewing or explicit positive feedback. Across the ten profiles, the largest interest in each shelf occupied an average of 7.7 of 12 slots before and 7.0 after. An interest had at least one labelled carousel match in 8 of 21 instances before and 10 after. Both versions excluded profile seeds and kept the carousel as the prefix of the paginated list.
+
 The local store keeps a bounded set of exact title neighborhoods across restarts. It stores catalog result IDs and scores without user IDs. Each read checks the catalog revision and re-scores changed rows before returning a result. When the change history cannot prove the saved list remains correct, the store runs a full exact scan. Cached and incremental neighbor reads can run alongside an unrelated full scan.
 
 Recommendation retrieval reuses a small pool of SQLite readers. Discover looks up its seeds in one query, and the keyword shortlist reads full cards only after verifying exact topics. Plot retrieval reads the existing ranked shortlist before looking up documents by row ID. When a per-title Related request needs the provider, it fetches the provider and local matches at the same time. Browse requests rank the current page plus one result to check whether another page exists.

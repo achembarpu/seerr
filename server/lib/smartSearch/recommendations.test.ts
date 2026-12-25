@@ -316,7 +316,7 @@ it('admits a related feature with public audience evidence and checks story and 
     recency: 1,
     local: [],
     remote: [],
-    filmAffinity: [
+    audienceAffinity: [
       { document: connected, score: 0.72 },
       { document: unrelated, score: 0.98 },
       { document: short, score: 0.92 },
@@ -332,6 +332,33 @@ it('admits a related feature with public audience evidence and checks story and 
     ranked.map(({ document }) => document.sourceId),
     ['connected']
   );
+});
+
+it('uses audience affinity from a viewer’s TV history without using it for discovery-only seeds', () => {
+  const seed = document('seed', { mediaType: 'tv' });
+  const related = document('related', { mediaType: 'tv' });
+  const pool = {
+    seed: { document: seed, vector: quantize([1, 0]) },
+    recency: 1,
+    local: [],
+    remote: [],
+    audienceAffinity: [{ document: related, score: 0.9 }],
+  };
+  const vectors = new Map([['tv:related', quantize([0.38, 0.925])]]);
+  const rank = (basis: 'history' | 'requests', discoveryOnly = false) =>
+    rankRecommendationPools(
+      [{ ...pool, basis, discoveryOnly }],
+      vectors,
+      12,
+      [],
+      'discover'
+    );
+  assert.deepEqual(
+    rank('history').map(({ document }) => document.sourceId),
+    ['related']
+  );
+  assert.deepEqual(rank('history', true), []);
+  assert.deepEqual(rank('requests'), []);
 });
 
 it('calibrates 19 and 20 similar neighbors consistently', () => {

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   readCatalogRecommendations,
   readCatalogRecommendationsForTitles,
+  readSeriesAffinity,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
 import { SmartStore } from './store';
@@ -79,6 +80,33 @@ test('loads linked documents for several seeds once without changing their ranki
     new Set(find.mock.calls[0].arguments[2]).size,
     find.mock.calls[0].arguments[2].length
   );
+});
+
+test('finds series corroborated by public lists in either direction', async (t) => {
+  const store = new SmartStore(':memory:');
+  t.after(() => store.close());
+  await store.initialize();
+  await add(
+    store,
+    ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10'].map((id) =>
+      document(id, { mediaType: 'tv' })
+    )
+  );
+  const refreshedAt = Date.now();
+  const list = (ids: string[]) => JSON.stringify({ refreshedAt, ids });
+  await store.setStates({
+    'catalogRecommendations:tmdb:tv:1': list(['4', '5', '6']),
+    'catalogRecommendations:tmdb:tv:2': list(['4', '5']),
+    'catalogRecommendations:tmdb:tv:3': list(['4']),
+    'catalogRecommendations:tmdb:tv:7': list(['1', '8', '9']),
+    'catalogRecommendations:tmdb:tv:10': list(['1', '8']),
+  });
+  const matches = await readSeriesAffinity(store, 'tmdb', '1');
+  assert.deepEqual(
+    new Set(matches.map(({ document }) => document.sourceId)),
+    new Set(['2', '8'])
+  );
+  assert.ok(matches[0].score >= matches[1].score);
 });
 
 test('refreshes only public catalog seeds and resolves cached links in provider order', async (t) => {
