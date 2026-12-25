@@ -1,5 +1,7 @@
 import Media from '@server/entity/Media';
-import smartSearch from '@server/lib/smartSearch/service';
+import smartSearch, {
+  SimilarTitlesTimeout,
+} from '@server/lib/smartSearch/service';
 import type { SmartMatch } from '@server/lib/smartSearch/store';
 import express from 'express';
 import * as OpenApiValidator from 'express-openapi-validator';
@@ -240,6 +242,19 @@ it('serves a valid paginated response for similar-title sliders', async () => {
   assert.equal(similar.mock.calls[0].arguments[1], '12');
   assert.equal(similar.mock.calls[0].arguments[2]?.yearFrom, 2000);
   assert.equal(similar.mock.calls[0].arguments[2]?.minRating, 7);
+  assert.ok((similar.mock.calls[0].arguments[4]?.deadline ?? 0) > 0);
+});
+
+it('keeps the retryable response when no similar-title evidence is ready', async () => {
+  similar.mock.mockImplementationOnce(async () => {
+    throw new SimilarTitlesTimeout('Similar-title evidence took too long');
+  });
+  const response = await request(app)
+    .get('/api/v1/search/smart/similar')
+    .query({ id: 12, mediaType: 'tv', preview: true })
+    .expect(503);
+  assert.equal(response.headers['retry-after'], '1');
+  assert.equal(response.headers['cache-control'], 'no-store');
 });
 
 it('reports readiness after the index opens during a search', async () => {
