@@ -2011,6 +2011,62 @@ it('shares one indexed plan across consecutive More Like This shelf and browse r
   assert.deepEqual(preview, browse.slice(0, 12));
 });
 
+it('keeps corroborated TV matches when the public lists load slowly', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const seed = {
+    ...document,
+    mediaType: 'tv' as const,
+    sourceId: '1',
+    title: 'The Informant',
+  };
+  const nearby = { ...seed, sourceId: '2', title: 'Undercover' };
+  const peer = { ...seed, sourceId: '3', title: 'The Witness' };
+  await store.upsertBatch(
+    [seed, nearby, peer].map((document) => ({
+      document,
+      vector: quantize([1, 0]),
+    }))
+  );
+  const list = JSON.stringify({ refreshedAt: Date.now(), ids: ['40', '50'] });
+  await store.setStates({
+    'catalogRecommendations:tmdb:tv:1': list,
+    'catalogRecommendations:tmdb:tv:3': list,
+  });
+  const readLists = store.catalogRecommendationLists.bind(store);
+  const lists = t.mock.method(
+    store,
+    'catalogRecommendationLists',
+    async (prefix: string, refreshedAfter: number) => {
+      await delay(300);
+      return readLists(prefix, refreshedAfter);
+    }
+  );
+  const titles = t.mock.method(store, 'findDocuments');
+  t.mock.method(store, 'searchNeighbors', async () => [
+    [{ document: nearby, score: 0.6 }],
+  ]);
+  t.mock.method(store, 'searchRelatedPlots', async () => []);
+  t.mock.method(store, 'searchRelatedKeywords', async () => []);
+  const service = new SmartSearchService(() => true, undefined, {
+    id: 'tmdb',
+    fetchOne: async () => undefined,
+    fetchPage: async () => ({ documents: [], totalPages: 0 }),
+  });
+  (service as unknown as { store: SmartStore }).store = store;
+  t.after(() => service.close());
+
+  const preview = await service.similar('tv', seed.sourceId, {}, 'en', {
+    limit: 1,
+  });
+  const browse = await service.similar('tv', seed.sourceId, {}, 'en');
+
+  assert.ok(browse.some(({ document }) => document.sourceId === peer.sourceId));
+  assert.deepEqual(preview, browse.slice(0, 1));
+  assert.equal(lists.mock.callCount(), 1);
+  assert.equal(titles.mock.callCount(), 1);
+});
+
 it('returns ready personalized evidence when a cold scan would exhaust the route budget', async (t) => {
   const store = new SmartStore(':memory:');
   await store.initialize();
