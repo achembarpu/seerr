@@ -4,6 +4,7 @@ import {
   readCatalogRecommendations,
   readCatalogRecommendationsForTitles,
   readSeriesAffinity,
+  readSeriesRecommendations,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
 import { SmartStore } from './store';
@@ -107,6 +108,13 @@ test('finds series corroborated by public lists in either direction', async (t) 
     new Set(['2', '8'])
   );
   assert.ok(matches[0].score >= matches[1].score);
+  const catalog = await readCatalogRecommendations(store, 'tmdb', 'tv', '1');
+  const find = t.mock.method(store, 'findDocuments');
+  const combined = await readSeriesRecommendations(store, 'tmdb', '1');
+  assert.deepEqual(combined, { catalog, affinity: matches });
+  assert.equal(find.mock.callCount(), 1);
+  const ids = find.mock.calls[0].arguments[2];
+  assert.equal(new Set(ids).size, ids.length);
 });
 
 test('refreshes only public catalog seeds and resolves cached links in provider order', async (t) => {

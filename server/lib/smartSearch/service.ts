@@ -11,6 +11,7 @@ import {
   readCatalogRecommendations,
   readCatalogRecommendationsForTitles,
   readSeriesAffinity,
+  readSeriesRecommendations,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
 import {
@@ -2232,19 +2233,25 @@ export class SmartSearchService {
         ([matches]) => matches,
         () => undefined
       );
-    const localLinks = readCatalogRecommendations(
-      store,
-      this.source.id,
-      type,
-      id
+    // Both TV signals depend on the same graph read. Resolve them together so
+    // a slow graph does not selectively drop the corroborating evidence.
+    const series =
+      mode === 'similar' && type === 'tv' && filters.mediaType === 'tv'
+        ? readSeriesRecommendations(store, this.source.id, id).catch(() => null)
+        : undefined;
+    const localLinks = (
+      series
+        ? series.then((result) => result?.catalog ?? [])
+        : readCatalogRecommendations(store, this.source.id, type, id)
     ).then(
       (matches) => matches.filter(({ document }) => eligible(document)),
       () => []
     );
     const similarMovie =
       mode === 'similar' && type === 'movie' && filters.mediaType === 'movie';
-    const audienceAffinity =
-      mode === 'similar' && filters.mediaType === type
+    const audienceAffinity = series
+      ? series.then((result) => result?.affinity ?? [])
+      : similarMovie
         ? this.audienceAffinityCandidates(store, seed.document)
         : [];
     const tagNeighbors = this.tagNeighbors(
@@ -2351,7 +2358,8 @@ export class SmartSearchService {
     return {
       take: rank,
       complete: !!indexedNeighbors,
-      contentComplete: content.complete && hydrated.complete,
+      contentComplete:
+        content.complete && hydrated.complete && (await series) !== null,
     };
   }
 

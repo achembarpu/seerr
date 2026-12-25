@@ -135,6 +135,18 @@ const rankedCatalogTargets = (graph: Graph, id: string) => {
   );
 };
 
+function catalogMatches(
+  ranked: ReturnType<typeof rankedCatalogTargets>,
+  byId: ReadonlyMap<string, SmartDocument>
+): CatalogRecommendation[] {
+  return ranked
+    .flatMap(({ target, strength, direct, reverse }) => {
+      const document = byId.get(target);
+      return document ? [{ document, strength, direct, reverse }] : [];
+    })
+    .slice(0, 36);
+}
+
 /** Private activity never populates the graph. Expand only locally cached public links. */
 export async function readCatalogRecommendationsForTitles(
   store: SmartStore,
@@ -152,14 +164,7 @@ export async function readCatalogRecommendationsForTitles(
     ? await store.findDocuments(source, mediaType, targets)
     : [];
   const byId = new Map(docs.map((doc) => [doc.sourceId, doc]));
-  return ranked.map((list) =>
-    list
-      .flatMap(({ target, strength, direct, reverse }) => {
-        const document = byId.get(target);
-        return document ? [{ document, strength, direct, reverse }] : [];
-      })
-      .slice(0, 36)
-  );
+  return ranked.map((list) => catalogMatches(list, byId));
 }
 
 export async function readCatalogRecommendations(
@@ -173,18 +178,11 @@ export async function readCatalogRecommendations(
   )[0];
 }
 
-/** Recover series with several public recommendations in common. */
-export async function readSeriesAffinity(
-  store: SmartStore,
-  source: string,
+function rankedSeriesTargets(
+  { incoming, outgoing }: Graph,
   id: string,
-  limit = 60,
-  signal?: AbortSignal
-): Promise<SmartMatch[]> {
-  const { incoming, outgoing } = await readGraph(
-    store,
-    typePrefix(source, 'tv')
-  );
+  limit = 60
+) {
   const coListed = new Map<string, number[]>();
   const sharedTargets = new Map<string, number[]>();
   const record = (
@@ -218,7 +216,7 @@ export async function readSeriesAffinity(
           .sort((a, b) => b - a)
           .slice(0, 6)
           .reduce((sum, score) => sum + score, 0);
-  const ranked = [...new Set([...coListed.keys(), ...sharedTargets.keys()])]
+  return [...new Set([...coListed.keys(), ...sharedTargets.keys()])]
     .map((target) => {
       const overlap =
         combined(coListed.get(target)) /
@@ -235,14 +233,12 @@ export async function readSeriesAffinity(
     .filter(({ weight }) => weight > 0)
     .sort((a, b) => b.weight - a.weight || a.id.localeCompare(b.id))
     .slice(0, limit);
-  if (!ranked.length) return [];
-  const documents = await store.findDocuments(
-    source,
-    'tv',
-    ranked.map((row) => row.id),
-    signal
-  );
-  const byId = new Map(documents.map((doc) => [doc.sourceId, doc]));
+}
+
+function seriesMatches(
+  ranked: ReturnType<typeof rankedSeriesTargets>,
+  byId: ReadonlyMap<string, SmartDocument>
+): SmartMatch[] {
   return ranked.flatMap(({ id, weight }, rank) => {
     const document = byId.get(id);
     return document
@@ -255,6 +251,52 @@ export async function readSeriesAffinity(
         ]
       : [];
   });
+}
+
+/** Recover series with several public recommendations in common. */
+export async function readSeriesAffinity(
+  store: SmartStore,
+  source: string,
+  id: string,
+  limit?: number,
+  signal?: AbortSignal
+): Promise<SmartMatch[]> {
+  const graph = await readGraph(store, typePrefix(source, 'tv'));
+  const ranked = rankedSeriesTargets(graph, id, limit);
+  if (!ranked.length) return [];
+  const documents = await store.findDocuments(
+    source,
+    'tv',
+    ranked.map((row) => row.id),
+    signal
+  );
+  return seriesMatches(
+    ranked,
+    new Map(documents.map((doc) => [doc.sourceId, doc]))
+  );
+}
+
+/** More Like This needs both kinds of evidence from the same public TV graph. */
+export async function readSeriesRecommendations(
+  store: SmartStore,
+  source: string,
+  id: string
+): Promise<{ catalog: CatalogRecommendation[]; affinity: SmartMatch[] }> {
+  const graph = await readGraph(store, typePrefix(source, 'tv'));
+  const catalog = rankedCatalogTargets(graph, id);
+  const affinity = rankedSeriesTargets(graph, id);
+  const ids = [
+    ...new Set([
+      ...catalog.map(({ target }) => target),
+      ...affinity.map(({ id }) => id),
+    ]),
+  ];
+  const docs = ids.length ? await store.findDocuments(source, 'tv', ids) : [];
+  const byId = new Map(docs.map((doc) => [doc.sourceId, doc]));
+  return {
+    catalog: catalogMatches(catalog, byId),
+    affinity: seriesMatches(affinity, byId),
+  };
 }
 
 /** Select work exclusively from the public catalog's own audience counts. */
