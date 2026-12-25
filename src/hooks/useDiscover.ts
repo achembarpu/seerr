@@ -5,6 +5,7 @@ import { MediaStatus } from '@server/constants/media';
 import { useEffect, useMemo, useRef } from 'react';
 import { useIntl } from 'react-intl';
 import useSWRInfinite from 'swr/infinite';
+import { usePageCountRestoration } from './useScrollRestoration';
 import useSettings from './useSettings';
 import { Permission, useUser } from './useUser';
 
@@ -112,6 +113,8 @@ const useDiscover = <
       !!data &&
       size > data.length &&
       (data[data.length - 1]?.totalPages ?? 0) > data.length);
+
+  usePageCountRestoration(size, setSize, isLoadingMore);
 
   const shouldHideAvailable =
     settings.currentSettings.hideAvailable && hideAvailable;

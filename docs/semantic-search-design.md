@@ -86,6 +86,67 @@ The diversity pass applies maximal marginal relevance and uses a soft preference
 
 Recommended and More Like This carousels share the first twelve results with their browse grids. The grids ask for one page at a time with a one-result lookahead, up to 90 results. Short-lived ranking plans continue each list in order. The movie and TV title APIs use the local hybrid ranking when an indexed seed produces a ranked list, with provider pagination as a fallback.
 
+Movie More Like This reads a wider set of semantic tag matches and gives more credit to ratings when the candidate also has thematic evidence. It can run a second, bounded synopsis scan restricted to films with substantial audience evidence. The main scan still admits lesser-known films. Candidates from the second scan need a compatible story, and their rank bonus is smaller when they already appeared in the main shortlist or lack corroborating story evidence.
+
+### More Like This benchmark
+
+Set `SEERR_URL` and `SEERR_API_KEY` for the instance under test and run `node scripts/benchmark-more-like-this.mjs`. It checks the carousel against up to three browse pages and counts hits by exact TMDB identity. Her uses its 2013 release year and Solaris uses the 1972 film. [Source pairs](https://x.com/bubebarrywhyte3/status/2131836199346078013)
+
+The December 25, 2026 comparison replayed both versions of the similarity service against the same candidate data from a read-only 1,281,463-title catalog. The baseline, `08de4aa9`, reproduced the live ranks for all ten pairs. A dash means the pick was absent from the returned list.
+
+| Seed | Expected film | Baseline | Updated |
+| --- | --- | ---: | ---: |
+| Parasite | Shoplifters | — | — |
+| Fight Club | La Haine | — | — |
+| Lost in Translation | In the Mood for Love | — | 9 |
+| Whiplash | The Novice | — | — |
+| The Talented Mr. Ripley | Purple Noon | 7 | 2 |
+| Her | Eternal Sunshine of the Spotless Mind | 14 | 6 |
+| The Favourite | Barry Lyndon | 9 | 4 |
+| The Banshees of Inisherin | A Serious Man | — | — |
+| Uncut Gems | Good Time | 6 | 4 |
+| Blade Runner 2049 | Solaris (1972) | — | — |
+
+Carousel hits rose from 3 to 5, top-five hits rose from 0 to 3, and mean reciprocal rank rose from 0.049 to 0.128, with absent picks scoring zero. Ten additional films served as checks on familiar matches. The Pianist stayed first for Schindler's List, the two immediate sequels still led The Fellowship of the Ring, and My Neighbor Totoro moved from second to first for Spirited Away. These are spot checks. The ten exact pairs were used during tuning, so their metrics measure progress on this benchmark.
+
+### Public audience affinity for films
+
+Movie More Like This can read `smart-film-affinity.sqlite3` from the configuration directory. The offline builder uses movie pairs rated by the same people and compares that overlap against people who used MovieLens during the same periods. It uses higher-than-usual ratings as additional evidence, discounts unusually prolific raters, and shrinks pairs with few shared viewers toward zero. It writes up to 220 film neighbors per source title with aggregate scores. The sidecar contains film IDs and titles. Requests send no viewing history to MovieLens.
+
+Seerr checks the movie's title and release year against the catalog and requires a compatible synopsis and viewing format before using the pair score. Audience affinity can bring a different kind of film into the candidate pool while the existing story and tag matches continue to compete. When a film has no entry in the sidecar, Seerr uses the existing catalog ranking. The MovieLens 32M snapshot contains ratings through October 2023, so newer films use that catalog ranking until there is newer pair data. [MovieLens 32M data and usage terms](https://grouplens.org/datasets/movielens/32m/) · [Harper and Konstan, 2015](https://doi.org/10.1145/2827872)
+
+For permitted research use, download the official MovieLens 32M ZIP and run the builder below. It publishes the completed file with an atomic rename. Use the same configuration directory as the Smart Search index. Cached lists pick up the file when they expire.
+
+```sh
+OPENBLAS_NUM_THREADS=3 uv run --python 3.14 --with 'numpy==2.5.5' --with 'scipy==1.18.1' \
+  scripts/build-movie-affinity.py /path/to/ml-32m.zip config/smart-film-affinity.sqlite3
+```
+
+The December 25 full sidecar contains 23,316 source films and 5,129,520 scored pairs. The file passed SQLite's integrity check. Both versions ran against the same captured catalog data. Add `--extended` and `--validation` to the benchmark command to reproduce the additional pair sets on an instance under test.
+
+| Benchmark | Carousel before | Carousel with affinity | Full list before | Full list with affinity |
+| --- | ---: | ---: | ---: | ---: |
+| Original post, 10 picks | 5 | 6 | 5 | 9 |
+| Comparison set, 32 picks | 6 | 16 | 15 | 25 |
+| Final validation, 16 picks | 4 | 4 | 6 | 9 |
+
+Shoplifters entered the carousel at #4. La Haine, Solaris and A Serious Man became discoverable in the full list at #16, #61 and #72. Good Time moved from #4 to #1 and Purple Noon moved from #2 to #4. The Novice was absent. The final validation pairs were selected after fixing the ranking parameters and were held out of tuning.
+
+### TV More Like This and personalized Discover benchmark
+
+The December 25, 2026 replay compared the normal recommendation service at `204c0e16` with the updated implementation. Both versions used the same public candidate data captured read-only from the 1,281,463-title catalog. TV used 22 seed series with two manually labelled matches each. Discover used ten synthetic profiles with two or three interests and two seeds per interest. The profiles mixed viewing and explicit positive feedback, with overlapping recency across interests. [Exact fixtures and ranks](benchmarks/tv-discover-2026-12-25.json)
+
+| Benchmark | Picks | Top 5 before → after | Carousel before → after | Full list before → after |
+| --- | ---: | ---: | ---: | ---: |
+| TV development | 28 | 3 → 6 | 7 → 7 | 15 → 16 |
+| TV validation | 16 | 2 → 3 | 3 → 3 | 6 → 7 |
+| Discover development | 39 | 4 → 5 | 6 → 10 | 11 → 18 |
+| Discover validation | 24 | 3 → 4 | 4 → 5 | 11 → 10 |
+
+TV now uses overlap between public recommendation lists already in Seerr's cache. At least two shared recommendations or shared source lists corroborate an indirect link, with less credit for highly connected series. Seerr checks synopsis and format fit and gives this evidence a smaller weight than movie audience affinity. Cyberpunk: Edgerunners moved from #19 to #3 for Arcane. The Bureau moved from #9 to #4 for Slow Horses. Feel Good fell from #11 to #17 for Fleabag.
+
+Personalized Discover now gives the first pick from an uncovered interest more weight and reduces the weight of repeatedly serving the same interest. It uses local audience affinity for at most five of the strongest personal seeds, whether the seed came from viewing or explicit positive feedback. Across the ten profiles, the largest interest in each shelf occupied an average of 7.7 of 12 slots before and 7.0 after. An interest had at least one labelled carousel match in 8 of 21 instances before and 10 after. Both versions excluded profile seeds and kept the carousel as the prefix of the paginated list.
+
 The local store keeps a bounded set of exact title neighborhoods across restarts. It stores catalog result IDs and scores without user IDs. Each read checks the catalog revision and re-scores changed rows before returning a result. When the change history cannot prove the saved list remains correct, the store runs a full exact scan. Cached and incremental neighbor reads can run alongside an unrelated full scan.
 
 Recommendation retrieval reuses a small pool of SQLite readers. Discover looks up its seeds in one query, and the keyword shortlist reads full cards only after verifying exact topics. Plot retrieval reads the existing ranked shortlist before looking up documents by row ID. When a per-title Related request needs the provider, it fetches the provider and local matches at the same time. Browse requests rank the current page plus one result to check whether another page exists.

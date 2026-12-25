@@ -10,6 +10,7 @@ import { CatalogDecisions } from './catalogDecisions';
 import {
   readCatalogRecommendations,
   readCatalogRecommendationsForTitles,
+  readSeriesAffinity,
   refreshCatalogRecommendations,
 } from './catalogRecommendations';
 import {
@@ -27,6 +28,7 @@ import {
   tagEmbeddingText,
 } from './embeddingModel';
 import { EmbeddingEngine } from './engine';
+import { filmAffinityFilename, readFilmAffinity } from './filmAffinity';
 import { planGemmaSearch } from './gemmaPlan';
 import {
   gemmaSearchBudgetMs,
@@ -40,6 +42,7 @@ import {
   catalogRelevance,
   createRecommendationRanker,
   extendedRecommendationNeighbors,
+  isPersonalRecommendation,
   recommendationKey,
   recommendationLimit,
   recommendationSeedLookback,
@@ -97,6 +100,11 @@ const changeFetchConcurrency = 4;
 const changeFetchInterval = 250;
 const searchShortlistSize = 30;
 const similarPreviewNeighbors = 80;
+const similarMovieTagNeighbors = 120;
+const similarMovieAudienceNeighbors = 180;
+const similarMovieAudienceBudget = 350;
+const audienceAffinityBudget = 250;
+const personalizedAffinitySeeds = 5;
 const relatedFallbackTimeout = 850;
 const interactiveSeedTimeout = 700;
 const partialContentTtl = 30_000;
@@ -2131,6 +2139,29 @@ export class SmartSearchService {
     );
   }
 
+  private async audienceAffinityCandidates(
+    store: SmartStore,
+    seed: SmartDocument,
+    limit?: number
+  ): Promise<SmartMatch[]> {
+    const signal = AbortSignal.timeout(audienceAffinityBudget);
+    const lookup =
+      seed.mediaType === 'movie'
+        ? readFilmAffinity(
+            path.join(appDataPath(), filmAffinityFilename),
+            store,
+            seed,
+            signal,
+            limit
+          )
+        : readSeriesAffinity(store, seed.source, seed.sourceId, limit, signal);
+    return (
+      (await withDeadline(lookup, audienceAffinityBudget).catch(
+        () => undefined
+      )) ?? []
+    );
+  }
+
   private async prepareSimilar(
     type: SmartMediaType,
     id: string,
@@ -2210,7 +2241,43 @@ export class SmartSearchService {
       (matches) => matches.filter(({ document }) => eligible(document)),
       () => []
     );
-    const tagNeighbors = this.tagNeighbors(store, seed.document, filters);
+    const similarMovie =
+      mode === 'similar' && type === 'movie' && filters.mediaType === 'movie';
+    const audienceAffinity =
+      mode === 'similar' && filters.mediaType === type
+        ? this.audienceAffinityCandidates(store, seed.document)
+        : [];
+    const tagNeighbors = this.tagNeighbors(
+      store,
+      seed.document,
+      filters,
+      similarMovie ? similarMovieTagNeighbors : undefined
+    );
+    // Popularity can narrow a second scan without narrowing the main pool.
+    // Start it after the main scan so optional work cannot hold that scan up.
+    const audienceNeighbors = similarMovie
+      ? neighborhood
+          .then((matches) => {
+            if (!matches?.length) return [];
+            this.runtimeController.signal.throwIfAborted();
+            const signal = AbortSignal.timeout(similarMovieAudienceBudget);
+            return this.runDenseScan(
+              () =>
+                store.searchAudienceNeighbors(
+                  seed.vector,
+                  {
+                    ...filters,
+                    minVotes: Math.max(450, filters.minVotes ?? 0),
+                    minRating: Math.max(6.3, filters.minRating ?? 0),
+                  },
+                  similarMovieAudienceNeighbors,
+                  signal
+                ),
+              signal
+            );
+          })
+          .catch(() => [])
+      : [];
     const localText = this.findRelatedContent(store, seed.document, filters);
     const keep = ({ document }: SmartMatch) => eligible(document);
     const localNeighbors = neighborhood.then((matches) =>
@@ -2241,12 +2308,15 @@ export class SmartSearchService {
         : [];
       return { remote, vectors };
     })();
-    const [indexedNeighbors, local, catalog, content] = await Promise.all([
-      neighborhood,
-      localNeighbors,
-      localLinks,
-      localText,
-    ]);
+    const [indexedNeighbors, local, catalog, content, audience, affinity] =
+      await Promise.all([
+        neighborhood,
+        localNeighbors,
+        localLinks,
+        localText,
+        audienceNeighbors,
+        audienceAffinity,
+      ]);
     const wider = (indexedNeighbors ?? [])
       .slice(similarPreviewNeighbors)
       .filter(keep);
@@ -2260,6 +2330,8 @@ export class SmartSearchService {
       lexical: content.lexical.filter(({ document }) => eligible(document)),
       keywords: content.keywords.filter(({ document }) => eligible(document)),
       tagNeighbors: (await tagNeighbors).filter(keep),
+      audienceNeighbors: audience.filter(keep),
+      audienceAffinity: affinity.filter(keep),
     };
     const [vectors, related] = await Promise.all([
       this.candidateVectors(store, [pool]).catch(
@@ -2286,12 +2358,13 @@ export class SmartSearchService {
   private async tagNeighbors(
     store: SmartStore,
     seed: SmartDocument,
-    filters: SmartFilters
+    filters: SmartFilters,
+    limit = 64
   ): Promise<SmartMatch[]> {
     await this.restoringTags;
     return (
       this.tagIndex
-        ?.search(store, { seed }, filters, 64, this.runtimeController.signal)
+        ?.search(store, { seed }, filters, limit, this.runtimeController.signal)
         .catch(() => []) ?? []
     );
   }
@@ -2367,6 +2440,8 @@ export class SmartSearchService {
       lexical,
       keywords,
       tagNeighbors,
+      audienceNeighbors,
+      audienceAffinity,
       wider,
     } of pools) {
       for (const { document } of local) add(document);
@@ -2376,6 +2451,8 @@ export class SmartSearchService {
       for (const { document } of lexical ?? []) add(document);
       for (const { document } of keywords ?? []) add(document);
       for (const { document } of tagNeighbors ?? []) add(document);
+      for (const { document } of audienceNeighbors ?? []) add(document);
+      for (const { document } of audienceAffinity ?? []) add(document);
     }
     await Promise.all(
       (['movie', 'tv'] as const).map(async (type) => {
@@ -2427,6 +2504,14 @@ export class SmartSearchService {
         document: copy(match.document),
       })),
       tagNeighbors: pool.tagNeighbors?.map((match) => ({
+        ...match,
+        document: copy(match.document),
+      })),
+      audienceNeighbors: pool.audienceNeighbors?.map((match) => ({
+        ...match,
+        document: copy(match.document),
+      })),
+      audienceAffinity: pool.audienceAffinity?.map((match) => ({
         ...match,
         document: copy(match.document),
       })),
@@ -2653,23 +2738,41 @@ export class SmartSearchService {
           )
         : undefined;
     const supplements = Promise.all(
-      sources.map(async ({ type, id, indexed }) => {
-        const [links, content, newTags] = await Promise.all([
-          catalog[type],
-          indexed
-            ? availableBy(
-                this.findRelatedContent(store, indexed.document, filters),
-                { lexical: [], keywords: [], complete: false }
-              )
-            : { lexical: [], keywords: [], complete: true },
-          tagLists,
-        ]);
-        return {
-          catalog: links?.get(id) ?? [],
-          ...content,
-          tagNeighbors: (indexed && newTags?.get(indexed.document)) || [],
-        };
-      })
+      sources.map(
+        async ({ type, id, indexed, basis, discoveryOnly }, index) => {
+          const [links, content, newTags, audienceAffinity] = await Promise.all(
+            [
+              catalog[type],
+              indexed
+                ? availableBy(
+                    this.findRelatedContent(store, indexed.document, filters),
+                    { lexical: [], keywords: [], complete: false }
+                  )
+                : { lexical: [], keywords: [], complete: true },
+              tagLists,
+              indexed &&
+              !discoveryOnly &&
+              isPersonalRecommendation(basis) &&
+              index < personalizedAffinitySeeds
+                ? availableBy(
+                    this.audienceAffinityCandidates(
+                      store,
+                      indexed.document,
+                      type === 'movie' ? 80 : 40
+                    ),
+                    []
+                  )
+                : [],
+            ]
+          );
+          return {
+            catalog: links?.get(id) ?? [],
+            ...content,
+            tagNeighbors: (indexed && newTags?.get(indexed.document)) || [],
+            audienceAffinity,
+          };
+        }
+      )
     );
     const remote = Promise.all(
       sources.map(({ type, id }, index) =>
@@ -2734,7 +2837,7 @@ export class SmartSearchService {
         .slice(standardRecommendationNeighbors)
         .filter(keep);
       const remote = remotePools[index].filter(eligible);
-      const { catalog, lexical, keywords, tagNeighbors } =
+      const { catalog, lexical, keywords, tagNeighbors, audienceAffinity } =
         localSupplements[index];
       return {
         seed,
@@ -2748,6 +2851,7 @@ export class SmartSearchService {
         lexical: lexical.filter(({ document }) => eligible(document)),
         keywords: keywords.filter(({ document }) => eligible(document)),
         tagNeighbors: tagNeighbors.filter(keep),
+        audienceAffinity: audienceAffinity.filter(keep),
       };
     });
 

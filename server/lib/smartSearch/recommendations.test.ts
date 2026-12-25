@@ -284,6 +284,83 @@ it('does not count the same exact and semantic tag evidence twice', () => {
   assert.deepEqual(augmented, baseline);
 });
 
+it('recovers a compatible story beyond the synopsis shortlist', () => {
+  const seed = document('seed');
+  const close = document('close', { voteCount: 85 });
+  const overlooked = document('overlooked', { voteCount: 800 });
+  const unrelated = document('unrelated', { voteCount: 6000 });
+  const pool = {
+    seed: { document: seed, vector: quantize([1, 0]) },
+    recency: 1,
+    local: [{ document: close, score: 0.62 }],
+    remote: [],
+    audienceNeighbors: [
+      { document: overlooked, score: 0.5 },
+      { document: unrelated, score: 0.22 },
+    ],
+  };
+  const ranked = rankRecommendationPools([pool], new Map(), 12, [], 'similar');
+  assert.deepEqual(
+    ranked.map(({ document }) => document.sourceId),
+    ['overlooked', 'close']
+  );
+});
+
+it('admits a related feature with public audience evidence and checks story and format', () => {
+  const seed = document('seed', { runtime: 105 });
+  const connected = document('connected', { runtime: 94 });
+  const unrelated = document('unrelated', { runtime: 107 });
+  const short = document('companion', { runtime: 7 });
+  const pool = {
+    seed: { document: seed, vector: quantize([1, 0]) },
+    recency: 1,
+    local: [],
+    remote: [],
+    audienceAffinity: [
+      { document: connected, score: 0.72 },
+      { document: unrelated, score: 0.98 },
+      { document: short, score: 0.92 },
+    ],
+  };
+  const vectors = new Map([
+    ['movie:connected', quantize([0.38, 0.925])],
+    ['movie:unrelated', quantize([0.14, 0.99])],
+    ['movie:companion', quantize([0.94, 0.34])],
+  ]);
+  const ranked = rankRecommendationPools([pool], vectors, 12, [], 'similar');
+  assert.deepEqual(
+    ranked.map(({ document }) => document.sourceId),
+    ['connected']
+  );
+});
+
+it('uses audience affinity from a viewer’s TV history without using it for discovery-only seeds', () => {
+  const seed = document('seed', { mediaType: 'tv' });
+  const related = document('related', { mediaType: 'tv' });
+  const pool = {
+    seed: { document: seed, vector: quantize([1, 0]) },
+    recency: 1,
+    local: [],
+    remote: [],
+    audienceAffinity: [{ document: related, score: 0.9 }],
+  };
+  const vectors = new Map([['tv:related', quantize([0.38, 0.925])]]);
+  const rank = (basis: 'history' | 'requests', discoveryOnly = false) =>
+    rankRecommendationPools(
+      [{ ...pool, basis, discoveryOnly }],
+      vectors,
+      12,
+      [],
+      'discover'
+    );
+  assert.deepEqual(
+    rank('history').map(({ document }) => document.sourceId),
+    ['related']
+  );
+  assert.deepEqual(rank('history', true), []);
+  assert.deepEqual(rank('requests'), []);
+});
+
 it('calibrates 19 and 20 similar neighbors consistently', () => {
   const vector = quantize([1, 0]);
   const pool = (

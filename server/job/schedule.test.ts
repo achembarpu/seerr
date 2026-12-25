@@ -23,11 +23,11 @@ it('cleans image caches sequentially and continues after a cache fails', async (
       (job) => job.id === 'image-cache-cleanup'
     );
     assert.ok(cleanup);
-    await (cleanup.job.invoke() as unknown as Promise<void>);
+    await cleanup.run();
     assert.deepEqual(calls, ['tmdb', 'tvdb', 'avatar']);
     assert.equal(maximum, 1);
   } finally {
-    scheduledJobs.forEach(({ job }) => job.cancel());
+    scheduledJobs.forEach(({ job }) => job.stop());
     scheduledJobs.length = 0;
   }
 });

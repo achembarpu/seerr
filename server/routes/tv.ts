@@ -1,4 +1,7 @@
-import { getMetadataProvider } from '@server/api/metadata';
+import {
+  getMetadataProvider,
+  getTvMetadataProvider,
+} from '@server/api/metadata';
 import RottenTomatoes from '@server/api/rating/rottentomatoes';
 import TheMovieDb from '@server/api/themoviedb';
 import { ANIME_KEYWORD_ID } from '@server/api/themoviedb/constants';
@@ -35,11 +38,7 @@ tvRoutes.get('/:id', async (req, res, next) => {
       }),
       Media.getMedia(requestedId, MediaType.TV, req.user),
     ]);
-    const metadataProvider = tmdbTv.keywords.results.some(
-      (keyword: TmdbKeyword) => keyword.id === ANIME_KEYWORD_ID
-    )
-      ? await getMetadataProvider('anime')
-      : await getMetadataProvider('tv');
+    const metadataProvider = await getTvMetadataProvider(tmdbTv);
     const tv =
       metadataProvider instanceof TheMovieDb
         ? tmdbTv

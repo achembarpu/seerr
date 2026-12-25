@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { SmartStore } from './store';
+import type { SmartMatch, SmartStore } from './store';
 import type { MetadataSource, SmartDocument, SmartMediaType } from './types';
 import { smartMediaTypes } from './types';
 
@@ -171,6 +171,90 @@ export async function readCatalogRecommendations(
   return (
     await readCatalogRecommendationsForTitles(store, source, mediaType, [id])
   )[0];
+}
+
+/** Recover series with several public recommendations in common. */
+export async function readSeriesAffinity(
+  store: SmartStore,
+  source: string,
+  id: string,
+  limit = 60,
+  signal?: AbortSignal
+): Promise<SmartMatch[]> {
+  const { incoming, outgoing } = await readGraph(
+    store,
+    typePrefix(source, 'tv')
+  );
+  const coListed = new Map<string, number[]>();
+  const sharedTargets = new Map<string, number[]>();
+  const record = (
+    evidence: Map<string, number[]>,
+    target: string,
+    value: number
+  ) => {
+    if (target === id) return;
+    const weights = evidence.get(target);
+    if (weights) weights.push(value);
+    else evidence.set(target, [value]);
+  };
+  const lists = incoming.get(id) ?? [];
+  for (const { id: origin, rank } of lists)
+    for (const target of outgoing.get(origin) ?? [])
+      record(coListed, target.id, linkWeight(rank) * linkWeight(target.rank));
+
+  for (const target of outgoing.get(id) ?? []) {
+    const origins = incoming.get(target.id) ?? [];
+    const weight = linkWeight(target.rank) / Math.sqrt(1 + origins.length / 12);
+    for (const origin of origins)
+      record(sharedTargets, origin.id, weight * linkWeight(origin.rank));
+  }
+
+  // Two independent lists corroborate an indirect connection. A popular
+  // series appearing on many lists provides less evidence for any one pair.
+  const combined = (weights: number[] = []): number =>
+    weights.length < 2
+      ? 0
+      : weights
+          .sort((a, b) => b - a)
+          .slice(0, 6)
+          .reduce((sum, score) => sum + score, 0);
+  const ranked = [...new Set([...coListed.keys(), ...sharedTargets.keys()])]
+    .map((target) => {
+      const overlap =
+        combined(coListed.get(target)) /
+        Math.sqrt(
+          (2 + Math.min(lists.length, 15)) *
+            (2 + Math.min(incoming.get(target)?.length ?? 0, 15))
+        );
+      const shared = combined(sharedTargets.get(target)) / 5;
+      return {
+        id: target,
+        weight: Math.max(overlap, shared) + 0.25 * Math.min(overlap, shared),
+      };
+    })
+    .filter(({ weight }) => weight > 0)
+    .sort((a, b) => b.weight - a.weight || a.id.localeCompare(b.id))
+    .slice(0, limit);
+  if (!ranked.length) return [];
+  const documents = await store.findDocuments(
+    source,
+    'tv',
+    ranked.map((row) => row.id),
+    signal
+  );
+  const byId = new Map(documents.map((doc) => [doc.sourceId, doc]));
+  return ranked.flatMap(({ id, weight }, rank) => {
+    const document = byId.get(id);
+    return document
+      ? [
+          {
+            document,
+            score:
+              (0.65 * 18) / (18 + rank) + (0.35 * weight) / ranked[0].weight,
+          },
+        ]
+      : [];
+  });
 }
 
 /** Select work exclusively from the public catalog's own audience counts. */
