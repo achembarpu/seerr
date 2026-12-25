@@ -86,6 +86,29 @@ The diversity pass applies maximal marginal relevance and uses a soft preference
 
 Recommended and More Like This carousels share the first twelve results with their browse grids. The grids ask for one page at a time with a one-result lookahead, up to 90 results. Short-lived ranking plans continue each list in order. The movie and TV title APIs use the local hybrid ranking when an indexed seed produces a ranked list, with provider pagination as a fallback.
 
+Movie More Like This reads a wider set of semantic tag matches and gives more credit to ratings when the candidate also has thematic evidence. It can run a second, bounded synopsis scan restricted to films with substantial audience evidence. The main scan still admits lesser-known films. Candidates from the second scan need a compatible story, and their rank bonus is smaller when they already appeared in the main shortlist or lack corroborating story evidence.
+
+### More Like This benchmark
+
+Set `SEERR_URL` and `SEERR_API_KEY` for the instance under test and run `node scripts/benchmark-more-like-this.mjs`. It checks the carousel against up to three browse pages and counts hits by exact TMDB identity. Her uses its 2013 release year and Solaris uses the 1972 film. [Source pairs](https://x.com/bubebarrywhyte3/status/2131836199346078013)
+
+The December 25, 2026 comparison replayed both versions of the similarity service against the same candidate data from a read-only 1,281,463-title catalog. The baseline, `08de4aa9`, reproduced the live ranks for all ten pairs. A dash means the pick was absent from the returned list.
+
+| Seed | Expected film | Baseline | Updated |
+| --- | --- | ---: | ---: |
+| Parasite | Shoplifters | — | — |
+| Fight Club | La Haine | — | — |
+| Lost in Translation | In the Mood for Love | — | 9 |
+| Whiplash | The Novice | — | — |
+| The Talented Mr. Ripley | Purple Noon | 7 | 2 |
+| Her | Eternal Sunshine of the Spotless Mind | 14 | 6 |
+| The Favourite | Barry Lyndon | 9 | 4 |
+| The Banshees of Inisherin | A Serious Man | — | — |
+| Uncut Gems | Good Time | 6 | 4 |
+| Blade Runner 2049 | Solaris (1972) | — | — |
+
+Carousel hits rose from 3 to 5, top-five hits rose from 0 to 3, and mean reciprocal rank rose from 0.049 to 0.128, with absent picks scoring zero. Ten additional films served as checks on familiar matches. The Pianist stayed first for Schindler's List, the two immediate sequels still led The Fellowship of the Ring, and My Neighbor Totoro moved from second to first for Spirited Away. These are spot checks. The ten exact pairs were used during tuning, so their metrics measure progress on this benchmark.
+
 The local store keeps a bounded set of exact title neighborhoods across restarts. It stores catalog result IDs and scores without user IDs. Each read checks the catalog revision and re-scores changed rows before returning a result. When the change history cannot prove the saved list remains correct, the store runs a full exact scan. Cached and incremental neighbor reads can run alongside an unrelated full scan.
 
 Recommendation retrieval reuses a small pool of SQLite readers. Discover looks up its seeds in one query, and the keyword shortlist reads full cards only after verifying exact topics. Plot retrieval reads the existing ranked shortlist before looking up documents by row ID. When a per-title Related request needs the provider, it fetches the provider and local matches at the same time. Browse requests rank the current page plus one result to check whether another page exists.

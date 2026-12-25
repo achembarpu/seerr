@@ -97,6 +97,9 @@ const changeFetchConcurrency = 4;
 const changeFetchInterval = 250;
 const searchShortlistSize = 30;
 const similarPreviewNeighbors = 80;
+const similarMovieTagNeighbors = 120;
+const similarMovieAudienceNeighbors = 180;
+const similarMovieAudienceBudget = 350;
 const relatedFallbackTimeout = 850;
 const interactiveSeedTimeout = 700;
 const partialContentTtl = 30_000;
@@ -2210,7 +2213,39 @@ export class SmartSearchService {
       (matches) => matches.filter(({ document }) => eligible(document)),
       () => []
     );
-    const tagNeighbors = this.tagNeighbors(store, seed.document, filters);
+    const similarMovie =
+      mode === 'similar' && type === 'movie' && filters.mediaType === 'movie';
+    const tagNeighbors = this.tagNeighbors(
+      store,
+      seed.document,
+      filters,
+      similarMovie ? similarMovieTagNeighbors : undefined
+    );
+    // Popularity can narrow a second scan without narrowing the main pool.
+    // Start it after the main scan so optional work cannot hold that scan up.
+    const audienceNeighbors = similarMovie
+      ? neighborhood
+          .then((matches) => {
+            if (!matches?.length) return [];
+            this.runtimeController.signal.throwIfAborted();
+            const signal = AbortSignal.timeout(similarMovieAudienceBudget);
+            return this.runDenseScan(
+              () =>
+                store.searchAudienceNeighbors(
+                  seed.vector,
+                  {
+                    ...filters,
+                    minVotes: Math.max(450, filters.minVotes ?? 0),
+                    minRating: Math.max(6.3, filters.minRating ?? 0),
+                  },
+                  similarMovieAudienceNeighbors,
+                  signal
+                ),
+              signal
+            );
+          })
+          .catch(() => [])
+      : [];
     const localText = this.findRelatedContent(store, seed.document, filters);
     const keep = ({ document }: SmartMatch) => eligible(document);
     const localNeighbors = neighborhood.then((matches) =>
@@ -2241,12 +2276,14 @@ export class SmartSearchService {
         : [];
       return { remote, vectors };
     })();
-    const [indexedNeighbors, local, catalog, content] = await Promise.all([
-      neighborhood,
-      localNeighbors,
-      localLinks,
-      localText,
-    ]);
+    const [indexedNeighbors, local, catalog, content, audience] =
+      await Promise.all([
+        neighborhood,
+        localNeighbors,
+        localLinks,
+        localText,
+        audienceNeighbors,
+      ]);
     const wider = (indexedNeighbors ?? [])
       .slice(similarPreviewNeighbors)
       .filter(keep);
@@ -2260,6 +2297,7 @@ export class SmartSearchService {
       lexical: content.lexical.filter(({ document }) => eligible(document)),
       keywords: content.keywords.filter(({ document }) => eligible(document)),
       tagNeighbors: (await tagNeighbors).filter(keep),
+      audienceNeighbors: audience.filter(keep),
     };
     const [vectors, related] = await Promise.all([
       this.candidateVectors(store, [pool]).catch(
@@ -2286,12 +2324,13 @@ export class SmartSearchService {
   private async tagNeighbors(
     store: SmartStore,
     seed: SmartDocument,
-    filters: SmartFilters
+    filters: SmartFilters,
+    limit = 64
   ): Promise<SmartMatch[]> {
     await this.restoringTags;
     return (
       this.tagIndex
-        ?.search(store, { seed }, filters, 64, this.runtimeController.signal)
+        ?.search(store, { seed }, filters, limit, this.runtimeController.signal)
         .catch(() => []) ?? []
     );
   }
@@ -2367,6 +2406,7 @@ export class SmartSearchService {
       lexical,
       keywords,
       tagNeighbors,
+      audienceNeighbors,
       wider,
     } of pools) {
       for (const { document } of local) add(document);
@@ -2376,6 +2416,7 @@ export class SmartSearchService {
       for (const { document } of lexical ?? []) add(document);
       for (const { document } of keywords ?? []) add(document);
       for (const { document } of tagNeighbors ?? []) add(document);
+      for (const { document } of audienceNeighbors ?? []) add(document);
     }
     await Promise.all(
       (['movie', 'tv'] as const).map(async (type) => {
@@ -2427,6 +2468,10 @@ export class SmartSearchService {
         document: copy(match.document),
       })),
       tagNeighbors: pool.tagNeighbors?.map((match) => ({
+        ...match,
+        document: copy(match.document),
+      })),
+      audienceNeighbors: pool.audienceNeighbors?.map((match) => ({
         ...match,
         document: copy(match.document),
       })),

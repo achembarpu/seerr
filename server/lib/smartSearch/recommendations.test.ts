@@ -284,6 +284,28 @@ it('does not count the same exact and semantic tag evidence twice', () => {
   assert.deepEqual(augmented, baseline);
 });
 
+it('recovers a compatible story beyond the synopsis shortlist', () => {
+  const seed = document('seed');
+  const close = document('close', { voteCount: 85 });
+  const overlooked = document('overlooked', { voteCount: 800 });
+  const unrelated = document('unrelated', { voteCount: 6000 });
+  const pool = {
+    seed: { document: seed, vector: quantize([1, 0]) },
+    recency: 1,
+    local: [{ document: close, score: 0.62 }],
+    remote: [],
+    audienceNeighbors: [
+      { document: overlooked, score: 0.5 },
+      { document: unrelated, score: 0.22 },
+    ],
+  };
+  const ranked = rankRecommendationPools([pool], new Map(), 12, [], 'similar');
+  assert.deepEqual(
+    ranked.map(({ document }) => document.sourceId),
+    ['overlooked', 'close']
+  );
+});
+
 it('calibrates 19 and 20 similar neighbors consistently', () => {
   const vector = quantize([1, 0]);
   const pool = (

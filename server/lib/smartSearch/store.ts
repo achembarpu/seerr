@@ -3059,6 +3059,24 @@ export class SmartStore {
     return this.searchVectors(vectors, filters, limit, signal);
   }
 
+  async searchAudienceNeighbors(
+    vector: Buffer,
+    filters: SmartFilters,
+    limit: number,
+    signal?: AbortSignal
+  ): Promise<SmartMatch[]> {
+    return (
+      await this.searchVectors(
+        [vector],
+        filters,
+        limit,
+        signal,
+        undefined,
+        'titleNeighbors'
+      )
+    )[0];
+  }
+
   /** Reuse exact neighbors for recurring title seeds as the catalog changes. */
   async searchNeighbors(
     vectors: readonly Buffer[],
