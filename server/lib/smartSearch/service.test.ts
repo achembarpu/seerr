@@ -2067,6 +2067,81 @@ it('keeps corroborated TV matches when the public lists load slowly', async (t) 
   assert.equal(titles.mock.callCount(), 1);
 });
 
+it('serves available TV matches while cold retrieval waits and keeps the Browse prefix', async (t) => {
+  const store = new SmartStore(':memory:');
+  await store.initialize();
+  const seed = {
+    ...document,
+    mediaType: 'tv' as const,
+    sourceId: '1',
+    title: 'The Informant',
+  };
+  const neighbor = { ...seed, sourceId: '2', title: 'Undercover' };
+  const peer = { ...seed, sourceId: '3', title: 'The Witness' };
+  await store.upsertBatch(
+    [seed, neighbor, peer].map((document) => ({
+      document,
+      vector: quantize([1, 0]),
+    }))
+  );
+  const list = JSON.stringify({ refreshedAt: Date.now(), ids: ['40', '50'] });
+  await store.setStates({
+    'catalogRecommendations:tmdb:tv:1': list,
+    'catalogRecommendations:tmdb:tv:3': list,
+  });
+  let release!: () => void;
+  const cold = new Promise<void>((resolve) => (release = resolve));
+  const scans = t.mock.method(store, 'searchNeighbors', async () => {
+    await cold;
+    return [[{ document: neighbor, score: 0.8 }]];
+  });
+  t.mock.method(store, 'ratingsVersion', async () => 'published-ratings');
+  t.mock.method(store, 'searchRelatedPlots', async () => []);
+  t.mock.method(store, 'searchRelatedKeywords', async () => []);
+  const service = new SmartSearchService(
+    () => true,
+    undefined,
+    {
+      id: 'tmdb',
+      fetchOne: async () => undefined,
+      fetchPage: async () => ({ documents: [], totalPages: 0 }),
+    },
+    () => store
+  );
+  Object.assign(service, { restoringTags: cold });
+  const now = performance.now.bind(performance);
+  let advance = 0;
+  const clock = t.mock.method(performance, 'now', () => now() + advance);
+  t.after(async () => {
+    clock.mock.restore();
+    release();
+    await service.close();
+  });
+
+  const deadline = () => performance.now() + 700;
+  const preview = await service.similar('tv', seed.sourceId, {}, 'en', {
+    limit: 1,
+    deadline: deadline(),
+  });
+  assert.deepEqual(
+    preview.map(({ document }) => document.sourceId),
+    ['3']
+  );
+  release();
+  const browse = await service.similar('tv', seed.sourceId, {}, 'en', {
+    limit: 30,
+    deadline: deadline(),
+  });
+  assert.deepEqual(preview, browse.slice(0, 1));
+  assert.equal(scans.mock.callCount(), 1);
+
+  advance = 30_001;
+  await delay(5);
+  const refreshed = await service.similar('tv', seed.sourceId, {}, 'en');
+  assert.equal(scans.mock.callCount(), 2);
+  assert.ok(refreshed.some(({ document }) => document.sourceId === '2'));
+});
+
 it('returns ready personalized evidence when a cold scan would exhaust the route budget', async (t) => {
   const store = new SmartStore(':memory:');
   await store.initialize();

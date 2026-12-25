@@ -28,7 +28,9 @@ import {
   recommendationSeedLookback,
   type RecommendationSeed,
 } from '@server/lib/smartSearch/recommendations';
-import smartSearch from '@server/lib/smartSearch/service';
+import smartSearch, {
+  SimilarTitlesTimeout,
+} from '@server/lib/smartSearch/service';
 import type { SmartMatch } from '@server/lib/smartSearch/store';
 import type {
   InferredFilterKey,
@@ -557,19 +559,25 @@ searchRoutes.put('/smart/recommendations/feedback', async (req, res, next) => {
 
 searchRoutes.get(
   '/smart/similar',
-  boundedSearchRead(async (req, res, signal) => {
+  boundedSearchRead(async (req, res, signal, deadline) => {
     const type = req.query.mediaType as SmartMediaType;
     const { preview, page, size, offset, limit } = recommendationWindow(
       req.query
     );
-    const matches = await smartSearch.similar(
-      type,
-      String(req.query.id),
-      smartFilters(req.query),
-      (req.query.language as string) ?? req.locale,
-      { limit }
-    );
+    const matches = await smartSearch
+      .similar(
+        type,
+        String(req.query.id),
+        smartFilters(req.query),
+        (req.query.language as string) ?? req.locale,
+        { limit, deadline }
+      )
+      .catch((error: unknown) => {
+        if (error instanceof SimilarTitlesTimeout) return undefined;
+        throw error;
+      });
     signal.throwIfAborted();
+    if (!matches) return smartReadTimeout(res);
     const results = await smartCards(
       matches.slice(offset, offset + size),
       req.user,

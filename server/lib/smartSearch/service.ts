@@ -109,6 +109,8 @@ const personalizedAffinitySeeds = 5;
 const relatedFallbackTimeout = 850;
 const interactiveSeedTimeout = 700;
 const partialContentTtl = 30_000;
+const similarRankingReserve = 350;
+const similarResponseReserve = 110;
 const tagRefreshInterval = 15 * 60 * 1000;
 
 const shiftDay = (date: string, days: number) =>
@@ -278,6 +280,8 @@ const warmSearchKey = (
   options?: SearchInferenceOptions
 ) => JSON.stringify([filters, options]);
 
+export class SimilarTitlesTimeout extends Error {}
+
 export class SmartSearchService {
   constructor(
     private readonly enabled: () => boolean = () =>
@@ -375,6 +379,7 @@ export class SmartSearchService {
       take: (limit: number) => SmartMatch[];
       complete: boolean;
       contentComplete?: boolean;
+      timedOut?: boolean;
     }>
   >({ max: 16, ttl: 90_000 });
   private count = 0;
@@ -2069,40 +2074,50 @@ export class SmartSearchService {
       limit = 30,
       mode = 'similar',
       indexedOnly = false,
+      deadline,
     }: {
       limit?: number;
       mode?: Extract<RecommendationMode, 'similar' | 'related'>;
       indexedOnly?: boolean;
+      deadline?: number;
     } = {}
   ): Promise<SmartMatch[]> {
     const applied = { ...filters, mediaType: filters.mediaType ?? type };
+    const enabled = this.enabled();
+    const seedDeadline = performance.now() + interactiveSeedTimeout;
+    // Use the ratings version from the same store for a cold shelf and the
+    // Browse request that follows it.
+    const store =
+      enabled && !this.closing
+        ? (this.store ??
+          (await withDeadline(this.open(), interactiveSeedTimeout).catch(
+            () => undefined
+          )))
+        : undefined;
     const key = JSON.stringify([
       type,
       id,
       applied,
       language,
-      this.enabled(),
+      enabled,
       mode,
       indexedOnly,
-      await this.store?.ratingsVersion?.(),
+      await store?.ratingsVersion?.(),
     ]);
     let plan = this.similarLists.get(key);
     if (!plan) {
-      plan = this.prepareSimilar(
-        type,
-        id,
-        applied,
-        language,
+      plan = this.prepareSimilar(store, type, id, applied, language, {
         mode,
-        indexedOnly
-      );
+        indexedOnly,
+        deadline,
+        seedDeadline,
+      });
       this.similarLists.set(key, plan);
       const pending = plan;
       void pending.then(
-        ({ complete, contentComplete }) => {
+        ({ complete, contentComplete, timedOut }) => {
           if (
-            complete &&
-            contentComplete === false &&
+            (timedOut || (complete && contentComplete === false)) &&
             this.similarLists.peek(key) === pending
           )
             this.similarLists.set(key, pending, { ttl: partialContentTtl });
@@ -2116,9 +2131,11 @@ export class SmartSearchService {
         this.similarLists.delete(key);
     };
     try {
-      const { take, complete } = await pending;
+      const { take, complete, timedOut } = await pending;
       const matches = take(limit);
-      if (!matches.length || !complete) drop();
+      if (!matches.length || (!complete && !timedOut)) drop();
+      if (!matches.length && timedOut)
+        throw new SimilarTitlesTimeout('Similar-title evidence took too long');
       return matches;
     } catch (error) {
       drop();
@@ -2164,13 +2181,42 @@ export class SmartSearchService {
   }
 
   private async prepareSimilar(
+    store: SmartStore | undefined,
     type: SmartMediaType,
     id: string,
     filters: SmartFilters,
     language: string | undefined,
-    mode: Extract<RecommendationMode, 'similar' | 'related'>,
-    indexedOnly: boolean
+    {
+      mode,
+      indexedOnly,
+      deadline,
+      seedDeadline,
+    }: {
+      mode: Extract<RecommendationMode, 'similar' | 'related'>;
+      indexedOnly: boolean;
+      deadline?: number;
+      seedDeadline: number;
+    }
   ) {
+    let timedOut = false;
+    const remaining = (reserve = similarRankingReserve) =>
+      (deadline ?? Infinity) - performance.now() - reserve;
+    const availableBy = async <T>(
+      work: T | Promise<T>,
+      fallback: T,
+      reserve?: number
+    ): Promise<T> => {
+      if (deadline === undefined) return work;
+      try {
+        return await withDeadline(
+          Promise.resolve(work),
+          Math.max(0, remaining(reserve))
+        );
+      } catch {
+        timedOut = true;
+        return fallback;
+      }
+    };
     const eligible = (doc: SmartDocument) =>
       matchesFilters(doc, filters) &&
       (doc.mediaType !== type || doc.sourceId !== id);
@@ -2185,24 +2231,22 @@ export class SmartSearchService {
     // while local retrieval runs rather than putting the network behind it.
     if (mode === 'related' && !indexedOnly) void relatedFromSource();
     const seed =
-      this.enabled() && !this.closing
+      store && this.enabled() && !this.closing
         ? await withDeadline(
-            this.open().then((store) =>
-              indexedOnly
-                ? store.find(this.source.id, type, id)
-                : this.seed(type, id, this.engine.phase !== 'ready', () => {
-                    void relatedFromSource();
-                    // Return provider results promptly when inference is cold,
-                    // while preparing this explicitly requested title for
-                    // later local recommendations.
-                    if (this.engine.phase !== 'ready')
-                      void this.seed(type, id).catch(() => undefined);
-                  })
-            ),
-            interactiveSeedTimeout
+            indexedOnly
+              ? store.find(this.source.id, type, id)
+              : this.seed(type, id, this.engine.phase !== 'ready', () => {
+                  if (remaining() <= 0) return;
+                  void relatedFromSource();
+                  // Return provider results promptly when inference is cold,
+                  // while preparing this explicitly requested title for
+                  // later local recommendations.
+                  if (this.engine.phase !== 'ready')
+                    void this.seed(type, id).catch(() => undefined);
+                }),
+            Math.max(0, seedDeadline - performance.now())
           ).catch(() => undefined)
         : undefined;
-    const store = this.store;
     if (!seed || !store) {
       const remote = indexedOnly ? [] : await relatedFromSource();
       const rank = createRecommendationRanker(
@@ -2218,34 +2262,44 @@ export class SmartSearchService {
     }
 
     if (mode === 'related' && !indexedOnly) void relatedFromSource();
-    const neighborhood = store
-      .searchNeighbors(
-        [seed.vector],
-        filters,
-        extendedRecommendationNeighbors,
-        {
-          retain: extendedRecommendationNeighbors,
-          preferAudience: true,
-          fullScan: (scan) => this.runDenseScan(scan),
-        }
-      )
-      .then(
-        ([matches]) => matches,
-        () => undefined
-      );
+    const neighborhood = availableBy(
+      store
+        .searchNeighbors(
+          [seed.vector],
+          filters,
+          extendedRecommendationNeighbors,
+          {
+            retain: extendedRecommendationNeighbors,
+            preferAudience: true,
+            fullScan: (scan) => this.runDenseScan(scan),
+          }
+        )
+        .then(
+          ([matches]) => matches,
+          () => undefined
+        ),
+      undefined
+    );
     // Both TV signals depend on the same graph read. Resolve them together so
     // a slow graph does not selectively drop the corroborating evidence.
     const series =
       mode === 'similar' && type === 'tv' && filters.mediaType === 'tv'
-        ? readSeriesRecommendations(store, this.source.id, id).catch(() => null)
+        ? availableBy(
+            readSeriesRecommendations(store, this.source.id, id).catch(
+              () => null
+            ),
+            null
+          )
         : undefined;
-    const localLinks = (
-      series
+    const localLinks = availableBy(
+      (series
         ? series.then((result) => result?.catalog ?? [])
         : readCatalogRecommendations(store, this.source.id, type, id)
-    ).then(
-      (matches) => matches.filter(({ document }) => eligible(document)),
-      () => []
+      ).then(
+        (matches) => matches.filter(({ document }) => eligible(document)),
+        () => []
+      ),
+      []
     );
     const similarMovie =
       mode === 'similar' && type === 'movie' && filters.mediaType === 'movie';
@@ -2254,11 +2308,15 @@ export class SmartSearchService {
       : similarMovie
         ? this.audienceAffinityCandidates(store, seed.document)
         : [];
-    const tagNeighbors = this.tagNeighbors(
-      store,
-      seed.document,
-      filters,
-      similarMovie ? similarMovieTagNeighbors : undefined
+    const tagNeighbors = availableBy(
+      this.tagNeighbors(
+        store,
+        seed.document,
+        filters,
+        similarMovie ? similarMovieTagNeighbors : undefined,
+        () => remaining() > 0
+      ),
+      []
     );
     // Popularity can narrow a second scan without narrowing the main pool.
     // Start it after the main scan so optional work cannot hold that scan up.
@@ -2285,7 +2343,10 @@ export class SmartSearchService {
           })
           .catch(() => [])
       : [];
-    const localText = this.findRelatedContent(store, seed.document, filters);
+    const localText = availableBy(
+      this.findRelatedContent(store, seed.document, filters),
+      { lexical: [], keywords: [], complete: false }
+    );
     const keep = ({ document }: SmartMatch) => eligible(document);
     const localNeighbors = neighborhood.then((matches) =>
       (matches ?? []).slice(0, similarPreviewNeighbors).filter(keep)
@@ -2308,22 +2369,37 @@ export class SmartSearchService {
       const content = await localText;
       return content.keywords.length < 5 && content.lexical.length < 5;
     };
-    const provider = (async () => {
-      const remote = (await needsProvider()) ? await relatedFromSource() : [];
-      const vectors = remote.length
-        ? await this.embedRelated(store, type, remote, true).catch(() => [])
-        : [];
-      return { remote, vectors };
-    })();
-    const [indexedNeighbors, local, catalog, content, audience, affinity] =
-      await Promise.all([
-        neighborhood,
-        localNeighbors,
-        localLinks,
-        localText,
-        audienceNeighbors,
-        audienceAffinity,
-      ]);
+    const remote = availableBy(
+      needsProvider().then((needed) =>
+        needed && remaining() > 0 ? relatedFromSource() : []
+      ),
+      []
+    );
+    const remoteVectors = availableBy(
+      remote.then((documents) =>
+        documents.length && remaining() > 0
+          ? this.embedRelated(store, type, documents, true).catch(() => [])
+          : []
+      ),
+      []
+    );
+    const [
+      indexedNeighbors,
+      local,
+      catalog,
+      content,
+      tags,
+      audience,
+      affinity,
+    ] = await Promise.all([
+      neighborhood,
+      localNeighbors,
+      localLinks,
+      localText,
+      tagNeighbors,
+      availableBy(audienceNeighbors, []),
+      availableBy(audienceAffinity, []),
+    ]);
     const wider = (indexedNeighbors ?? [])
       .slice(similarPreviewNeighbors)
       .filter(keep);
@@ -2336,30 +2412,40 @@ export class SmartSearchService {
       catalog,
       lexical: content.lexical.filter(({ document }) => eligible(document)),
       keywords: content.keywords.filter(({ document }) => eligible(document)),
-      tagNeighbors: (await tagNeighbors).filter(keep),
+      tagNeighbors: tags.filter(keep),
       audienceNeighbors: audience.filter(keep),
       audienceAffinity: affinity.filter(keep),
     };
-    const [vectors, related] = await Promise.all([
-      this.candidateVectors(store, [pool]).catch(
-        () => new Map<string, Buffer>()
+    const [vectors, related, relatedVectors] = await Promise.all([
+      availableBy(
+        this.candidateVectors(store, [pool]).catch(
+          () => new Map<string, Buffer>()
+        ),
+        new Map<string, Buffer>(),
+        similarResponseReserve
       ),
-      provider,
+      remote,
+      remoteVectors,
     ]);
-    pool.remote = related.remote;
-    related.remote.forEach((doc, index) => {
-      const vector = related.vectors[index];
+    pool.remote = related;
+    related.forEach((doc, index) => {
+      const vector = relatedVectors[index];
       if (vector)
         vectors.set(recommendationKey(doc.mediaType, doc.sourceId), vector);
     });
 
-    const hydrated = await this.hydrateRecommendationPools(store, [pool]);
+    const hydrated = await availableBy(
+      this.hydrateRecommendationPools(store, [pool]),
+      { pools: [pool], complete: false },
+      similarResponseReserve
+    );
     const rank = createRecommendationRanker(hydrated.pools, vectors, [], mode);
     return {
       take: rank,
       complete: !!indexedNeighbors,
       contentComplete:
         content.complete && hydrated.complete && (await series) !== null,
+      timedOut,
     };
   }
 
@@ -2367,9 +2453,11 @@ export class SmartSearchService {
     store: SmartStore,
     seed: SmartDocument,
     filters: SmartFilters,
-    limit = 64
+    limit = 64,
+    stillTimely: () => boolean
   ): Promise<SmartMatch[]> {
     await this.restoringTags;
+    if (!stillTimely()) return [];
     return (
       this.tagIndex
         ?.search(store, { seed }, filters, limit, this.runtimeController.signal)
